@@ -163,3 +163,12 @@ class TestAuthCookieReplacementHelpers(unittest.IsolatedAsyncioTestCase):
     def test_placeholder_token_is_not_treated_as_signed_in(self) -> None:
         self.assertFalse(is_signed_in_arena_auth_token("placeholder-token"))
         self.assertFalse(is_signed_in_arena_auth_token("base64-not-valid"))
+
+    async def test_cancel_background_task_swallows_child_cancelled_error(self) -> None:
+        import asyncio
+        from src.browser_utils import _cancel_background_task
+
+        task = asyncio.create_task(asyncio.sleep(10))
+        await asyncio.sleep(0)
+        await _cancel_background_task(task)
+        self.assertTrue(task.cancelled())

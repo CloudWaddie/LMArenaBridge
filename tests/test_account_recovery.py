@@ -136,3 +136,30 @@ class TestCamoufoxNotInstalledWorkerExit(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(main.last_userscript_poll, 0.0)
         self.assertEqual(main.USERSCRIPT_PROXY_LAST_POLL_AT, 0.0)
+
+
+class TestAuthCookieReplacementHelpers(unittest.IsolatedAsyncioTestCase):
+    async def test_clear_arena_auth_cookies_removes_base_and_numbered_chunks(self) -> None:
+        from src import transport
+
+        class FakeContext:
+            def __init__(self) -> None:
+                self.cleared_patterns = []
+
+            async def clear_cookies(self, *, name=None) -> None:
+                self.cleared_patterns.append(name)
+
+        ctx = FakeContext()
+        await transport._clear_arena_auth_cookies(ctx)
+        self.assertEqual(len(ctx.cleared_patterns), 1)
+        pat = ctx.cleared_patterns[0]
+        self.assertTrue(pat.match("arena-auth-prod-v1"))
+        self.assertTrue(pat.match("arena-auth-prod-v1.0"))
+        self.assertTrue(pat.match("arena-auth-prod-v1.2"))
+        self.assertFalse(pat.match("cf_clearance"))
+        self.assertTrue(transport._is_arena_auth_cookie_name("arena-auth-prod-v1.1"))
+        self.assertFalse(transport._is_arena_auth_cookie_name("arena-auth-prod-v1.foo"))
+
+    def test_placeholder_token_is_not_treated_as_signed_in(self) -> None:
+        self.assertFalse(is_signed_in_arena_auth_token("placeholder-token"))
+        self.assertFalse(is_signed_in_arena_auth_token("base64-not-valid"))

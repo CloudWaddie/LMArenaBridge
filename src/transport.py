@@ -12,6 +12,7 @@ on main.X remain effective.
 import asyncio
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -151,6 +152,23 @@ _RENDER_TURNSTILE_JS = """async ({ sitekey }) => {
     return out;
   }
 }"""
+
+
+_ARENA_AUTH_COOKIE_RE = re.compile(r"^arena-auth-prod-v1(\.\d+)?$")
+
+
+def _is_arena_auth_cookie_name(name: str) -> bool:
+    return bool(_ARENA_AUTH_COOKIE_RE.match(str(name or "")))
+
+
+async def _clear_arena_auth_cookies(context) -> None:
+    """Remove all existing arena-auth-prod-v1 and numbered chunk cookies before replacing."""
+    clear_fn = getattr(context, "clear_cookies", None)
+    if callable(clear_fn):
+        try:
+            await clear_fn(name=_ARENA_AUTH_COOKIE_RE)
+        except TypeError:
+            pass
 
 
 def _build_desired_arena_cookies(
@@ -1027,13 +1045,15 @@ async def fetch_lmarena_stream_via_chrome(
                         existing_names = set()
 
                     cookies_to_add: list[dict] = []
+                    has_auth_update = False
                     for c in desired_cookies:
                         name = str(c.get("name") or "")
                         if not name:
                             continue
-                        # Always ensure the auth cookie matches the selected upstream token.
-                        if name == "arena-auth-prod-v1":
+                        # Always ensure the auth cookie (single or numbered chunks) matches the selected upstream token.
+                        if _is_arena_auth_cookie_name(name):
                             cookies_to_add.append(c)
+                            has_auth_update = True
                             continue
 
                         # Do NOT overwrite/inject Cloudflare or reCAPTCHA cookies in the persistent profile.
@@ -1046,6 +1066,8 @@ async def fetch_lmarena_stream_via_chrome(
                             continue
                         cookies_to_add.append(c)
 
+                    if has_auth_update:
+                        await _clear_arena_auth_cookies(context)
                     if cookies_to_add:
                         await context.add_cookies(cookies_to_add)
                 except Exception:
@@ -2605,17 +2627,21 @@ async def camoufox_proxy_worker():
                         use_job_token = True
                     else:
                         try:
-                            from .account_recovery import is_anonymous_arena_auth_token
+                            from .account_recovery import (
+                                is_anonymous_arena_auth_token,
+                                is_signed_in_arena_auth_token,
+                            )
 
                             if _m().is_arena_auth_token_expired(browser_auth_cookie, skew_seconds=60) or (
                                 is_anonymous_arena_auth_token(browser_auth_cookie)
-                                and not is_anonymous_arena_auth_token(auth_token)
+                                and is_signed_in_arena_auth_token(auth_token)
                             ):
                                 use_job_token = True
                         except Exception:
                             use_job_token = True
                 
                 if use_job_token:
+                    await _clear_arena_auth_cookies(context)
                     # Playwright rejects cookie specs with both url and path; split >3180-char SSR tokens.
                     chunks = [auth_token[i : i + 3180] for i in range(0, len(auth_token), 3180)]
                     origins = _arena_origin_candidates(str(getattr(page, "url", "") or ""))

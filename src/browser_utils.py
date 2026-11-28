@@ -392,6 +392,10 @@ async def _cancel_background_task(task: Optional["asyncio.Task"], *, timeout_sec
     task.cancel()
     try:
         await asyncio.wait_for(task, timeout=float(timeout_seconds))
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and getattr(current, "cancelling", lambda: 0)():
+            raise
     except Exception:
         pass
 

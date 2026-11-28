@@ -1,10 +1,11 @@
 import base64
 import json
+import os
+from pathlib import Path
+import tempfile
 import time
 import unittest
-from unittest.mock import AsyncMock
-
-import pytest
+from unittest.mock import AsyncMock, patch
 
 from src.account_recovery import (
     _extract_arena_auth_from_cookies,
@@ -75,37 +76,41 @@ class TestAccountRecoveryHelpers(unittest.TestCase):
         )
 
 
-@pytest.mark.asyncio
-async def test_signup_recovery_persists_managed_account_and_token(tmp_path, monkeypatch):
-    from src import account_recovery, main
+class TestAccountRecoveryPersistence(unittest.IsolatedAsyncioTestCase):
+    async def test_signup_recovery_persists_managed_account_and_token(self) -> None:
+        from src import account_recovery, main
 
-    config_path = tmp_path / "config.json"
-    config_path.write_text(json.dumps({"auth_tokens": ["expired", "added-on-disk"]}))
-    monkeypatch.setattr(main, "CONFIG_FILE", str(config_path))
-    monkeypatch.setattr(main, "EPHEMERAL_ARENA_AUTH_TOKEN", "")
-    monkeypatch.setenv("LM_ALLOW_RECOVERY_IN_TESTS", "1")
-    monkeypatch.delenv("LM_ARENA_EMAIL", raising=False)
-    monkeypatch.delenv("LM_ARENA_PASSWORD", raising=False)
-    monkeypatch.setenv("LM_IMAP_HOST", "imap.example.com")
-    monkeypatch.setenv("LM_IMAP_USER", "mailbox@example.com")
-    monkeypatch.setenv("LM_IMAP_PASSWORD", "test-mailbox-password")
-    monkeypatch.setenv("LM_IMAP_PORT", "993")
-    monkeypatch.setenv("LM_SIGNUP_EMAIL", "arena@example.com")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.json"
+            config_path.write_text(json.dumps({"auth_tokens": ["expired", "added-on-disk"]}))
+            token = _make_session_token(int(time.time()) + 3600, is_anonymous=False)
+            signup = AsyncMock(return_value=(token, "test-account-password"))
+            env = {
+                "LM_ALLOW_RECOVERY_IN_TESTS": "1",
+                "LM_ARENA_EMAIL": "",
+                "LM_ARENA_PASSWORD": "",
+                "LM_IMAP_HOST": "imap.example.com",
+                "LM_IMAP_USER": "mailbox@example.com",
+                "LM_IMAP_PASSWORD": "test-mailbox-password",
+                "LM_IMAP_PORT": "993",
+                "LM_SIGNUP_EMAIL": "arena@example.com",
+            }
+            with (
+                patch.object(main, "CONFIG_FILE", str(config_path)),
+                patch.object(main, "EPHEMERAL_ARENA_AUTH_TOKEN", ""),
+                patch.dict(os.environ, env, clear=False),
+                patch.object(account_recovery, "signup_arena_email_account", signup),
+            ):
+                recovered = await account_recovery.recover_arena_auth_session(
+                    old_token="expired", config={"auth_tokens": ["expired"]}
+                )
 
-    token = _make_session_token(int(time.time()) + 3600, is_anonymous=False)
-    signup = AsyncMock(return_value=(token, "test-account-password"))
-    monkeypatch.setattr(account_recovery, "signup_arena_email_account", signup)
-
-    recovered = await account_recovery.recover_arena_auth_session(
-        old_token="expired", config={"auth_tokens": ["expired"]}
-    )
-
-    signup.assert_awaited_once()
-    assert recovered == token
-    saved = json.loads(config_path.read_text())
-    assert saved["auth_tokens"] == [token, "added-on-disk"]
-    assert saved["managed_account"]["address"] == "arena@example.com"
-    assert saved["managed_account"]["password"] == "test-account-password"
+            signup.assert_awaited_once()
+            self.assertEqual(recovered, token)
+            saved = json.loads(config_path.read_text())
+            self.assertEqual(saved["auth_tokens"], [token, "added-on-disk"])
+            self.assertEqual(saved["managed_account"]["address"], "arena@example.com")
+            self.assertEqual(saved["managed_account"]["password"], "test-account-password")
 
 
 class TestCamoufoxNotInstalledWorkerExit(unittest.IsolatedAsyncioTestCase):
@@ -131,3 +136,39 @@ class TestCamoufoxNotInstalledWorkerExit(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(main.last_userscript_poll, 0.0)
         self.assertEqual(main.USERSCRIPT_PROXY_LAST_POLL_AT, 0.0)
+
+
+class TestAuthCookieReplacementHelpers(unittest.IsolatedAsyncioTestCase):
+    async def test_clear_arena_auth_cookies_removes_base_and_numbered_chunks(self) -> None:
+        from src import transport
+
+        class FakeContext:
+            def __init__(self) -> None:
+                self.cleared_patterns = []
+
+            async def clear_cookies(self, *, name=None) -> None:
+                self.cleared_patterns.append(name)
+
+        ctx = FakeContext()
+        await transport._clear_arena_auth_cookies(ctx)
+        self.assertEqual(len(ctx.cleared_patterns), 1)
+        pat = ctx.cleared_patterns[0]
+        self.assertTrue(pat.match("arena-auth-prod-v1"))
+        self.assertTrue(pat.match("arena-auth-prod-v1.0"))
+        self.assertTrue(pat.match("arena-auth-prod-v1.2"))
+        self.assertFalse(pat.match("cf_clearance"))
+        self.assertTrue(transport._is_arena_auth_cookie_name("arena-auth-prod-v1.1"))
+        self.assertFalse(transport._is_arena_auth_cookie_name("arena-auth-prod-v1.foo"))
+
+    def test_placeholder_token_is_not_treated_as_signed_in(self) -> None:
+        self.assertFalse(is_signed_in_arena_auth_token("placeholder-token"))
+        self.assertFalse(is_signed_in_arena_auth_token("base64-not-valid"))
+
+    async def test_cancel_background_task_swallows_child_cancelled_error(self) -> None:
+        import asyncio
+        from src.browser_utils import _cancel_background_task
+
+        task = asyncio.create_task(asyncio.sleep(10))
+        await asyncio.sleep(0)
+        await _cancel_background_task(task)
+        self.assertTrue(task.cancelled())

@@ -12,6 +12,7 @@ on main.X remain effective.
 import asyncio
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -153,6 +154,23 @@ _RENDER_TURNSTILE_JS = """async ({ sitekey }) => {
 }"""
 
 
+_ARENA_AUTH_COOKIE_RE = re.compile(r"^arena-auth-prod-v1(\.\d+)?$")
+
+
+def _is_arena_auth_cookie_name(name: str) -> bool:
+    return bool(_ARENA_AUTH_COOKIE_RE.match(str(name or "")))
+
+
+async def _clear_arena_auth_cookies(context) -> None:
+    """Remove all existing arena-auth-prod-v1 and numbered chunk cookies before replacing."""
+    clear_fn = getattr(context, "clear_cookies", None)
+    if callable(clear_fn):
+        try:
+            await clear_fn(name=_ARENA_AUTH_COOKIE_RE)
+        except TypeError:
+            pass
+
+
 def _build_desired_arena_cookies(
     config: dict, auth_token: str = "", *, include_grecaptcha: bool = True
 ) -> list[dict]:
@@ -179,7 +197,13 @@ def _build_desired_arena_cookies(
         for domain in (".lmarena.ai", ".arena.ai")
     ]
     if auth_token:
-        desired_cookies.extend(_arena_auth_cookie_specs(auth_token))
+        if len(auth_token) > 3180:
+            chunks = [auth_token[i : i + 3180] for i in range(0, len(auth_token), 3180)]
+            for origin in _arena_origin_candidates(None):
+                for idx, chunk in enumerate(chunks):
+                    desired_cookies.append({"name": f"arena-auth-prod-v1.{idx}", "value": chunk, "url": origin})
+        else:
+            desired_cookies.extend(_arena_auth_cookie_specs(auth_token))
     return desired_cookies
 
 
@@ -285,6 +309,17 @@ async def _run_in_page_streaming_fetch(
             result = meta
 
         status_code = int(result.get("status") or 0)
+        if status_code >= 400 and not result.get("text"):
+            try:
+                await asyncio.wait_for(asyncio.shield(fetch_task), timeout=3.0)
+            except Exception:
+                pass
+            err_lines: list[str] = []
+            while not lines_queue.empty():
+                err_lines.append(str(lines_queue.get_nowait()))
+            if err_lines:
+                result["text"] = "\n".join(err_lines)
+
         if status_code == HTTPStatus.TOO_MANY_REQUESTS and attempt < max_recaptcha_attempts - 1:
             if fixed_429_sleep is not None:
                 sleep_seconds = fixed_429_sleep
@@ -1021,13 +1056,15 @@ async def fetch_lmarena_stream_via_chrome(
                         existing_names = set()
 
                     cookies_to_add: list[dict] = []
+                    has_auth_update = False
                     for c in desired_cookies:
                         name = str(c.get("name") or "")
                         if not name:
                             continue
-                        # Always ensure the auth cookie matches the selected upstream token.
-                        if name == "arena-auth-prod-v1":
+                        # Always ensure the auth cookie (single or numbered chunks) matches the selected upstream token.
+                        if _is_arena_auth_cookie_name(name):
                             cookies_to_add.append(c)
+                            has_auth_update = True
                             continue
 
                         # Do NOT overwrite/inject Cloudflare or reCAPTCHA cookies in the persistent profile.
@@ -1040,6 +1077,8 @@ async def fetch_lmarena_stream_via_chrome(
                             continue
                         cookies_to_add.append(c)
 
+                    if has_auth_update:
+                        await _clear_arena_auth_cookies(context)
                     if cookies_to_add:
                         await context.add_cookies(cookies_to_add)
                 except Exception:
@@ -2599,18 +2638,34 @@ async def camoufox_proxy_worker():
                         use_job_token = True
                     else:
                         try:
-                            if _m().is_arena_auth_token_expired(browser_auth_cookie, skew_seconds=60):
+                            from .account_recovery import (
+                                is_anonymous_arena_auth_token,
+                                is_signed_in_arena_auth_token,
+                            )
+
+                            if _m().is_arena_auth_token_expired(browser_auth_cookie, skew_seconds=60) or (
+                                is_anonymous_arena_auth_token(browser_auth_cookie)
+                                and is_signed_in_arena_auth_token(auth_token)
+                            ):
                                 use_job_token = True
                         except Exception:
                             use_job_token = True
                 
                 if use_job_token:
-                    await context.add_cookies(
-                        _arena_auth_cookie_specs(
-                            auth_token,
-                            page_url=str(getattr(page, "url", "") or ""),
-                        )
-                    )
+                    await _clear_arena_auth_cookies(context)
+                    # Playwright rejects cookie specs with both url and path; split >3180-char SSR tokens.
+                    chunks = [auth_token[i : i + 3180] for i in range(0, len(auth_token), 3180)]
+                    origins = _arena_origin_candidates(str(getattr(page, "url", "") or ""))
+                    specs = [
+                        {
+                            "name": f"arena-auth-prod-v1.{idx}" if len(chunks) > 1 else "arena-auth-prod-v1",
+                            "value": chunk,
+                            "url": origin,
+                        }
+                        for origin in origins
+                        for idx, chunk in enumerate(chunks)
+                    ]
+                    await context.add_cookies(specs)
                 elif browser_auth_cookie and not use_job_token:
                     _m().debug_print("🦊 Camoufox proxy: using valid browser auth cookie (job token is empty or invalid).")
             except Exception:

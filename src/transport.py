@@ -309,6 +309,17 @@ async def _run_in_page_streaming_fetch(
             result = meta
 
         status_code = int(result.get("status") or 0)
+        if status_code >= 400 and not result.get("text"):
+            try:
+                await asyncio.wait_for(asyncio.shield(fetch_task), timeout=3.0)
+            except Exception:
+                pass
+            err_lines: list[str] = []
+            while not lines_queue.empty():
+                err_lines.append(str(lines_queue.get_nowait()))
+            if err_lines:
+                result["text"] = "\n".join(err_lines)
+
         if status_code == HTTPStatus.TOO_MANY_REQUESTS and attempt < max_recaptcha_attempts - 1:
             if fixed_429_sleep is not None:
                 sleep_seconds = fixed_429_sleep

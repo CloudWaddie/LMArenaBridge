@@ -110,6 +110,14 @@ from .vision_solver import (
     VisionSolverConfig,
     VISION_SOLVER_AVAILABLE,
 )
+from .tool_calling import (
+    anthropic_to_openai_request,
+    build_prompt_from_messages,
+    extract_tool_names,
+    get_tool_calling_mode,
+    openai_response_to_anthropic,
+    parse_tool_calls_from_text,
+)
 
 # Aliases for backward compatibility
 DEBUG = constants.DEBUG
@@ -2525,26 +2533,44 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             # Don't fail the request if usage logging fails
             debug_print(f"⚠️  Failed to log usage stats: {e}")
 
-        # Extract system prompt if present and prepend to first user message
-        system_prompt = ""
-        system_messages = [m for m in messages if m.get("role") == "system"]
-        if system_messages:
-            system_prompt = "\n\n".join([_coerce_message_content_to_text(m.get("content", "")) for m in system_messages])
-            debug_print(f"📋 System prompt found: {system_prompt[:100]}..." if len(system_prompt) > 100 else f"📋 System prompt: {system_prompt}")
-        
+        # Resolve tool calling mode & validate if tools are supplied
+        tools = body.get("tools")
+        tool_choice = body.get("tool_choice")
+        tool_mode = get_tool_calling_mode(get_config())
+        if tools and tool_mode == "error":
+            raise HTTPException(
+                status_code=400,
+                detail="Tool calling is disabled (tool_calling_mode='error'). Set tool_calling_mode to 'json' or 'xml' to enable.",
+            )
+        tool_names = extract_tool_names(tools)
+        tools_active = bool(tools) and tool_mode in ("json", "xml") and tool_choice != "none"
+
         # Process last message content (may include images)
         try:
             last_message_content = messages[-1].get("content", "")
             try:
-                prompt, experimental_attachments = await process_message_content(last_message_content, model_capabilities)
+                last_message_text, experimental_attachments = await process_message_content(
+                    last_message_content, model_capabilities
+                )
             except Exception as e:
                 debug_print(f"❌ Failed to process message content: {e}")
                 raise HTTPException(status_code=400, detail=f"Invalid message content: {str(e)}")
-            
-            # If there's a system prompt and this is the first user message, prepend it
-            if system_prompt:
-                prompt = f"{system_prompt}\n\n{prompt}"
-                debug_print(f"✅ System prompt prepended to user message")
+
+            non_system_messages = [m for m in messages if m.get("role") != "system"]
+            stored_count = len(session.get("messages", [])) if isinstance(session, dict) else 0
+            # Only treat as an Arena follow-up when Arena already holds the prior turns.
+            is_followup_session = bool(session) and len(non_system_messages) > 1 and stored_count >= len(non_system_messages) - 1
+            prompt = build_prompt_from_messages(
+                messages,
+                last_message_text,
+                is_followup_session=is_followup_session,
+                tools=tools,
+                tool_choice=tool_choice,
+                tool_mode=tool_mode,
+                max_length=113567,
+            )
+        except HTTPException:
+            raise
         except Exception as e:
             debug_print(f"❌ Failed to process message content: {e}")
             raise HTTPException(
@@ -3740,7 +3766,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         try:
                                             text_chunk = json.loads(line[3:])
                                             response_text += text_chunk
-                                            yield _sse_chunk({"content": text_chunk})
+                                            if not tools_active:
+                                                yield _sse_chunk({"content": text_chunk})
                                         except json.JSONDecodeError:
                                             continue
                                     
@@ -3749,7 +3776,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         media_text = _extract_arena_media_markdown(line)
                                         if media_text:
                                             response_text += media_text
-                                            yield _sse_chunk({"content": media_text})
+                                            if not tools_active:
+                                                yield _sse_chunk({"content": media_text})
                                     
                                     # Parse citation-source tool-call deltas.
                                     elif line.startswith("ac:"):
@@ -3766,6 +3794,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     elif line.startswith("ad:"):
                                         try:
                                             finish_reason = json.loads(line[3:]).get("finishReason", "stop")
+                                            if tools_active:
+                                                rem_text, parsed_calls = parse_tool_calls_from_text(
+                                                    response_text, mode=tool_mode, allowed_names=tool_names
+                                                )
+                                                if rem_text:
+                                                    yield _sse_chunk({"content": rem_text})
+                                                if parsed_calls:
+                                                    yield _sse_chunk(
+                                                        {
+                                                            "tool_calls": [
+                                                                {"index": i, **tc}
+                                                                for i, tc in enumerate(parsed_calls)
+                                                            ]
+                                                        }
+                                                    )
+                                                    finish_reason = "tool_calls"
                                             yield _sse_chunk({}, finish_reason=finish_reason)
                                         except json.JSONDecodeError:
                                             continue
@@ -3783,7 +3827,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 if "content" in delta:
                                                     c_chunk = str(delta["content"] or "")
                                                     response_text += c_chunk
-                                                    yield _sse_chunk({"content": c_chunk})
+                                                    if not tools_active:
+                                                        yield _sse_chunk({"content": c_chunk})
                                         except Exception:
                                             pass
 
@@ -4367,11 +4412,20 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 )
                 debug_print(f"💾 Updated existing session for conversation {conversation_id}")
 
-            # Build message object with reasoning and citations if present
-            message_obj = {
+            # Build message object with reasoning, tool_calls, and citations if present
+            parsed_tool_calls: list[dict] = []
+            final_text = response_text.strip()
+            if tools_active:
+                final_text, parsed_tool_calls = parse_tool_calls_from_text(
+                    final_text, mode=tool_mode, allowed_names=tool_names
+                )
+            message_obj: dict[str, Any] = {
                 "role": "assistant",
-                "content": response_text.strip(),
+                "content": final_text if (final_text or not parsed_tool_calls) else None,
             }
+            if parsed_tool_calls:
+                message_obj["tool_calls"] = parsed_tool_calls
+                finish_reason = "tool_calls"
             if reasoning_text:
                 message_obj["reasoning_content"] = reasoning_text.strip()
             if citations:
@@ -4421,7 +4475,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 "choices": [{
                     "index": 0,
                     "message": message_obj,
-                    "finish_reason": "stop"
+                    "finish_reason": finish_reason or "stop"
                 }],
                 "usage": usage_obj
             }
@@ -4536,9 +4590,13 @@ class AnthropicMessageRequest(BaseModel):
     model: str
     messages: List[Dict[str, Any]]
     max_tokens: int
-    system: Optional[str] = None
+    system: Optional[Any] = None
     temperature: Optional[float] = None
     stream: Optional[bool] = False
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
+    thinking: Optional[Dict[str, Any]] = None
+    metadata: Optional[Dict[str, Any]] = None
 
 
 @app.post("/api/v1/messages")
@@ -4554,35 +4612,9 @@ async def anthropic_messages(request: AnthropicMessageRequest, raw_request: Requ
     debug_print(f"💬 Messages: {len(request.messages)}")
     debug_print(f"🌊 Stream: {request.stream}")
 
-    # Convert Anthropic messages to OpenAI format
-    openai_messages = []
-    for msg in request.messages:
-        role = msg.get("role", "user")
-        content = msg.get("content", "")
-        if isinstance(content, list):
-            # Handle content blocks
-            text_parts = []
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    text_parts.append(block.get("text", ""))
-            content = "\n".join(text_parts)
-        openai_messages.append({"role": role, "content": content})
-
-    # Add system message if present
-    if request.system:
-        openai_messages.insert(0, {"role": "system", "content": request.system})
-
-    # Build OpenAI-style request body
-    openai_body = {
-        "model": request.model,
-        "messages": openai_messages,
-        "max_tokens": request.max_tokens,
-        "stream": request.stream,
-    }
-    if request.temperature is not None:
-        openai_body["temperature"] = request.temperature
-
-    debug_print(f"📦 Converted to OpenAI format")
+    openai_body = anthropic_to_openai_request(request)
+    openai_messages = openai_body["messages"]
+    debug_print("📦 Converted to OpenAI format")
 
     # Create a mock request object for the chat completions handler
     class MockRequest:
@@ -4602,22 +4634,20 @@ async def anthropic_messages(request: AnthropicMessageRequest, raw_request: Requ
         async def anthropic_stream_generator():
             message_id = f"msg_{uuid.uuid4()}"
             accumulated_text = ""
+            emitted_tool_calls: list[dict[str, Any]] = []
             buffer = ""
-            
-            # Send message_start
-            yield f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': message_id, 'type': 'message', 'role': 'assistant', 'content': [], 'model': request.model, 'stop_reason': None, 'usage': {'input_tokens': sum(len(str(m.get('content', ''))) for m in openai_messages), 'output_tokens': 0}}})}\n\n"
+            block_idx = 0
+            text_block_started = False
 
-            # Send content_block_start
-            yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
+            yield f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': message_id, 'type': 'message', 'role': 'assistant', 'content': [], 'model': request.model, 'stop_reason': None, 'usage': {'input_tokens': sum(len(str(m.get('content', ''))) for m in openai_messages), 'output_tokens': 0}}})}\n\n"
 
             try:
                 result = await api_chat_completions(mock_request, api_key)
 
-                # Return error for dict response (error case)
                 if isinstance(result, dict) and result.get("error"):
                     yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'message': result['error'].get('message', 'Unknown error'), 'type': result['error'].get('type', 'invalid_request_error')}})}\n\n"
                     return
-                
+
                 if isinstance(result, StreamingResponse):
                     async for chunk in result.body_iterator:
                         chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else str(chunk)
@@ -4633,10 +4663,15 @@ async def anthropic_messages(request: AnthropicMessageRequest, raw_request: Requ
                             try:
                                 chunk_data = json.loads(data)
                                 delta = chunk_data.get("choices", [{}])[0].get("delta", {})
-                                if "content" in delta:
+                                if "content" in delta and delta["content"]:
+                                    if not text_block_started:
+                                        yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_idx, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
+                                        text_block_started = True
                                     content = delta["content"]
                                     accumulated_text += content
-                                    yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': content}})}\n\n"
+                                    yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_idx, 'delta': {'type': 'text_delta', 'text': content}})}\n\n"
+                                if delta.get("tool_calls"):
+                                    emitted_tool_calls.extend(delta["tool_calls"])
                             except json.JSONDecodeError:
                                 continue
                 else:
@@ -4647,13 +4682,20 @@ async def anthropic_messages(request: AnthropicMessageRequest, raw_request: Requ
                 yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'message': str(e), 'type': 'internal_error'}})}\n\n"
                 return
 
-            # Send content_block_stop
-            yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': 0})}\n\n"
+            if text_block_started:
+                yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_idx})}\n\n"
+                block_idx += 1
 
-            # Send message_delta
-            yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': len(accumulated_text)}})}\n\n"
+            for tc in emitted_tool_calls:
+                fn = tc.get("function") or {}
+                raw_args = fn.get("arguments", "{}")
+                yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_idx, 'content_block': {'type': 'tool_use', 'id': tc.get('id', f'toolu_{uuid.uuid4().hex[:24]}'), 'name': fn.get('name', ''), 'input': {}}})}\n\n"
+                yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_idx, 'delta': {'type': 'input_json_delta', 'partial_json': raw_args if isinstance(raw_args, str) else json.dumps(raw_args)}})}\n\n"
+                yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_idx})}\n\n"
+                block_idx += 1
 
-            # Send message_stop
+            stop_reason = "tool_use" if emitted_tool_calls else "end_turn"
+            yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason}, 'usage': {'output_tokens': len(accumulated_text)}})}\n\n"
             yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
 
         return StreamingResponse(
@@ -4700,21 +4742,7 @@ async def anthropic_messages(request: AnthropicMessageRequest, raw_request: Requ
         if isinstance(result, dict) and "error" in result:
             raise HTTPException(status_code=400, detail=result["error"].get("message", "Unknown error"))
 
-        # Convert OpenAI response to Anthropic format
-        choices = result.get("choices", [])
-        content = ""
-        if choices:
-            content = choices[0].get("message", {}).get("content", "")
-
-        return {
-            "id": result.get("id", f"msg_{uuid.uuid4()}"),
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": content}],
-            "model": request.model,
-            "stop_reason": "end_turn",
-            "usage": {"input_tokens": result.get("usage", {}).get("prompt_tokens", 0), "output_tokens": result.get("usage", {}).get("completion_tokens", len(content))}
-        }
+        return openai_response_to_anthropic(result, request.model)
 
 
 if __name__ == "__main__":

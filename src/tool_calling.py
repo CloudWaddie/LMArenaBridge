@@ -1,0 +1,421 @@
+"""Multi-turn message history serialization and toggleable tool-calling compatibility layer.
+
+Arena's internal chat endpoint accepts only a single `userMessage.content` string with no
+native `tools` or `messages[]` fields. This module:
+  1. Preserves full client message history (system, user, assistant, tool) when starting a
+     new Arena session, without duplicating system prompts on matching follow-up turns.
+  2. Encodes client tool definitions and parses model tool calls when `tool_calling_mode`
+     is `"json"` (default) or `"xml"`, or disables/rejects them with `"off"` / `"error"`.
+  3. Translates Anthropic Messages API `system` blocks, `tools`, `tool_use`, and `tool_result`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import uuid
+from typing import Any, Optional
+
+VALID_TOOL_CALLING_MODES = ("json", "xml", "off", "error")
+DEFAULT_TOOL_CALLING_MODE = "json"
+
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+_XML_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+
+
+def get_tool_calling_mode(config: Optional[dict] = None) -> str:
+    """Resolve active tool calling mode from LM_TOOL_CALLING_MODE env or config (default: 'json')."""
+    raw = str(
+        os.environ.get("LM_TOOL_CALLING_MODE")
+        or (config.get("tool_calling_mode") if isinstance(config, dict) else "")
+        or DEFAULT_TOOL_CALLING_MODE
+    ).strip().lower()
+    return raw if raw in VALID_TOOL_CALLING_MODES else DEFAULT_TOOL_CALLING_MODE
+
+
+def _coerce_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                btype = item.get("type")
+                if btype == "text":
+                    parts.append(str(item.get("text") or ""))
+                elif btype == "tool_result":
+                    parts.append(_coerce_text(item.get("content")))
+                elif btype == "tool_use":
+                    parts.append(json.dumps({"name": item.get("name"), "arguments": item.get("input", {})}, ensure_ascii=False))
+                elif "text" in item:
+                    parts.append(str(item.get("text") or ""))
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+def extract_tool_names(tools: Optional[list[dict]]) -> set[str]:
+    names: set[str] = set()
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if tool.get("type") == "function" else tool
+        if isinstance(fn, dict) and fn.get("name"):
+            names.add(str(fn["name"]))
+    return names
+
+
+def format_tools_instructions(
+    tools: Optional[list[dict]],
+    tool_choice: Any = None,
+    *,
+    mode: str = DEFAULT_TOOL_CALLING_MODE,
+) -> str:
+    """Format OpenAI tool definitions into compact instructions for the model."""
+    if not tools or mode not in ("json", "xml") or tool_choice == "none":
+        return ""
+
+    specs: list[dict[str, Any]] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if tool.get("type") == "function" else tool
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        spec: dict[str, Any] = {"name": fn["name"]}
+        if fn.get("description"):
+            spec["description"] = fn["description"]
+        if fn.get("parameters") is not None:
+            spec["parameters"] = fn["parameters"]
+        specs.append(spec)
+    if not specs:
+        return ""
+
+    choice_note = ""
+    if tool_choice == "required":
+        choice_note = " You MUST invoke at least one tool in this turn."
+    elif isinstance(tool_choice, dict):
+        forced = (tool_choice.get("function") or {}).get("name") or tool_choice.get("name")
+        if forced:
+            choice_note = f' You MUST call the tool named "{forced}" in this turn.'
+
+    if mode == "xml":
+        fmt = (
+            'To call a tool, output one or more `<tool_call>{"name": "<tool_name>", "arguments": {<json_args>}}</tool_call>` blocks. '
+            "Do not fabricate tool results; wait for the user to provide them."
+        )
+    else:
+        fmt = (
+            'To call one or more tools, respond with a fenced JSON block of the exact shape:\n'
+            '```json\n{"tool_calls": [{"name": "<tool_name>", "arguments": {<json_args>}}]}\n```\n'
+            "Do not fabricate tool results; wait for the tool output to be provided."
+        )
+
+    return (
+        "Available tools:\n"
+        f"{json.dumps(specs, ensure_ascii=False)}\n"
+        f"{fmt}{choice_note}"
+    )
+
+
+def _format_single_message(msg: dict, *, override_text: Optional[str] = None) -> str:
+    role = str(msg.get("role") or "user").lower()
+    text = override_text if override_text is not None else _coerce_text(msg.get("content"))
+    if role == "tool":
+        name = msg.get("name") or msg.get("tool_call_id") or "tool"
+        return f"Tool ({name}) result:\n{text}"
+    if role == "assistant":
+        parts = [text] if text else []
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            calls_compact = []
+            for tc in tool_calls:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and fn.get("name"):
+                    args = fn.get("arguments", "{}")
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except Exception:
+                            pass
+                    calls_compact.append({"name": fn["name"], "arguments": args})
+            if calls_compact:
+                parts.append(f"```json\n{json.dumps({'tool_calls': calls_compact}, ensure_ascii=False)}\n```")
+        return "Assistant:\n" + "\n".join(parts)
+    return f"User:\n{text}"
+
+
+def build_prompt_from_messages(
+    messages: list[dict],
+    last_message_text: str,
+    *,
+    is_followup_session: bool = False,
+    tools: Optional[list[dict]] = None,
+    tool_choice: Any = None,
+    tool_mode: str = DEFAULT_TOOL_CALLING_MODE,
+    max_length: int = 113567,
+) -> str:
+    """Build the Arena `userMessage.content` prompt while preserving history and tool schemas."""
+    system_parts = [_coerce_text(m.get("content")) for m in messages if m.get("role") == "system"]
+    system_prompt = "\n\n".join(p for p in system_parts if p)
+    non_system = [m for m in messages if m.get("role") != "system"]
+    tool_block = format_tools_instructions(tools, tool_choice, mode=tool_mode)
+
+    if is_followup_session and non_system:
+        trailing_tools: list[dict] = []
+        if non_system[-1].get("role") == "tool":
+            for m in reversed(non_system):
+                if m.get("role") == "tool":
+                    trailing_tools.append(m)
+                else:
+                    break
+            trailing_tools.reverse()
+            return "\n\n".join(_format_single_message(m) for m in trailing_tools)
+        return last_message_text
+
+    # Single-turn without tools: keep exact legacy format for full backward compatibility.
+    if len(non_system) <= 1 and not tool_block:
+        if system_prompt and last_message_text:
+            return f"{system_prompt}\n\n{last_message_text}"
+        return last_message_text or system_prompt
+
+    header_parts = [p for p in (system_prompt, tool_block) if p]
+    header = "\n\n".join(header_parts)
+
+    if len(non_system) <= 1:
+        body = last_message_text if non_system and non_system[0].get("role") == "user" else (
+            _format_single_message(non_system[0], override_text=last_message_text) if non_system else ""
+        )
+        return f"{header}\n\n{body}".strip() if header else body
+
+    history_entries = [_format_single_message(m) for m in non_system[:-1]]
+    current_entry = _format_single_message(non_system[-1], override_text=last_message_text)
+
+    def _assemble(hist: list[str]) -> str:
+        sections: list[str] = []
+        if header:
+            sections.append(header)
+        if hist:
+            sections.append("Conversation history:\n" + "\n\n".join(hist))
+        sections.append(current_entry)
+        return "\n\n".join(sections)
+
+    prompt = _assemble(history_entries)
+    while len(prompt) > max_length and history_entries:
+        history_entries.pop(0)
+        prompt = _assemble(history_entries)
+    return prompt
+
+
+def _normalize_tool_call_item(item: Any, allowed_names: Optional[set[str]]) -> Optional[dict]:
+    if not isinstance(item, dict):
+        return None
+    name = str(item.get("name") or "").strip()
+    if not name or (allowed_names and name not in allowed_names):
+        return None
+    args = item.get("arguments", item.get("input", {}))
+    args_str = args if isinstance(args, str) else json.dumps(args if args is not None else {}, ensure_ascii=False)
+    return {
+        "id": f"call_{uuid.uuid4().hex[:24]}",
+        "type": "function",
+        "function": {"name": name, "arguments": args_str},
+    }
+
+
+def parse_tool_calls_from_text(
+    text: str,
+    *,
+    mode: str = DEFAULT_TOOL_CALLING_MODE,
+    allowed_names: Optional[set[str]] = None,
+) -> tuple[str, list[dict]]:
+    """Extract OpenAI-format tool_calls from model text according to `mode` ('json' or 'xml')."""
+    if not text or mode not in ("json", "xml"):
+        return text, []
+
+    found: list[dict] = []
+    spans_to_strip: list[tuple[int, int]] = []
+
+    if mode == "xml":
+        for m in _XML_TOOL_CALL_RE.finditer(text):
+            try:
+                obj = json.loads(m.group(1))
+            except Exception:
+                continue
+            items = obj.get("tool_calls") if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list) else [obj]
+            parsed = [tc for it in items if (tc := _normalize_tool_call_item(it, allowed_names))]
+            if parsed:
+                found.extend(parsed)
+                spans_to_strip.append(m.span())
+    else:
+        for m in _JSON_FENCE_RE.finditer(text):
+            try:
+                obj = json.loads(m.group(1))
+            except Exception:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
+                parsed = [tc for it in obj["tool_calls"] if (tc := _normalize_tool_call_item(it, allowed_names))]
+                if parsed:
+                    found.extend(parsed)
+                    spans_to_strip.append(m.span())
+            elif isinstance(obj, dict) and "name" in obj and ("arguments" in obj or "input" in obj):
+                tc = _normalize_tool_call_item(obj, allowed_names)
+                if tc:
+                    found.append(tc)
+                    spans_to_strip.append(m.span())
+
+        if not found:
+            stripped = text.strip()
+            if stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    obj = json.loads(stripped)
+                except Exception:
+                    obj = None
+                if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
+                    parsed = [tc for it in obj["tool_calls"] if (tc := _normalize_tool_call_item(it, allowed_names))]
+                    if parsed:
+                        return "", parsed
+
+    if not found:
+        return text, []
+
+    out_parts: list[str] = []
+    pos = 0
+    for start, end in spans_to_strip:
+        out_parts.append(text[pos:start])
+        pos = end
+    out_parts.append(text[pos:])
+    remaining = "".join(out_parts).strip()
+    return remaining, found
+
+
+def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
+    """Translate an AnthropicMessageRequest into an OpenAI-compatible chat completions body."""
+    openai_messages: list[dict[str, Any]] = []
+
+    if request.system:
+        sys_text = _coerce_text(request.system)
+        if sys_text:
+            openai_messages.append({"role": "system", "content": sys_text})
+
+    for msg in request.messages:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            text_parts: list[str] = []
+            tool_calls: list[dict[str, Any]] = []
+            tool_results: list[dict[str, Any]] = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "text":
+                    text_parts.append(str(block.get("text") or ""))
+                elif btype == "tool_use":
+                    tool_calls.append(
+                        {
+                            "id": str(block.get("id") or f"call_{uuid.uuid4().hex[:24]}"),
+                            "type": "function",
+                            "function": {
+                                "name": str(block.get("name") or ""),
+                                "arguments": json.dumps(block.get("input", {}), ensure_ascii=False),
+                            },
+                        }
+                    )
+                elif btype == "tool_result":
+                    tool_results.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": str(block.get("tool_use_id") or ""),
+                            "content": _coerce_text(block.get("content")),
+                        }
+                    )
+            if tool_results:
+                openai_messages.extend(tool_results)
+                if text_parts:
+                    openai_messages.append({"role": role, "content": "\n".join(text_parts)})
+            else:
+                entry: dict[str, Any] = {"role": role, "content": "\n".join(text_parts)}
+                if tool_calls:
+                    entry["tool_calls"] = tool_calls
+                openai_messages.append(entry)
+        else:
+            openai_messages.append({"role": role, "content": content})
+
+    openai_body: dict[str, Any] = {
+        "model": request.model,
+        "messages": openai_messages,
+        "max_tokens": request.max_tokens,
+        "stream": request.stream,
+    }
+    if request.temperature is not None:
+        openai_body["temperature"] = request.temperature
+    if getattr(request, "tools", None):
+        openai_body["tools"] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t.get("name", ""),
+                    "description": t.get("description", ""),
+                    "parameters": t.get("input_schema", t.get("parameters", {})),
+                },
+            }
+            for t in request.tools
+            if isinstance(t, dict) and t.get("name")
+        ]
+    tc = getattr(request, "tool_choice", None)
+    if isinstance(tc, dict):
+        t_type = tc.get("type")
+        if t_type == "any":
+            openai_body["tool_choice"] = "required"
+        elif t_type == "tool" and tc.get("name"):
+            openai_body["tool_choice"] = {"type": "function", "function": {"name": tc["name"]}}
+        elif t_type == "none":
+            openai_body["tool_choice"] = "none"
+    return openai_body
+
+
+def openai_response_to_anthropic(result: dict[str, Any], model: str) -> dict[str, Any]:
+    """Convert an OpenAI chat completion response (including tool_calls) into Anthropic format."""
+    choices = result.get("choices") or []
+    msg = choices[0].get("message", {}) if choices else {}
+    text_content = str(msg.get("content") or "")
+    tool_calls = msg.get("tool_calls") or []
+
+    blocks: list[dict[str, Any]] = []
+    if text_content:
+        blocks.append({"type": "text", "text": text_content})
+    for tc in tool_calls:
+        fn = tc.get("function") or {}
+        raw_args = fn.get("arguments", "{}")
+        try:
+            parsed_input = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+        except Exception:
+            parsed_input = {"raw": raw_args}
+        blocks.append(
+            {
+                "type": "tool_use",
+                "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:24]}",
+                "name": fn.get("name", ""),
+                "input": parsed_input,
+            }
+        )
+    if not blocks:
+        blocks.append({"type": "text", "text": ""})
+
+    usage = result.get("usage") or {}
+    return {
+        "id": result.get("id", f"msg_{uuid.uuid4()}"),
+        "type": "message",
+        "role": "assistant",
+        "content": blocks,
+        "model": model,
+        "stop_reason": "tool_use" if tool_calls else "end_turn",
+        "usage": {
+            "input_tokens": usage.get("prompt_tokens", 0),
+            "output_tokens": usage.get("completion_tokens", len(text_content)),
+        },
+    }

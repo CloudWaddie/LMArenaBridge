@@ -52,6 +52,7 @@ def _apply_config_defaults(config: dict) -> None:
     config.setdefault("usage_stats", {})
     config.setdefault("prune_invalid_tokens", False)
     config.setdefault("persist_arena_auth_cookie", True)
+    config.setdefault("tool_calling_mode", "json")
     config.setdefault("camoufox_proxy_window_mode", constants.DEFAULT_CAMOUFOX_PROXY_WINDOW_MODE)
     config.setdefault("camoufox_fetch_window_mode", constants.DEFAULT_CAMOUFOX_FETCH_WINDOW_MODE)
     config.setdefault("chrome_fetch_window_mode", constants.DEFAULT_CHROME_FETCH_WINDOW_MODE)

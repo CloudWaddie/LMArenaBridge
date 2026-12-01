@@ -304,6 +304,122 @@ def uuid7():
     hex_str = f"{uuid_int:032x}"
     return f"{hex_str[0:8]}-{hex_str[8:12]}-{hex_str[12:16]}-{hex_str[16:20]}-{hex_str[20:32]}"
 
+
+DIRECT_BATTLE_SAFE_TURNS = 60
+DIRECT_BATTLE_BATTLE_THRESHOLD = 0.1
+DIRECT_BATTLE_MAX_CANDIDATES = 2000
+
+
+def _seedrandom_arc4(seed: str):
+    """Pure-Python match for Arena's `seedrandom` (ARC4) PRNG used in `getNextBIDTurn`."""
+    key: list[int] = []
+    smear = 0
+    for j, ch in enumerate(seed):
+        idx = j & 255
+        prev = key[idx] if idx < len(key) else 0
+        smear ^= prev * 19
+        val = (smear + ord(ch)) & 255
+        if idx < len(key):
+            key[idx] = val
+        else:
+            key.append(val)
+    if not key:
+        key = [0]
+
+    S = list(range(256))
+    j = 0
+    keylen = len(key)
+    for i in range(256):
+        t = S[i]
+        j = (j + key[i % keylen] + t) & 255
+        S[i] = S[j]
+        S[j] = t
+
+    i_state = 0
+    j_state = 0
+
+    def g(count: int) -> int:
+        nonlocal i_state, j_state
+        r = 0
+        ii = i_state
+        jj = j_state
+        for _ in range(count):
+            ii = (ii + 1) & 255
+            t = S[ii]
+            jj = (jj + t) & 255
+            s_jj = S[jj]
+            S[ii] = s_jj
+            S[jj] = t
+            r = (r << 8) + S[(s_jj + t) & 255]
+        i_state = ii
+        j_state = jj
+        return r
+
+    g(256)
+    start_denom = float(256**6)
+    significance = float(2**52)
+    overflow = significance * 2.0
+
+    def next_double() -> float:
+        n = float(g(6))
+        d = start_denom
+        x = 0
+        while n < significance:
+            n = (n + x) * 256.0
+            d *= 256.0
+            x = g(1)
+        while n >= overflow:
+            n /= 2.0
+            d /= 2.0
+            x >>= 1
+        return (n + x) / d
+
+    return next_double
+
+
+def count_safe_direct_battle_turns(
+    session_id: str,
+    *,
+    max_turns: int = DIRECT_BATTLE_SAFE_TURNS,
+    threshold: float = DIRECT_BATTLE_BATTLE_THRESHOLD,
+) -> int:
+    """Return how many consecutive follow-up turns (n=2..max_turns+1) avoid a BID battle roll (< threshold)."""
+    rng = _seedrandom_arc4(str(session_id))
+    # getNextBIDTurn does: r = s(); for (; n > 0;) r = s(), n--; return r < threshold ? "battle" : "direct"
+    # Turn 1 (n=1) is always direct; follow-up turns start at n=2 (the 3rd call to s()).
+    rng()
+    rng()
+    safe = 0
+    for _ in range(max_turns):
+        if rng() < threshold:
+            break
+        safe += 1
+    return safe
+
+
+def generate_direct_battle_safe_session_id(
+    *,
+    target_turns: int = DIRECT_BATTLE_SAFE_TURNS,
+    threshold: float = DIRECT_BATTLE_BATTLE_THRESHOLD,
+    max_candidates: int = DIRECT_BATTLE_MAX_CANDIDATES,
+) -> str:
+    """Pick a UUIDv7 session ID that avoids `direct-battle` blind battle turns for at least `target_turns` follow-ups."""
+    best_id = ""
+    best_safe = -1
+    prev_id = None
+    for _ in range(max(1, int(max_candidates))):
+        cand = str(uuid7())
+        if cand == prev_id:
+            return best_id or cand
+        prev_id = cand
+        safe = count_safe_direct_battle_turns(cand, max_turns=target_turns, threshold=threshold)
+        if safe >= target_turns:
+            return cand
+        if safe > best_safe:
+            best_safe = safe
+            best_id = cand
+    return best_id or str(uuid7())
+
 def _get_signed_url_expiry(url: str) -> Optional[float]:
     """Extract expiry timestamp from an S3/R2 signed URL."""
     try:
@@ -2207,7 +2323,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             if not session:
                 debug_print("🆕 Creating NEW conversation session")
                 # Generate session_id before message IDs so UUIDv7 timestamps stay monotonic.
-                session_id = str(uuid7())
+                session_id = generate_direct_battle_safe_session_id()
                 conv_id = session_id
                 url = f"https://arena.ai{STREAM_CREATE_EVALUATION_PATH}"
             else:
@@ -3502,7 +3618,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         and http_method.upper() == "POST"
                                         and STREAM_CREATE_EVALUATION_PATH in url
                                     ):
-                                        session_id = str(uuid7())
+                                        session_id = generate_direct_battle_safe_session_id()
                                         user_msg_id = str(uuid7())
                                         model_msg_id = str(uuid7())
                                         payload["id"] = session_id

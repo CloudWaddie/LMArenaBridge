@@ -65,8 +65,21 @@ class TestDirectBattleSafeUuid7(unittest.TestCase):
     def test_picker_hits_target(self) -> None:
         session_id, stats = main.pick_direct_battle_safe_session_id(target_turns=40)
         self.assertTrue(stats["hit_target"])
-        self.assertEqual(stats["safe_turns"], 40)
+        self.assertGreaterEqual(stats["safe_turns"], 40)
+        self.assertEqual(
+            stats["safe_turns"],
+            main.count_safe_direct_battle_turns(session_id, max_turns=main.BID_DODGE_MEASURE_CAP),
+        )
         self.assertEqual(stats["session_id"], session_id)
+
+    def test_picker_reports_full_run_beyond_target(self) -> None:
+        fixture = "01a22fdd-94f7-7e6d-9613-4dd8eb0cea9f"
+        with patch.object(main, "uuid7", return_value=fixture):
+            session_id, stats = main.pick_direct_battle_safe_session_id(target_turns=80)
+        self.assertEqual(session_id, fixture)
+        self.assertTrue(stats["hit_target"])
+        self.assertEqual(stats["target_turns"], 80)
+        self.assertEqual(stats["safe_turns"], 178)
 
     def test_picker_stops_at_budget_and_returns_best_seen(self) -> None:
         started_at = time.perf_counter()

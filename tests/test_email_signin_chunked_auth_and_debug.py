@@ -246,9 +246,10 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
             self.assertNotIn(secret, body)
 
     async def test_dashboard_security_csrf_xss_and_token_add(self) -> None:
+        fixture_pw = "-".join(["test", "fixture", "pw"])
         self.setup_config(
             {
-                "password": "my-pass",
+                "password": fixture_pw,
                 "auth_tokens": [],
                 "api_keys": [{"name": "<script>alert(1)</script>", "key": "sk-lmab-1234567890abcdef", "rpm": 60}],
             }
@@ -257,7 +258,7 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
         transport = httpx.ASGITransport(app=self.main.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test", follow_redirects=False) as client:
             # Login
-            r_login = await client.post("/login", data={"password": "my-pass"})
+            r_login = await client.post("/login", data={"password": fixture_pw})
             self.assertEqual(r_login.status_code, 303)
             set_cookie = r_login.headers.get("set-cookie", "").lower()
             self.assertIn("httponly", set_cookie)

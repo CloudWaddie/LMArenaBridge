@@ -484,7 +484,7 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> Optional[str]:
             executable_path=chrome_path,
             headless=False,  # Headful for better reCAPTCHA score/warmup
             user_agent=user_agent or None,
-            **_m().browser_proxy_kwargs(config),
+            **(await _m().browser_proxy_kwargs(config)),
             args=[
                 "--disable-blink-features=AutomationControlled",
                 "--no-first-run",
@@ -638,7 +638,7 @@ async def get_recaptcha_v3_token() -> Optional[str]:
         # Use main world (main_world_eval=True) to access wrappedJSObject properly.
         # This bypasses Firefox's Xray wrapper for cross-origin reCAPTCHA objects.
         async with _m().AsyncCamoufox(
-            headless=True, main_world_eval=True, **_m().browser_proxy_kwargs(config)
+            headless=True, main_world_eval=True, **(await _m().browser_proxy_kwargs(config))
         ) as browser:
             context = await browser.new_context()
             if cf_clearance:

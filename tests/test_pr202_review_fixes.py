@@ -1,3 +1,5 @@
+import asyncio
+import base64
 import re
 import time
 from unittest.mock import AsyncMock, patch
@@ -40,13 +42,60 @@ class TestPr202ReviewFixes(BaseBridgeTest):
         adapter = scraper.get_adapter("https://arena.ai/")
         adapter.proxy_manager_for(self.main.get_requests_proxies(cfg)["https"])
 
-    def test_playwright_proxy_translation(self) -> None:
-        cfg = {"proxy_url": "socks5h://us%40er:" + "p%3Ass" + "@proxy.example.com:1080"}
+    async def test_playwright_proxy_translation(self) -> None:
         self.assertEqual(
-            self.main.get_playwright_proxy(cfg),
-            {"server": "socks5://proxy.example.com:1080", "username": "us@er", "password": ":".join(["p", "ss"])},
+            await self.main.get_playwright_proxy({"proxy_url": "socks5h://proxy.example.com:1080"}),
+            {"server": "socks5://proxy.example.com:1080"},
         )
-        self.assertEqual(self.main.browser_proxy_kwargs({"proxy_url": ""}), {})
+        self.assertEqual(
+            await self.main.get_playwright_proxy({"proxy_url": "http://us%40er:" + "p%3Ass" + "@proxy.example.com"}),
+            {"server": "http://proxy.example.com:80", "username": "us@er", "password": ":".join(["p", "ss"])},
+        )
+        self.assertEqual(
+            await self.main.get_playwright_proxy({"proxy_url": "https://[::1]"}), {"server": "https://[::1]:443"}
+        )
+        self.assertEqual(await self.main.browser_proxy_kwargs({"proxy_url": ""}), {})
+        with self.assertRaises(ValueError):
+            await self.main.browser_proxy_kwargs({"proxy_url": "http://[::1"})
+
+    async def test_authenticated_socks_proxy_goes_through_local_bridge(self) -> None:
+        from tests._socks_test_utils import FakeHttpOrigin, FakeSocks5Server
+
+        user, secret = "bridge-user", "-".join(["bridge", "fixture"])
+        async with FakeSocks5Server(user, secret) as socks, FakeHttpOrigin() as origin:
+            upstream = f"socks5h://{user}:{secret}@127.0.0.1:{socks.port}"
+            proxy = await self.main.get_playwright_proxy({"proxy_url": upstream})
+            self.assertTrue(proxy["server"].startswith("http://127.0.0.1:"))
+            self.assertNotIn(secret, str(proxy))
+            self.assertEqual(await self.main.get_playwright_proxy({"proxy_url": upstream}), proxy)
+
+            bridge = proxy["server"].replace("http://", f"http://{proxy['username']}:{proxy['password']}@")
+            async with httpx.AsyncClient(proxy=bridge) as client:
+                r = await client.get(f"http://origin.test:{origin.port}/hello?x=1")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.text, "GET /hello?x=1")
+            self.assertEqual(socks.connections, [("origin.test", origin.port)])
+
+            # CONNECT tunnel (what browsers use for https)
+            reader, writer = await asyncio.open_connection("127.0.0.1", int(proxy["server"].rsplit(":", 1)[1]))
+            auth = base64.b64encode(f"{proxy['username']}:{proxy['password']}".encode()).decode()
+            writer.write(
+                f"CONNECT origin.test:{origin.port} HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n".encode()
+            )
+            self.assertIn(b" 200 ", await reader.readuntil(b"\r\n\r\n"))
+            writer.write(b"GET /tunnel HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
+            self.assertTrue((await reader.read()).endswith(b"GET /tunnel"))
+            writer.close()
+
+            # Bridge refuses unauthenticated local clients and reports bad upstream credentials.
+            async with httpx.AsyncClient(proxy=proxy["server"]) as client:
+                self.assertEqual((await client.get(f"http://origin.test:{origin.port}/")).status_code, 407)
+            bad = await self.main.get_playwright_proxy(
+                {"proxy_url": f"socks5h://{user}:wrong@127.0.0.1:{socks.port}"}
+            )
+            bad_url = bad["server"].replace("http://", f"http://{bad['username']}:{bad['password']}@")
+            async with httpx.AsyncClient(proxy=bad_url) as client:
+                self.assertEqual((await client.get(f"http://origin.test:{origin.port}/")).status_code, 502)
 
     def test_split_tokens_canonicalized_for_refresh_and_uploads(self) -> None:
         tok = _make_long_session_token(int(time.time()) - 60)
@@ -125,7 +174,7 @@ class TestPr202ReviewFixes(BaseBridgeTest):
             csrf = await self._login(client)
             dbg = await client.get("/debug")
             self.assertIn("proxy_scheme: invalid", dbg.text)
-            for bad in ("http://[::1", "ftp://proxy.example.com:21", "http://proxy.example.com"):
+            for bad in ("http://[::1", "ftp://proxy.example.com:21", "socks5://proxy.example.com"):
                 r = await client.post("/save-proxy", data={"proxy_url": bad, "csrf_token": csrf})
                 self.assertIn("notice=proxy_invalid", r.headers["location"], bad)
         self.assertEqual(self.main.get_config()["proxy_url"], "http://[::1")
@@ -158,3 +207,4 @@ class TestPr202ReviewFixes(BaseBridgeTest):
             )
             self.assertIn("notice=account_incomplete", r.headers["location"])
         self.assertEqual(self.main.get_config()["arena_email"], "old@example.com")
+

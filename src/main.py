@@ -875,7 +875,7 @@ async def get_initial_data():
     await _refresh_public_model_catalog()
     try:
         async with AsyncCamoufox(
-            headless=True, main_world_eval=True, **browser_proxy_kwargs(get_config())
+            headless=True, main_world_eval=True, **(await browser_proxy_kwargs(get_config()))
         ) as browser:
             page = await browser.new_page()
             

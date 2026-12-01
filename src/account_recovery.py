@@ -21,7 +21,7 @@ from .auth import (
     _persist_refreshed_auth_token,
     _upsert_browser_session_into_config,
     get_arena_email_credentials,
-    get_playwright_proxy,
+    browser_proxy_kwargs,
     is_arena_auth_token_expired,
     sign_in_arena_email_via_http,
 )
@@ -84,9 +84,7 @@ async def _arena_email_page(address: str, headless: bool, cfg: Optional[dict[str
         "headless": bool(headless),
         "args": ["--disable-blink-features=AutomationControlled", "--window-position=-2400,-2400"],
     }
-    proxy = get_playwright_proxy(cfg)
-    if proxy:
-        launch_kwargs["proxy"] = proxy
+    launch_kwargs.update(await browser_proxy_kwargs(cfg))
     chrome_exe = find_chrome_executable()
     if chrome_exe:
         launch_kwargs["executable_path"] = chrome_exe

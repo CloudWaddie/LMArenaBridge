@@ -689,6 +689,7 @@ def normalize_proxy_url(raw: str) -> str:
 
 
 SUPPORTED_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+_DEFAULT_PROXY_PORTS = {"http": 80, "https": 443}
 
 
 def validate_proxy_url(url: str) -> Optional[str]:
@@ -706,8 +707,8 @@ def validate_proxy_url(url: str) -> Optional[str]:
         return f"Unsupported proxy scheme {parsed.scheme or '(none)'!r}; use http, https, socks5, or socks5h."
     if not host:
         return "Proxy URL is missing a host."
-    if port is None:
-        return "Proxy URL is missing a port."
+    if port is None and parsed.scheme.lower() not in _DEFAULT_PROXY_PORTS:
+        return "SOCKS proxy URL is missing a port."
     return None
 
 
@@ -754,19 +755,33 @@ def get_httpx_proxy_kwargs(config: Optional[dict] = None) -> dict[str, str]:
     return {"proxy": url} if url else {}
 
 
-def get_playwright_proxy(config: Optional[dict] = None) -> Optional[dict[str, str]]:
-    """Return a Playwright/Camoufox `proxy` setting for the configured proxy, if any."""
+async def get_playwright_proxy(config: Optional[dict] = None) -> Optional[dict[str, str]]:
+    """
+    Return a Playwright/Camoufox `proxy` setting for the configured proxy, or None when unset.
+
+    Raises ValueError for a configured-but-unusable proxy so browsers never silently go direct.
+    Authenticated SOCKS5 proxies are reached via a local bridge because browsers can't
+    authenticate to SOCKS5 themselves.
+    """
     url = get_proxy_url(config)
-    if not url or validate_proxy_url(url):
+    if not url:
         return None
+    error = validate_proxy_url(url)
+    if error:
+        raise ValueError(f"Configured proxy is unusable: {error}")
     parsed = urlsplit(url)
     scheme = parsed.scheme.lower()
+    if scheme in ("socks5", "socks5h") and (parsed.username or parsed.password):
+        from .socks_bridge import get_socks_bridge_proxy
+
+        return await get_socks_bridge_proxy(url)
     if scheme == "socks5h":
         scheme = "socks5"
     host = parsed.hostname or ""
     if ":" in host:
         host = f"[{host}]"
-    proxy: dict[str, str] = {"server": f"{scheme}://{host}:{parsed.port}"}
+    port = parsed.port or _DEFAULT_PROXY_PORTS[scheme]
+    proxy: dict[str, str] = {"server": f"{scheme}://{host}:{port}"}
     if parsed.username:
         proxy["username"] = unquote(parsed.username)
     if parsed.password:
@@ -774,9 +789,9 @@ def get_playwright_proxy(config: Optional[dict] = None) -> Optional[dict[str, st
     return proxy
 
 
-def browser_proxy_kwargs(config: Optional[dict] = None) -> dict[str, dict[str, str]]:
+async def browser_proxy_kwargs(config: Optional[dict] = None) -> dict[str, dict[str, str]]:
     """Keyword arguments for Playwright/Camoufox launches that route through the configured proxy."""
-    proxy = get_playwright_proxy(config)
+    proxy = await get_playwright_proxy(config)
     return {"proxy": proxy} if proxy else {}
 
 

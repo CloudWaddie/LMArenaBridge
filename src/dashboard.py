@@ -359,22 +359,23 @@ def security_headers() -> dict[str, str]:
 
 _BASE_STYLES = """
 :root {
-  --bg: #0c0f14;
-  --surface: #131820;
-  --surface-2: #1a212d;
-  --border: #263042;
-  --text: #e6edf5;
-  --muted: #8b98ab;
-  --accent: #3b82f6;
-  --accent-hover: #2563eb;
-  --ok: #22c55e;
-  --ok-bg: rgba(34, 197, 94, 0.12);
-  --warn: #f59e0b;
-  --warn-bg: rgba(245, 158, 11, 0.12);
-  --err: #ef4444;
-  --err-bg: rgba(239, 68, 68, 0.12);
-  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  color-scheme: dark;
+  --bg: #0f0f10;
+  --surface: #161618;
+  --surface-2: #1c1c1f;
+  --border: #26262a;
+  --border-strong: #36363b;
+  --text: #ededed;
+  --muted: #8f8f96;
+  --faint: #5f5f66;
+  --primary: #ededed;
+  --primary-hover: #ffffff;
+  --primary-text: #0f0f10;
+  --ok: #4cb36b;
+  --warn: #d9a441;
+  --err: #e5534b;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
@@ -384,21 +385,223 @@ body {
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  font-feature-settings: "tnum";
 }
-a { color: var(--accent); text-decoration: none; }
-a:hover { text-decoration: underline; }
-code, pre { font-family: var(--mono); }
+a { color: var(--text); text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; }
+a:hover { text-decoration-color: var(--text); }
+code, pre { font-family: var(--mono); font-size: 0.92em; }
+::selection { background: rgba(237, 237, 237, 0.18); }
+input, textarea {
+  width: 100%;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+input::placeholder, textarea::placeholder { color: var(--faint); }
+input:focus, textarea:focus {
+  outline: none;
+  border-color: #6c6c73;
+  box-shadow: 0 0 0 3px rgba(237, 237, 237, 0.07);
+}
+label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.btn:hover { background: var(--surface-2); text-decoration: none; }
+.btn-primary { background: var(--primary); border-color: var(--primary); color: var(--primary-text); }
+.btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+.btn-danger { border-color: transparent; color: var(--err); padding: 0 8px; }
+.btn-danger:hover { background: rgba(229, 83, 75, 0.1); }
+.btn-sm { height: 26px; padding: 0 8px; font-size: 12px; }
+.btn:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.status { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text); white-space: nowrap; }
+.status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex: none; }
+.status-ok::before { background: var(--ok); }
+.status-warn::before { background: var(--warn); }
+.status-err::before { background: var(--err); }
+.status-off { color: var(--muted); }
+.alert {
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--faint);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 13px;
+  margin-bottom: 20px;
+}
+.alert-ok { border-left-color: var(--ok); }
+.alert-warn { border-left-color: var(--warn); }
+.alert-err { border-left-color: var(--err); }
 """
+
+_LOGIN_STYLES = """
+body {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.login { width: 100%; max-width: 340px; }
+.login h1 { font-size: 15px; font-weight: 600; margin-bottom: 2px; }
+.login .sub { color: var(--muted); font-size: 13px; margin-bottom: 24px; }
+.login input { margin-bottom: 12px; height: 36px; }
+.login .btn { width: 100%; height: 36px; }
+.hint { margin-top: 16px; font-size: 12px; color: var(--muted); }
+.hint code { color: var(--text); }
+"""
+
+_DASHBOARD_STYLES = """
+header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: rgba(15, 15, 16, 0.9);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--border);
+}
+.topbar {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0 24px;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.brand { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
+.brand h1 { font-size: 14px; font-weight: 600; }
+.brand .meta { font-size: 12px; color: var(--faint); font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.top-links { display: flex; gap: 18px; font-size: 13px; }
+.top-links a { color: var(--muted); text-decoration: none; }
+.top-links a:hover { color: var(--text); }
+.statusbar-wrap { border-bottom: 1px solid var(--border); }
+.statusbar {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 14px 24px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 22px;
+  align-items: center;
+  font-size: 13px;
+}
+.statusbar .counts { margin-left: auto; color: var(--muted); }
+.statusbar .counts b { color: var(--text); font-weight: 500; }
+.shell {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0 24px 80px;
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr);
+  gap: 40px;
+}
+.sidenav { position: sticky; top: 52px; align-self: start; padding-top: 28px; }
+.sidenav a {
+  display: block;
+  padding: 5px 0;
+  font-size: 13px;
+  color: var(--muted);
+  text-decoration: none;
+}
+.sidenav a:hover { color: var(--text); }
+main { padding-top: 28px; min-width: 0; }
+.section {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 32px;
+  padding: 28px 0;
+  border-top: 1px solid var(--border);
+  scroll-margin-top: 60px;
+}
+main > .alert + .section, main > .section:first-child { border-top: none; padding-top: 0; }
+.section-info h2 { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+.section-info p { color: var(--muted); font-size: 13px; }
+.section-info p + p { margin-top: 8px; }
+.section-info .status { margin-top: 12px; white-space: normal; overflow-wrap: anywhere; }
+.section-body { min-width: 0; }
+.form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.field { margin-bottom: 14px; }
+.field-narrow { max-width: 160px; }
+.actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+textarea { font-family: var(--mono); font-size: 12px; min-height: 72px; resize: vertical; }
+.table-wrap { overflow-x: auto; margin-bottom: 20px; }
+table { width: 100%; border-collapse: collapse; }
+td { white-space: nowrap; }
+th, td { padding: 9px 12px 9px 0; text-align: left; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: middle; }
+th { color: var(--faint); font-weight: 500; font-size: 12px; }
+td:last-child, th:last-child { padding-right: 0; }
+td.right, th.right { text-align: right; }
+td code { color: var(--muted); }
+.muted { color: var(--muted); }
+.empty { color: var(--muted); font-size: 13px; padding: 14px 0; }
+dl.kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 24px; font-size: 13px; margin-bottom: 18px; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { min-width: 0; overflow-wrap: anywhere; }
+dl.kv code { color: var(--text); }
+.note { font-size: 13px; color: var(--muted); margin-bottom: 14px; }
+.note b { color: var(--text); font-weight: 500; }
+.usage { display: grid; gap: 12px; }
+.usage-row { display: grid; grid-template-columns: minmax(0, 200px) minmax(0, 1fr) 48px; gap: 14px; align-items: center; font-size: 13px; }
+.usage-row .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.usage-row .count { text-align: right; color: var(--muted); }
+.bar-track { height: 4px; background: var(--surface-2); border-radius: 2px; overflow: hidden; }
+.bar-fill { height: 100%; background: #a8a8ae; border-radius: 2px; }
+pre.debug-box {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 14px 16px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow: auto;
+  max-height: 360px;
+  color: #c4c4ca;
+  margin-bottom: 14px;
+}
+@media (max-width: 960px) {
+  .shell { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .sidenav { display: none; }
+  .section { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+}
+@media (max-width: 560px) {
+  .brand .meta { display: none; }
+  .statusbar .counts { margin-left: 0; }
+}
+"""
+
+
+def _status(level: str, text: str) -> str:
+    return f'<span class="status status-{level}">{text}</span>'
 
 
 def render_login_html(*, error: bool = False, default_password_hint: bool = False) -> str:
     err_html = (
-        '<div class="alert alert-err">Invalid password. Please try again.</div>'
+        '<div class="alert alert-err">Incorrect password.</div>'
         if error
         else ""
     )
     hint_html = (
-        '<p class="hint">Default password is still set to <code>admin</code>. Change <code>password</code> in <code>config.json</code>.</p>'
+        '<p class="hint">The password is still the default <code>admin</code>. Change <code>password</code> in <code>config.json</code>.</p>'
         if default_password_hint
         else ""
     )
@@ -408,71 +611,17 @@ def render_login_html(*, error: bool = False, default_password_hint: bool = Fals
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Sign in — LMArenaBridge</title>
-  <style>
-    {_BASE_STYLES}
-    body {{
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 24px;
-    }}
-    .card {{
-      width: 100%;
-      max-width: 380px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 28px;
-    }}
-    h1 {{ font-size: 18px; font-weight: 600; margin-bottom: 4px; }}
-    .sub {{ color: var(--muted); font-size: 13px; margin-bottom: 20px; }}
-    label {{ display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin-bottom: 6px; }}
-    input[type="password"] {{
-      width: 100%;
-      padding: 10px 12px;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      color: var(--text);
-      font-size: 14px;
-      margin-bottom: 14px;
-    }}
-    input[type="password"]:focus {{ outline: none; border-color: var(--accent); }}
-    button {{
-      width: 100%;
-      padding: 10px 14px;
-      background: var(--accent);
-      color: #fff;
-      border: none;
-      border-radius: 6px;
-      font-size: 14px;
-      font-weight: 500;
-      cursor: pointer;
-    }}
-    button:hover {{ background: var(--accent-hover); }}
-    .alert-err {{
-      background: var(--err-bg);
-      border: 1px solid rgba(239, 68, 68, 0.35);
-      color: #fca5a5;
-      padding: 10px 12px;
-      border-radius: 6px;
-      font-size: 13px;
-      margin-bottom: 16px;
-    }}
-    .hint {{ margin-top: 14px; font-size: 12px; color: var(--muted); }}
-    .hint code {{ background: var(--surface-2); padding: 1px 5px; border-radius: 4px; color: var(--text); }}
-  </style>
+  <style>{_BASE_STYLES}{_LOGIN_STYLES}</style>
 </head>
 <body>
-  <div class="card">
+  <div class="login">
     <h1>LMArenaBridge</h1>
-    <p class="sub">Sign in to manage tokens, accounts, and API keys.</p>
+    <p class="sub">Sign in to the dashboard.</p>
     {err_html}
     <form action="/login" method="post">
-      <label for="password">Dashboard password</label>
-      <input type="password" id="password" name="password" placeholder="Enter password" required autofocus autocomplete="current-password">
-      <button type="submit">Sign in</button>
+      <label for="password">Password</label>
+      <input type="password" id="password" name="password" required autofocus autocomplete="current-password">
+      <button type="submit" class="btn btn-primary">Sign in</button>
     </form>
     {hint_html}
   </div>
@@ -525,23 +674,21 @@ def render_dashboard_html(
     elif truncated_count > 0:
         banner_html = (
             '<div class="alert alert-warn">'
-            "One or more configured auth tokens appear to be a truncated chunk "
-            "(only <code>arena-auth-prod-v1.0</code> without <code>arena-auth-prod-v1.1</code>). "
-            "Concatenate both chunks (or paste the full Cookie header / JSON export) or configure Email/Password Auto-Refresh below."
+            "An auth token looks truncated: it has <code>arena-auth-prod-v1.0</code> without "
+            "<code>arena-auth-prod-v1.1</code>. Paste both chunks together, or set up the Arena account below."
             "</div>"
         )
 
-    # Render tokens table rows
     token_rows = []
     for idx, (tok, info) in enumerate(zip(tokens, token_infos)):
         st = info["status"]
-        pill_cls = "pill-ok" if st == "valid" else ("pill-err" if st in ("truncated", "expired") else "pill-warn")
+        level = "ok" if st == "valid" else ("err" if st in ("truncated", "expired") else "warn")
         token_rows.append(
             f"<tr>"
-            f"<td><code>#{idx + 1}</code></td>"
-            f"<td><span class=\"pill {pill_cls}\">{html.escape(info['label'])}</span></td>"
-            f"<td><code class=\"muted\">{html.escape(_mask_secret(tok, prefix=14, suffix=8))}</code></td>"
-            f"<td class=\"muted\">{info['length']} chars ({info['chunks']} chunk{'s' if info['chunks'] != 1 else ''})</td>"
+            f"<td class=\"muted\">{idx + 1}</td>"
+            f"<td>{_status(level, html.escape(info['label']))}</td>"
+            f"<td><code>{html.escape(_mask_secret(tok, prefix=14, suffix=8))}</code></td>"
+            f"<td class=\"muted\">{info['length']:,} chars · {info['chunks']} chunk{'s' if info['chunks'] != 1 else ''}</td>"
             f"<td class=\"right\">"
             f"<form action=\"/delete-auth-token\" method=\"post\" onsubmit=\"return confirm('Delete token #{idx + 1}?');\">"
             f"<input type=\"hidden\" name=\"csrf_token\" value=\"{csrf_esc}\">"
@@ -551,12 +698,13 @@ def render_dashboard_html(
             f"</tr>"
         )
     tokens_table_html = (
-        "\n".join(token_rows)
+        "<div class=\"table-wrap\"><table><thead><tr><th>#</th><th>Status</th><th>Token</th><th>Size</th><th></th></tr></thead><tbody>"
+        + "\n".join(token_rows)
+        + "</tbody></table></div>"
         if token_rows
-        else '<tr><td colspan="5" class="empty">No auth tokens configured. Add one below or configure email auto-refresh.</td></tr>'
+        else '<p class="empty">No tokens yet.</p>'
     )
 
-    # Render API keys rows
     key_rows = []
     for k in api_keys:
         if not isinstance(k, dict) or not k.get("key"):
@@ -566,78 +714,78 @@ def render_dashboard_html(
         k_val_esc = html.escape(k_val, quote=True)
         k_masked = html.escape(_mask_secret(k_val, prefix=12, suffix=6))
         k_rpm = int(k.get("rpm", 60))
-        k_created = time.strftime("%Y-%m-%d %H:%M", time.localtime(k.get("created", 0)))
+        k_created = time.strftime("%Y-%m-%d", time.localtime(k.get("created", 0)))
         key_rows.append(
             f"<tr>"
-            f"<td><strong>{k_name}</strong></td>"
-            f"<td><code>{k_masked}</code> "
-            f"<button type=\"button\" class=\"btn btn-ghost btn-sm\" data-copy=\"{k_val_esc}\" onclick=\"copyFromAttr(this)\">Copy</button></td>"
-            f"<td><span class=\"pill pill-neutral\">{k_rpm} RPM</span></td>"
+            f"<td>{k_name}</td>"
+            f"<td><code>{k_masked}</code></td>"
+            f"<td class=\"muted\">{k_rpm} rpm</td>"
             f"<td class=\"muted\">{html.escape(k_created)}</td>"
-            f"<td class=\"right\">"
+            f"<td class=\"right\"><div class=\"actions\" style=\"justify-content:flex-end\">"
+            f"<button type=\"button\" class=\"btn btn-sm\" data-copy=\"{k_val_esc}\" onclick=\"copyFromAttr(this)\">Copy</button>"
             f"<form action=\"/delete-key\" method=\"post\" onsubmit=\"return confirm('Delete API key {k_name}?');\">"
             f"<input type=\"hidden\" name=\"csrf_token\" value=\"{csrf_esc}\">"
             f"<input type=\"hidden\" name=\"key_id\" value=\"{k_val_esc}\">"
             f"<button type=\"submit\" class=\"btn btn-danger btn-sm\">Delete</button>"
-            f"</form></td>"
+            f"</form></div></td>"
             f"</tr>"
         )
     keys_table_html = (
-        "\n".join(key_rows)
+        "<div class=\"table-wrap\"><table><thead><tr><th>Name</th><th>Key</th><th>Limit</th><th>Created</th><th></th></tr></thead><tbody>"
+        + "\n".join(key_rows)
+        + "</tbody></table></div>"
         if key_rows
-        else '<tr><td colspan="5" class="empty">No API keys configured yet.</td></tr>'
+        else '<p class="empty">No API keys yet.</p>'
     )
 
-    # Render usage bars
     usage_rows = []
     for model_name, cnt in top_usage:
-        pct = max(4, int((cnt / max_usage) * 100))
+        pct = max(2, int((cnt / max_usage) * 100))
         usage_rows.append(
-            f"<div class=\"bar-row\">"
-            f"<div class=\"bar-label\"><span>{html.escape(str(model_name))}</span><strong>{int(cnt)}</strong></div>"
+            f"<div class=\"usage-row\">"
+            f"<span class=\"name\">{html.escape(str(model_name))}</span>"
             f"<div class=\"bar-track\"><div class=\"bar-fill\" style=\"width:{pct}%\"></div></div>"
+            f"<span class=\"count\">{int(cnt):,}</span>"
             f"</div>"
         )
-    usage_html = "\n".join(usage_rows) if usage_rows else '<p class="empty">No requests recorded yet.</p>'
+    usage_html = (
+        '<div class="usage">' + "\n".join(usage_rows) + "</div>"
+        if usage_rows
+        else '<p class="empty">No requests yet.</p>'
+    )
 
-    # Auth summary badge
     if valid_count > 0:
-        auth_pill = f'<span class="pill pill-ok">{valid_count} valid</span>'
+        auth_status = _status("ok", f"{valid_count} valid token{'s' if valid_count != 1 else ''}")
     elif email_configured:
-        auth_pill = '<span class="pill pill-warn">Will auto-login</span>'
+        auth_status = _status("warn", "Signs in on next request")
     elif tokens:
-        auth_pill = '<span class="pill pill-err">Expired / Invalid</span>'
+        auth_status = _status("err", "Tokens expired or invalid")
     else:
-        auth_pill = '<span class="pill pill-err">Not configured</span>'
+        auth_status = _status("err", "Not signed in")
 
-    email_stat_pill = (
-        '<span class="pill pill-ok">Enabled</span>'
+    email_status = (
+        _status("ok", html.escape(_mask_email(arena_email)))
         if email_configured
-        else '<span class="pill pill-neutral">Not set</span>'
+        else _status("off", "Not set")
     )
-    email_pill = (
-        f'<span class="pill pill-ok">Enabled ({html.escape(_mask_email(arena_email))})</span>'
-        if email_configured
-        else '<span class="pill pill-neutral">Not set</span>'
-    )
-    cf_pill = '<span class="pill pill-ok">Present</span>' if cf_clearance else '<span class="pill pill-warn">Not set</span>'
+    cf_status = _status("ok", "Clearance set") if cf_clearance else _status("warn", "No clearance")
     proxy_url = get_proxy_url(config)
     proxy_masked = mask_proxy_url(proxy_url) if proxy_url else ""
-    proxy_pill = (
-        f'<span class="pill pill-ok">{html.escape(proxy_masked)}</span>'
+    proxy_status = (
+        _status("ok", html.escape(proxy_masked))
         if proxy_masked
-        else '<span class="pill pill-neutral">Direct (no proxy)</span>'
+        else _status("off", "Direct connection")
     )
     proxy_placeholder = (
-        "Enter new proxy URL to replace current setting"
+        "New proxy URL to replace the current one"
         if proxy_url
-        else "e.g. socks5h://user:pass@host:1080 or host:1080:user:pass"
+        else "socks5h://user:pass@host:1080"
     )
     bid_dodge_turns_esc = html.escape(str(bid_dodge_turns), quote=True)
-    bid_dodge_pill = (
-        f'<span class="pill pill-ok">{bid_dodge_turns} turns</span>'
+    bid_dodge_status = (
+        _status("ok", f"Target {bid_dodge_turns} turns")
         if bid_dodge_turns > 0
-        else '<span class="pill pill-neutral">Off</span>'
+        else _status("off", "Off")
     )
     bid_dodge_stats_html = ""
     bid_dodge_stats = getattr(main_module, "LAST_BID_DODGE_STATS", {}) or {}
@@ -646,35 +794,38 @@ def render_dashboard_html(
         cand_raw = bid_dodge_stats.get("candidates", "")
         ms_raw = bid_dodge_stats.get("elapsed_ms", "")
         try:
+            safe_str = f"{int(safe_raw):,}"
+        except (TypeError, ValueError):
+            safe_str = str(safe_raw)
+        try:
             cand_str = f"{int(cand_raw):,}"
         except (TypeError, ValueError):
             cand_str = str(cand_raw)
         try:
-            ms_str = f"{float(ms_raw):.1f}"
+            ms_str = f"{float(ms_raw):.0f}"
         except (TypeError, ValueError):
             ms_str = str(ms_raw)
-        safe_turns_esc = html.escape(str(safe_raw))
-        candidates_esc = html.escape(cand_str)
-        elapsed_ms_esc = html.escape(ms_str)
         bid_dodge_stats_html = (
-            '<p class="desc">Last pick: '
-            f"<strong>{safe_turns_esc}</strong> battle-free turns, "
-            f"<strong>{candidates_esc}</strong> seeds searched, "
-            f"<strong>{elapsed_ms_esc}</strong> ms.</p>"
+            '<p class="note">Last session: '
+            f"<b>{html.escape(safe_str)}</b> battle-free turns, "
+            f"found in {html.escape(cand_str)} seeds ({html.escape(ms_str)} ms).</p>"
         )
     clear_proxy_btn = (
         '<button type="submit" name="action" value="clear" class="btn btn-danger" '
-        "onclick=\"return confirm('Remove saved proxy setting?');\">Clear Proxy</button>"
+        "onclick=\"return confirm('Remove saved proxy setting?');\">Remove proxy</button>"
         if proxy_url
         else ""
     )
-    pw_placeholder = "Leave blank to keep saved password" if email_configured else "Enter account password"
+    pw_placeholder = "Leave blank to keep saved password" if email_configured else ""
     clear_creds_btn = (
         '<button type="submit" name="action" value="clear" class="btn btn-danger" '
-        "onclick=\"return confirm('Remove saved Arena email/password?');\">Clear Credentials</button>"
+        "onclick=\"return confirm('Remove saved Arena email/password?');\">Remove account</button>"
         if email_configured
         else ""
     )
+    cf_display = html.escape(_mask_secret(cf_clearance, prefix=10, suffix=6)) if cf_clearance else "Not set"
+    deployment_display = html.escape(deployment_id) if deployment_id else "Not detected"
+    key_count = len([k for k in api_keys if isinstance(k, dict) and k.get("key")])
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -682,160 +833,7 @@ def render_dashboard_html(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Dashboard — LMArenaBridge</title>
-  <style>
-    {_BASE_STYLES}
-    header {{
-      position: sticky;
-      top: 0;
-      z-index: 10;
-      background: rgba(12, 15, 20, 0.92);
-      backdrop-filter: blur(8px);
-      border-bottom: 1px solid var(--border);
-    }}
-    .topbar {{
-      max-width: 1180px;
-      margin: 0 auto;
-      padding: 14px 20px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-    }}
-    .brand {{ display: flex; align-items: center; gap: 10px; }}
-    .brand h1 {{ font-size: 16px; font-weight: 600; }}
-    .brand .meta {{ font-size: 12px; color: var(--muted); font-family: var(--mono); }}
-    nav {{ display: flex; align-items: center; gap: 16px; font-size: 13px; }}
-    nav a {{ color: var(--muted); }}
-    nav a:hover {{ color: var(--text); text-decoration: none; }}
-    main {{ max-width: 1180px; margin: 0 auto; padding: 24px 20px 64px; }}
-    .alert {{
-      padding: 12px 14px;
-      border-radius: 8px;
-      font-size: 13px;
-      margin-bottom: 20px;
-      border: 1px solid transparent;
-    }}
-    .alert-ok {{ background: var(--ok-bg); border-color: rgba(34, 197, 94, 0.35); color: #86efac; }}
-    .alert-warn {{ background: var(--warn-bg); border-color: rgba(245, 158, 11, 0.35); color: #fcd34d; }}
-    .alert-err {{ background: var(--err-bg); border-color: rgba(239, 68, 68, 0.35); color: #fca5a5; }}
-    .alert code {{ background: rgba(0, 0, 0, 0.25); padding: 1px 5px; border-radius: 4px; }}
-    .stats {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-      gap: 12px;
-      margin-bottom: 20px;
-    }}
-    .stat {{
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 14px 16px;
-      min-width: 0;
-    }}
-    .stat-label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 6px; }}
-    .stat-val {{ font-size: 20px; font-weight: 600; }}
-    .grid-2 {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
-      gap: 16px;
-      margin-bottom: 16px;
-    }}
-    @media (max-width: 560px) {{
-      .grid-2 {{ grid-template-columns: 1fr; }}
-    }}
-    .panel {{
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 20px;
-      margin-bottom: 16px;
-      min-width: 0;
-    }}
-    .grid-2 .panel {{ margin-bottom: 0; }}
-    .panel-head {{
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 12px;
-      flex-wrap: wrap;
-    }}
-    .panel-head h2 {{ font-size: 15px; font-weight: 600; }}
-    .desc {{ color: var(--muted); font-size: 13px; margin-bottom: 14px; }}
-    .pill {{
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 500;
-      white-space: nowrap;
-      max-width: 100%;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      vertical-align: middle;
-    }}
-    .pill-ok {{ background: var(--ok-bg); color: #86efac; }}
-    .pill-warn {{ background: var(--warn-bg); color: #fcd34d; }}
-    .pill-err {{ background: var(--err-bg); color: #fca5a5; }}
-    .pill-neutral {{ background: var(--surface-2); color: var(--muted); }}
-    table {{ width: 100%; border-collapse: collapse; margin-bottom: 14px; }}
-    th, td {{ padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--border); font-size: 13px; }}
-    th {{ color: var(--muted); font-weight: 500; font-size: 12px; }}
-    td.right, th.right {{ text-align: right; }}
-    .muted {{ color: var(--muted); }}
-    .empty {{ color: var(--muted); font-size: 13px; text-align: center; padding: 18px 8px; }}
-    label {{ display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 500; }}
-    input[type="text"], input[type="email"], input[type="password"], input[type="number"], textarea {{
-      width: 100%;
-      padding: 9px 11px;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      color: var(--text);
-      font-size: 13px;
-      font-family: inherit;
-    }}
-    textarea {{ font-family: var(--mono); font-size: 12px; min-height: 76px; resize: vertical; }}
-    input:focus, textarea:focus {{ outline: none; border-color: var(--accent); }}
-    .form-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 12px; }}
-    .field {{ margin-bottom: 12px; }}
-    .actions {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }}
-    .btn {{
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      padding: 8px 14px;
-      border-radius: 6px;
-      border: 1px solid transparent;
-      font-size: 13px;
-      font-weight: 500;
-      cursor: pointer;
-      background: var(--accent);
-      color: #fff;
-    }}
-    .btn:hover {{ background: var(--accent-hover); }}
-    .btn-ghost {{ background: var(--surface-2); border-color: var(--border); color: var(--text); }}
-    .btn-ghost:hover {{ background: #232c3b; }}
-    .btn-danger {{ background: transparent; border-color: rgba(239, 68, 68, 0.4); color: #fca5a5; }}
-    .btn-danger:hover {{ background: var(--err-bg); }}
-    .btn-sm {{ padding: 4px 9px; font-size: 12px; }}
-    .bar-row {{ margin-bottom: 10px; }}
-    .bar-label {{ display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; }}
-    .bar-track {{ height: 6px; background: var(--surface-2); border-radius: 999px; overflow: hidden; }}
-    .bar-fill {{ height: 100%; background: var(--accent); border-radius: 999px; }}
-    pre.debug-box {{
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 14px;
-      font-size: 12px;
-      line-height: 1.45;
-      overflow-x: auto;
-      max-height: 360px;
-      color: #c9d5e3;
-    }}
-  </style>
+  <style>{_BASE_STYLES}{_DASHBOARD_STYLES}</style>
 </head>
 <body>
   <header>
@@ -844,224 +842,193 @@ def render_dashboard_html(
         <h1>LMArenaBridge</h1>
         <span class="meta">{html.escape(git_info['commit'])} · up {html.escape(_format_uptime(now - SERVER_STARTED_AT))}</span>
       </div>
-      <nav>
-        <a href="#auth">Auth</a>
-        <a href="#keys">API Keys</a>
-        <a href="#session">Session</a>
-        <a href="#debug">Debug</a>
-        <a href="/debug" target="_blank" rel="noopener">Raw /debug</a>
+      <div class="top-links">
+        <a href="/debug" target="_blank" rel="noopener">/debug</a>
         <a href="/logout">Sign out</a>
-      </nav>
+      </div>
     </div>
   </header>
 
-  <main>
-    {banner_html}
+  <div class="statusbar-wrap">
+    <div class="statusbar">
+      {auth_status}
+      {_status("ok", "Auto sign-in on") if email_configured else _status("off", "Auto sign-in off")}
+      {cf_status}
+      <span class="counts"><b>{len(models)}</b> models · <b>{key_count}</b> keys · <b>{requests_24h:,}</b> requests in 24h</span>
+    </div>
+  </div>
 
-    <section class="stats">
-      <div class="stat">
-        <div class="stat-label">Auth Status</div>
-        <div class="stat-val">{auth_pill}</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">Email Auto-Refresh</div>
-        <div class="stat-val">{email_stat_pill}</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">Cloudflare Clearance</div>
-        <div class="stat-val">{cf_pill}</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">Models Loaded</div>
-        <div class="stat-val">{len(models)}</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">API Keys</div>
-        <div class="stat-val">{len(api_keys)}</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">Requests (24h)</div>
-        <div class="stat-val">{requests_24h}</div>
-      </div>
-    </section>
+  <div class="shell">
+    <nav class="sidenav">
+      <a href="#account">Arena account</a>
+      <a href="#tokens">Auth tokens</a>
+      <a href="#keys">API keys</a>
+      <a href="#proxy">Proxy</a>
+      <a href="#session">Session</a>
+      <a href="#battle-free">Battle-free sessions</a>
+      <a href="#usage">Usage</a>
+      <a href="#debug">Diagnostics</a>
+    </nav>
 
-    <section id="auth" class="panel">
-      <div class="panel-head">
-        <h2>Arena Account Auto-Refresh (Recommended)</h2>
-        {email_pill}
-      </div>
-      <p class="desc">
-        Automatically refreshes your <code>arena-auth-prod-v1</code> session via <code>POST /nextjs-api/sign-in/email</code> whenever cookies expire or return 401. All returned <code>Set-Cookie</code> headers are saved automatically.
-      </p>
-      <form action="/save-arena-account" method="post">
-        <input type="hidden" name="csrf_token" value="{csrf_esc}">
-        <div class="form-grid">
-          <div>
-            <label for="arena_email">Arena Email</label>
-            <input type="email" id="arena_email" name="arena_email" value="{html.escape(str(config.get('arena_email') or ''), quote=True)}" placeholder="you@example.com" autocomplete="username">
-          </div>
-          <div>
-            <label for="arena_password">Arena Password</label>
-            <input type="password" id="arena_password" name="arena_password" placeholder="{pw_placeholder}" autocomplete="current-password">
-          </div>
+    <main>
+      {banner_html}
+
+      <section id="account" class="section">
+        <div class="section-info">
+          <h2>Arena account</h2>
+          <p>Signs in with email and password to renew the session cookie when it expires.</p>
+          {email_status}
         </div>
-        <div class="actions">
-          <button type="submit" name="action" value="save_and_login" class="btn">Save &amp; Sign In Now</button>
-          <button type="submit" name="action" value="save" class="btn btn-ghost">Save Only</button>
-          {clear_creds_btn}
+        <div class="section-body">
+          <form action="/save-arena-account" method="post">
+            <input type="hidden" name="csrf_token" value="{csrf_esc}">
+            <div class="form-row">
+              <div>
+                <label for="arena_email">Email</label>
+                <input type="email" id="arena_email" name="arena_email" value="{html.escape(str(config.get('arena_email') or ''), quote=True)}" autocomplete="username">
+              </div>
+              <div>
+                <label for="arena_password">Password</label>
+                <input type="password" id="arena_password" name="arena_password" placeholder="{pw_placeholder}" autocomplete="current-password">
+              </div>
+            </div>
+            <div class="actions">
+              <button type="submit" name="action" value="save_and_login" class="btn btn-primary">Save and sign in</button>
+              <button type="submit" name="action" value="save" class="btn">Save</button>
+              {clear_creds_btn}
+            </div>
+          </form>
         </div>
-      </form>
-    </section>
+      </section>
 
-    <section class="panel">
-      <div class="panel-head">
-        <h2>Auth Tokens (<code>arena-auth-prod-v1</code>)</h2>
-        {auth_pill}
-      </div>
-      <p class="desc">
-        Signed-in Arena sessions are split across <code>arena-auth-prod-v1.0</code> and <code>arena-auth-prod-v1.1</code>. Paste both concatenated together, a raw <code>Cookie</code> header, or a JSON cookie export — chunks are merged automatically.
-      </p>
-      <table>
-        <thead>
-          <tr>
-            <th>#</th>
-            <th>Status</th>
-            <th>Preview</th>
-            <th>Size</th>
-            <th class="right">Action</th>
-          </tr>
-        </thead>
-        <tbody>
+      <section id="tokens" class="section">
+        <div class="section-info">
+          <h2>Auth tokens</h2>
+          <p>Paste the <code>arena-auth-prod-v1.0</code> and <code>.1</code> cookies together, a Cookie header, or a JSON cookie export.</p>
+          {auth_status}
+        </div>
+        <div class="section-body">
           {tokens_table_html}
-        </tbody>
-      </table>
-      <form action="/add-auth-token" method="post">
-        <input type="hidden" name="csrf_token" value="{csrf_esc}">
-        <div class="field">
-          <label for="new_auth_token">Add Token (combined .0 + .1, Cookie header, or JSON export)</label>
-          <textarea id="new_auth_token" name="new_auth_token" placeholder="Paste arena-auth-prod-v1.0 + arena-auth-prod-v1.1 combined, or raw Cookie header / JSON export" required></textarea>
+          <form action="/add-auth-token" method="post">
+            <input type="hidden" name="csrf_token" value="{csrf_esc}">
+            <div class="field">
+              <label for="new_auth_token">New token</label>
+              <textarea id="new_auth_token" name="new_auth_token" required></textarea>
+            </div>
+            <button type="submit" class="btn btn-primary">Add token</button>
+          </form>
         </div>
-        <button type="submit" class="btn">Add Token</button>
-      </form>
-    </section>
+      </section>
 
-    <section id="keys" class="panel">
-      <div class="panel-head">
-        <h2>API Keys</h2>
-        <span class="pill pill-neutral">{len(api_keys)} configured</span>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>Key</th>
-            <th>Rate Limit</th>
-            <th>Created</th>
-            <th class="right">Action</th>
-          </tr>
-        </thead>
-        <tbody>
+      <section id="keys" class="section">
+        <div class="section-info">
+          <h2>API keys</h2>
+          <p>Clients send these as a Bearer token to <code>/api/v1</code>.</p>
+        </div>
+        <div class="section-body">
           {keys_table_html}
-        </tbody>
-      </table>
-      <form action="/create-key" method="post">
-        <input type="hidden" name="csrf_token" value="{csrf_esc}">
-        <div class="form-grid">
-          <div>
-            <label for="key_name">Key Name</label>
-            <input type="text" id="key_name" name="name" placeholder="e.g. Local Client" required>
-          </div>
-          <div>
-            <label for="key_rpm">Rate Limit (RPM)</label>
-            <input type="number" id="key_rpm" name="rpm" value="60" min="1" max="1000" required>
-          </div>
+          <form action="/create-key" method="post">
+            <input type="hidden" name="csrf_token" value="{csrf_esc}">
+            <div class="form-row">
+              <div>
+                <label for="key_name">Name</label>
+                <input type="text" id="key_name" name="name" placeholder="Local client" required>
+              </div>
+              <div>
+                <label for="key_rpm">Requests per minute</label>
+                <input type="number" id="key_rpm" name="rpm" value="60" min="1" max="1000" required>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary">Create key</button>
+          </form>
         </div>
-        <button type="submit" class="btn">Create API Key</button>
-      </form>
-    </section>
+      </section>
 
-    <div id="session" class="grid-2">
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Proxy Settings</h2>
-          {proxy_pill}
+      <section id="proxy" class="section">
+        <div class="section-info">
+          <h2>Proxy</h2>
+          <p>HTTP or SOCKS5 proxy for requests to arena.ai. <code>host:port:user:pass</code> also works.</p>
+          {proxy_status}
         </div>
-        <p class="desc">
-          Optional HTTP or SOCKS5 proxy for upstream requests to <code>arena.ai</code>. Accepts <code>socks5h://user:pass@host:port</code>, <code>http://host:port</code>, or <code>host:port:user:pass</code> shorthand.
-        </p>
-        <form action="/save-proxy" method="post">
-          <input type="hidden" name="csrf_token" value="{csrf_esc}">
-          <div class="field">
-            <label for="proxy_url">Proxy URL</label>
-            <input type="text" id="proxy_url" name="proxy_url" placeholder="{proxy_placeholder}" autocomplete="off">
-          </div>
+        <div class="section-body">
+          <form action="/save-proxy" method="post">
+            <input type="hidden" name="csrf_token" value="{csrf_esc}">
+            <div class="field">
+              <label for="proxy_url">Proxy URL</label>
+              <input type="text" id="proxy_url" name="proxy_url" placeholder="{proxy_placeholder}" autocomplete="off">
+            </div>
+            <div class="actions">
+              <button type="submit" name="action" value="save" class="btn btn-primary">Save proxy</button>
+              {clear_proxy_btn}
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <section id="session" class="section">
+        <div class="section-info">
+          <h2>Session</h2>
+          <p>Values discovered from arena.ai on startup and every 30 minutes.</p>
+          {cf_status}
+        </div>
+        <div class="section-body">
+          <dl class="kv">
+            <dt>Cloudflare clearance</dt><dd><code>{cf_display}</code></dd>
+            <dt>Deployment ID</dt><dd><code>{deployment_display}</code></dd>
+            <dt>Models cached</dt><dd>{len(models)}</dd>
+          </dl>
+          <form action="/refresh-tokens" method="post">
+            <input type="hidden" name="csrf_token" value="{csrf_esc}">
+            <button type="submit" class="btn">Refresh now</button>
+          </form>
+        </div>
+      </section>
+
+      <section id="battle-free" class="section">
+        <div class="section-info">
+          <h2>Battle-free sessions</h2>
+          <p>Arena turns about 1 in 10 follow-ups into a blind two-model battle. The bridge picks session IDs that avoid this for the target number of turns.</p>
+          <p>Each +7 turns doubles search time, capped at 5 s. 0 turns it off.</p>
+          {bid_dodge_status}
+        </div>
+        <div class="section-body">
+          {bid_dodge_stats_html}
+          <form action="/save-bid-dodge" method="post">
+            <input type="hidden" name="csrf_token" value="{csrf_esc}">
+            <div class="field field-narrow">
+              <label for="bid_dodge_turns">Target turns</label>
+              <input type="number" id="bid_dodge_turns" name="bid_dodge_turns" min="0" max="150" value="{bid_dodge_turns_esc}">
+            </div>
+            <button type="submit" class="btn btn-primary">Save target</button>
+          </form>
+        </div>
+      </section>
+
+      <section id="usage" class="section">
+        <div class="section-info">
+          <h2>Usage</h2>
+          <p>Top 10 models by request count.</p>
+        </div>
+        <div class="section-body">
+          {usage_html}
+        </div>
+      </section>
+
+      <section id="debug" class="section">
+        <div class="section-info">
+          <h2>Diagnostics</h2>
+          <p>Safe to paste into a GitHub issue. Contains no tokens, passwords, emails, or keys.</p>
+        </div>
+        <div class="section-body">
+          <pre id="debug-output" class="debug-box">{html.escape(debug_text)}</pre>
           <div class="actions">
-            <button type="submit" name="action" value="save" class="btn">Save Proxy</button>
-            {clear_proxy_btn}
+            <button type="button" class="btn" onclick="copyDebug(this)">Copy report</button>
+            <a href="/debug" target="_blank" rel="noopener" class="btn">Open raw</a>
           </div>
-        </form>
-      </section>
-
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Session &amp; Models</h2>
-          {cf_pill}
         </div>
-        <p class="desc">
-          Cloudflare clearance: <code>{html.escape(_mask_secret(cf_clearance, prefix=10, suffix=6)) if cf_clearance else 'Not set'}</code><br>
-          Deployment ID: <code>{html.escape(deployment_id) if deployment_id else 'Not detected'}</code><br>
-          Models cached: <strong>{len(models)}</strong>
-        </p>
-        <form action="/refresh-tokens" method="post">
-          <input type="hidden" name="csrf_token" value="{csrf_esc}">
-          <button type="submit" class="btn btn-ghost">Refresh Session &amp; Models</button>
-        </form>
       </section>
-    </div>
-
-    <div class="grid-2">
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Battle-free Sessions</h2>
-          {bid_dodge_pill}
-        </div>
-        <p class="desc">
-          Arena's direct-battle mode secretly turns about 10% of follow-up turns into blind two-model battles.
-          The bridge picks session IDs whose turns stay single-model for the configured number of follow-ups.
-          80 takes about 0.2 seconds per new chat; every +7 turns doubles search time. Search stops after 5 seconds
-          and uses the best ID found. Set to 0 to turn this off.
-        </p>
-        {bid_dodge_stats_html}
-        <form action="/save-bid-dodge" method="post">
-          <input type="hidden" name="csrf_token" value="{csrf_esc}">
-          <div class="field">
-            <label for="bid_dodge_turns">Battle-free follow-up turns</label>
-            <input type="number" id="bid_dodge_turns" name="bid_dodge_turns" min="0" max="150" value="{bid_dodge_turns_esc}">
-          </div>
-          <button type="submit" class="btn">Save Target</button>
-        </form>
-      </section>
-
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Top Models (Usage)</h2>
-        </div>
-        {usage_html}
-      </section>
-    </div>
-
-    <section id="debug" class="panel">
-      <div class="panel-head">
-        <h2>Diagnostics (<code>/debug</code>)</h2>
-        <div class="actions">
-          <button type="button" class="btn btn-ghost btn-sm" onclick="copyDebug(this)">Copy /debug output</button>
-          <a href="/debug" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Open Raw</a>
-        </div>
-      </div>
-      <p class="desc">Safe to paste into GitHub bug reports — contains no tokens, passwords, emails, or API keys.</p>
-      <pre id="debug-output" class="debug-box">{html.escape(debug_text)}</pre>
-    </section>
-  </main>
+    </main>
+  </div>
 
   <script>
     function copyText(text, btn) {{

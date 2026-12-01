@@ -25,7 +25,7 @@ LMArenaBridge exposes `POST /api/v1/chat/completions` (OpenAI) and `POST /api/v1
 
 ## Dashboard
 
-Manage Arena credentials, chunked auth cookies, API keys, proxy routing, battle-free session targeting, and `/debug` diagnostics from a hardened dark-mode web console at `http://localhost:5102/dashboard`.
+Manage Arena credentials, chunked auth cookies, API keys, proxy routing, battle-free session targeting, and `/debug` diagnostics from a dark-mode web console at `http://localhost:5102/dashboard`.
 
 ![LMArenaBridge Dashboard — Overview & Auth](docs/images/dashboard-overview.png)
 

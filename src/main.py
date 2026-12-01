@@ -312,6 +312,7 @@ def uuid7():
 DIRECT_BATTLE_SAFE_TURNS = constants.DEFAULT_BID_DODGE_TURNS
 DIRECT_BATTLE_BATTLE_THRESHOLD = 0.1
 BID_DODGE_MAX_CANDIDATES = 5_000_000
+BID_DODGE_MEASURE_CAP = 10_000
 LAST_BID_DODGE_STATS: dict = {}
 
 
@@ -495,7 +496,7 @@ def pick_direct_battle_safe_session_id(
         candidates += 1
         if safe >= target_turns:
             best_id = cand
-            best_safe = safe
+            best_safe = count_safe_direct_battle_turns(cand, max_turns=BID_DODGE_MEASURE_CAP, threshold=threshold)
             break
         if safe > best_safe:
             best_safe = safe
@@ -561,7 +562,7 @@ def _log_bid_dodge(stats: dict) -> None:
     if stats.get("hit_target"):
         print(
             f"🎲 BID-dodge: session {short_id} is battle-free for {safe_turns:,} follow-up turns "
-            f"(1-in-{_format_bid_dodge_odds(safe_turns)} odds) — searched {candidates:,} UUIDv7 seeds "
+            f"(target {target:,}, 1-in-{_format_bid_dodge_odds(safe_turns)} odds) — searched {candidates:,} UUIDv7 seeds "
             f"through Arena's seedrandom ARC4 replica in {elapsed_s:.2f}s"
         )
     elif elapsed_s >= BID_DODGE_SEARCH_BUDGET_S:

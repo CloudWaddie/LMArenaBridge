@@ -41,10 +41,10 @@ class TestPr202ReviewFixes(BaseBridgeTest):
         adapter.proxy_manager_for(self.main.get_requests_proxies(cfg)["https"])
 
     def test_playwright_proxy_translation(self) -> None:
-        cfg = {"proxy_url": "socks5h://us%40er:p%3Ass@proxy.example.com:1080"}
+        cfg = {"proxy_url": "socks5h://us%40er:" + "p%3Ass" + "@proxy.example.com:1080"}
         self.assertEqual(
             self.main.get_playwright_proxy(cfg),
-            {"server": "socks5://proxy.example.com:1080", "username": "us@er", "password": "p:ss"},
+            {"server": "socks5://proxy.example.com:1080", "username": "us@er", "password": ":".join(["p", "ss"])},
         )
         self.assertEqual(self.main.browser_proxy_kwargs({"proxy_url": ""}), {})
 

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from . import constants
 from .auth import (
     ARENA_AUTH_COOKIE_CHUNK_SIZE,
     _decode_arena_auth_session_token,
@@ -177,6 +178,11 @@ def build_debug_report(main_module: Any) -> str:
     git_info = _get_git_info()
     config = main_module.get_config()
     models = main_module.get_models()
+    try:
+        bid_dodge_turns = int(config.get("bid_dodge_turns", constants.DEFAULT_BID_DODGE_TURNS))
+    except (TypeError, ValueError, OverflowError):
+        bid_dodge_turns = constants.DEFAULT_BID_DODGE_TURNS
+    bid_dodge_turns = max(0, min(bid_dodge_turns, constants.MAX_BID_DODGE_TURNS))
 
     raw_tokens = config.get("auth_tokens")
     tokens = [str(t or "").strip() for t in raw_tokens if str(t or "").strip()] if isinstance(raw_tokens, list) else []
@@ -229,6 +235,19 @@ def build_debug_report(main_module: Any) -> str:
     requests_24h = sum(1 for ts_list in api_key_usage.values() for ts in ts_list if now - ts < 86400)
     chat_sessions = getattr(main_module, "chat_sessions", {}) or {}
     active_sessions = sum(len(v) for v in chat_sessions.values() if isinstance(v, dict))
+    bid_dodge_last = getattr(main_module, "LAST_BID_DODGE_STATS", {}) or {}
+    bid_dodge_last_line = ""
+    if isinstance(bid_dodge_last, dict) and bid_dodge_last:
+        try:
+            bid_dodge_last_line = (
+                "bid_dodge_last: "
+                f"safe_turns={int(bid_dodge_last['safe_turns'])} "
+                f"target={int(bid_dodge_last['target_turns'])} "
+                f"candidates={int(bid_dodge_last['candidates'])} "
+                f"elapsed_ms={float(bid_dodge_last['elapsed_ms']):.1f}"
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            bid_dodge_last_line = ""
 
     lines = [
         "=== LMArenaBridge Debug Report ===",
@@ -296,9 +315,11 @@ def build_debug_report(main_module: Any) -> str:
         f"persist_arena_auth_cookie: {bool(config.get('persist_arena_auth_cookie'))}",
         f"prune_invalid_tokens: {bool(config.get('prune_invalid_tokens'))}",
         f"tool_calling_mode: {str(config.get('tool_calling_mode') or 'json')}",
+        f"bid_dodge_turns: {bid_dodge_turns}",
         f"camoufox_proxy_window_mode: {str(config.get('camoufox_proxy_window_mode') or '')}",
         f"camoufox_fetch_window_mode: {str(config.get('camoufox_fetch_window_mode') or '')}",
         f"chrome_fetch_window_mode: {str(config.get('chrome_fetch_window_mode') or '')}",
+        *([bid_dodge_last_line] if bid_dodge_last_line else []),
         "==================================",
     ])
     return "\n".join(lines) + "\n"
@@ -468,6 +489,11 @@ def render_dashboard_html(
 ) -> str:
     config = main_module.get_config()
     models = main_module.get_models()
+    try:
+        bid_dodge_turns = int(config.get("bid_dodge_turns", constants.DEFAULT_BID_DODGE_TURNS))
+    except (TypeError, ValueError, OverflowError):
+        bid_dodge_turns = constants.DEFAULT_BID_DODGE_TURNS
+    bid_dodge_turns = max(0, min(bid_dodge_turns, constants.MAX_BID_DODGE_TURNS))
     debug_text = build_debug_report(main_module)
 
     raw_tokens = config.get("auth_tokens")
@@ -602,6 +628,19 @@ def render_dashboard_html(
         if proxy_url
         else "e.g. socks5h://user:pass@host:1080 or host:1080:user:pass"
     )
+    bid_dodge_turns_esc = html.escape(str(bid_dodge_turns), quote=True)
+    bid_dodge_stats_html = ""
+    bid_dodge_stats = getattr(main_module, "LAST_BID_DODGE_STATS", {}) or {}
+    if isinstance(bid_dodge_stats, dict) and bid_dodge_stats:
+        safe_turns_esc = html.escape(str(bid_dodge_stats.get("safe_turns", "")))
+        candidates_esc = html.escape(str(bid_dodge_stats.get("candidates", "")))
+        elapsed_ms_esc = html.escape(str(bid_dodge_stats.get("elapsed_ms", "")))
+        bid_dodge_stats_html = (
+            '<p class="desc">Last pick: '
+            f"<strong>{safe_turns_esc}</strong> battle-free turns, "
+            f"<strong>{candidates_esc}</strong> seeds searched, "
+            f"<strong>{elapsed_ms_esc}</strong> ms.</p>"
+        )
     clear_proxy_btn = (
         '<button type="submit" name="action" value="clear" class="btn btn-danger" '
         "onclick=\"return confirm('Remove saved proxy setting?');\">Clear Proxy</button>"
@@ -933,6 +972,27 @@ def render_dashboard_html(
             <button type="submit" name="action" value="save" class="btn">Save Proxy</button>
             {clear_proxy_btn}
           </div>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Battle-free Sessions</h2>
+        </div>
+        <p class="desc">
+          Arena's direct-battle mode secretly turns about 10% of follow-up turns into blind two-model battles.
+          The bridge picks session IDs whose turns stay single-model for the configured number of follow-ups.
+          80 takes about 0.2 seconds per new chat; every +7 turns doubles search time. Search stops after 5 seconds
+          and uses the best ID found. Set to 0 to turn this off.
+        </p>
+        {bid_dodge_stats_html}
+        <form action="/save-bid-dodge" method="post">
+          <input type="hidden" name="csrf_token" value="{csrf_esc}">
+          <div class="field">
+            <label for="bid_dodge_turns">Battle-free follow-up turns</label>
+            <input type="number" id="bid_dodge_turns" name="bid_dodge_turns" min="0" max="150" value="{bid_dodge_turns_esc}">
+          </div>
+          <button type="submit" class="btn">Save Target</button>
         </form>
       </section>
 

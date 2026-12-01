@@ -11,6 +11,7 @@ import base64
 import mimetypes
 import ipaddress
 import hashlib
+import math
 from collections import defaultdict
 from contextlib import asynccontextmanager, AsyncExitStack
 from pathlib import Path
@@ -160,6 +161,9 @@ RECAPTCHA_V3_TOKEN_LIFETIME_SECONDS = constants.RECAPTCHA_V3_TOKEN_LIFETIME_SECO
 PERIODIC_REFRESH_INTERVAL_SECONDS = constants.PERIODIC_REFRESH_INTERVAL_SECONDS
 DEFAULT_RATE_LIMIT_RPM = constants.DEFAULT_RATE_LIMIT_RPM
 RATE_LIMIT_WINDOW_SECONDS = constants.RATE_LIMIT_WINDOW_SECONDS
+DEFAULT_BID_DODGE_TURNS = constants.DEFAULT_BID_DODGE_TURNS
+MAX_BID_DODGE_TURNS = constants.MAX_BID_DODGE_TURNS
+BID_DODGE_SEARCH_BUDGET_S = constants.BID_DODGE_SEARCH_BUDGET_S
 DEFAULT_USERSCRIPT_PROXY_POLL_TIMEOUT_SECONDS = constants.DEFAULT_USERSCRIPT_PROXY_POLL_TIMEOUT_SECONDS
 DEFAULT_USERSCRIPT_PROXY_JOB_TTL_SECONDS = constants.DEFAULT_USERSCRIPT_PROXY_JOB_TTL_SECONDS
 USERSCRIPT_PROXY_ACTIVE_WINDOW_BUFFER_SECONDS = constants.USERSCRIPT_PROXY_ACTIVE_WINDOW_BUFFER_SECONDS
@@ -305,9 +309,10 @@ def uuid7():
     return f"{hex_str[0:8]}-{hex_str[8:12]}-{hex_str[12:16]}-{hex_str[16:20]}-{hex_str[20:32]}"
 
 
-DIRECT_BATTLE_SAFE_TURNS = 60
+DIRECT_BATTLE_SAFE_TURNS = constants.DEFAULT_BID_DODGE_TURNS
 DIRECT_BATTLE_BATTLE_THRESHOLD = 0.1
-DIRECT_BATTLE_MAX_CANDIDATES = 2000
+BID_DODGE_MAX_CANDIDATES = 5_000_000
+LAST_BID_DODGE_STATS: dict = {}
 
 
 def _seedrandom_arc4(seed: str):
@@ -380,45 +385,195 @@ def _seedrandom_arc4(seed: str):
 def count_safe_direct_battle_turns(
     session_id: str,
     *,
-    max_turns: int = DIRECT_BATTLE_SAFE_TURNS,
+    max_turns: int = DEFAULT_BID_DODGE_TURNS,
     threshold: float = DIRECT_BATTLE_BATTLE_THRESHOLD,
 ) -> int:
     """Return how many consecutive follow-up turns (n=2..max_turns+1) avoid a BID battle roll (< threshold)."""
-    rng = _seedrandom_arc4(str(session_id))
-    # getNextBIDTurn does: r = s(); for (; n > 0;) r = s(), n--; return r < threshold ? "battle" : "direct"
-    # Turn 1 (n=1) is always direct; follow-up turns start at n=2 (the 3rd call to s()).
-    rng()
-    rng()
+    seed = str(session_id)
+    try:
+        key = seed.encode("ascii")
+        threshold_value = float(threshold)
+    except (UnicodeEncodeError, TypeError, ValueError):
+        key = b""
+        threshold_value = 0.1
+        use_reference = True
+    else:
+        use_reference = len(key) > 256 or not math.isfinite(threshold_value) or threshold_value < 1 / 16
+    if use_reference:
+        rng = _seedrandom_arc4(seed)
+        rng()
+        rng()
+        safe = 0
+        for _ in range(max_turns):
+            if rng() < threshold:
+                break
+            safe += 1
+        return safe
+
+    key_length = len(key)
+    if not key_length:
+        key = b"\0"
+        key_length = 1
+    state = list(range(256))
+    j = 0
+    for i in range(256):
+        t = state[i]
+        j = (j + key[i % key_length] + t) & 255
+        state[i] = state[j]
+        state[j] = t
+
+    i = j = 0
+    for _ in range(256):
+        i = (i + 1) & 255
+        t = state[i]
+        j = (j + t) & 255
+        state[i] = state[j]
+        state[j] = t
+
+    def take() -> int:
+        nonlocal i, j
+        i = (i + 1) & 255
+        t = state[i]
+        j = (j + t) & 255
+        state[i] = state[j]
+        state[j] = t
+        return state[(state[i] + t) & 255]
+
+    for _ in range(2):
+        n = 0
+        for _ in range(6):
+            n = (n << 8) | take()
+        while n < (1 << 44):
+            n = (n << 8) | take()
+        take()
+
+    integer_threshold = int(threshold_value * (1 << 56))
     safe = 0
     for _ in range(max_turns):
-        if rng() < threshold:
+        value = 0
+        for _ in range(7):
+            value = (value << 8) | take()
+        if value < integer_threshold:
             break
         safe += 1
     return safe
+
+
+def pick_direct_battle_safe_session_id(
+    *,
+    target_turns: int,
+    threshold: float = DIRECT_BATTLE_BATTLE_THRESHOLD,
+    budget_s: float = BID_DODGE_SEARCH_BUDGET_S,
+    max_candidates: int = BID_DODGE_MAX_CANDIDATES,
+) -> tuple[str, dict]:
+    """Pick a UUIDv7 session ID and return its search statistics."""
+    target_turns = max(0, min(int(target_turns), MAX_BID_DODGE_TURNS))
+    started_at = time.perf_counter()
+    if target_turns <= 0:
+        session_id = str(uuid7())
+        return session_id, {
+            "session_id": session_id,
+            "target_turns": target_turns,
+            "safe_turns": 0,
+            "candidates": 0,
+            "elapsed_ms": (time.perf_counter() - started_at) * 1000,
+            "hit_target": False,
+        }
+
+    best_id = ""
+    best_safe = -1
+    prev_id = None
+    candidates = 0
+    candidate_limit = max(0, int(max_candidates))
+    budget_s = max(0.0, float(budget_s))
+    while candidates < candidate_limit and time.perf_counter() - started_at < budget_s:
+        cand = str(uuid7())
+        if cand == prev_id:
+            break
+        prev_id = cand
+        safe = count_safe_direct_battle_turns(cand, max_turns=target_turns, threshold=threshold)
+        candidates += 1
+        if safe >= target_turns:
+            best_id = cand
+            best_safe = safe
+            break
+        if safe > best_safe:
+            best_safe = safe
+            best_id = cand
+    if not best_id:
+        best_id = str(uuid7())
+        best_safe = 0
+    elapsed_ms = (time.perf_counter() - started_at) * 1000
+    return best_id, {
+        "session_id": best_id,
+        "target_turns": target_turns,
+        "safe_turns": max(0, best_safe),
+        "candidates": candidates,
+        "elapsed_ms": elapsed_ms,
+        "hit_target": best_safe >= target_turns,
+    }
 
 
 def generate_direct_battle_safe_session_id(
     *,
     target_turns: int = DIRECT_BATTLE_SAFE_TURNS,
     threshold: float = DIRECT_BATTLE_BATTLE_THRESHOLD,
-    max_candidates: int = DIRECT_BATTLE_MAX_CANDIDATES,
+    max_candidates: int = BID_DODGE_MAX_CANDIDATES,
 ) -> str:
-    """Pick a UUIDv7 session ID that avoids `direct-battle` blind battle turns for at least `target_turns` follow-ups."""
-    best_id = ""
-    best_safe = -1
-    prev_id = None
-    for _ in range(max(1, int(max_candidates))):
-        cand = str(uuid7())
-        if cand == prev_id:
-            return best_id or cand
-        prev_id = cand
-        safe = count_safe_direct_battle_turns(cand, max_turns=target_turns, threshold=threshold)
-        if safe >= target_turns:
-            return cand
-        if safe > best_safe:
-            best_safe = safe
-            best_id = cand
-    return best_id or str(uuid7())
+    """Backward-compatible ID-only wrapper for the BID-dodge picker."""
+    return pick_direct_battle_safe_session_id(
+        target_turns=target_turns,
+        threshold=threshold,
+        max_candidates=max_candidates,
+    )[0]
+
+
+def _bid_dodge_target(config: dict) -> int:
+    try:
+        target = int(config.get("bid_dodge_turns", DEFAULT_BID_DODGE_TURNS))
+    except (TypeError, ValueError, OverflowError):
+        target = DEFAULT_BID_DODGE_TURNS
+    return max(0, min(target, MAX_BID_DODGE_TURNS))
+
+
+def _format_bid_dodge_odds(safe_turns: int) -> str:
+    odds = 1 / (0.9**safe_turns)
+    if odds >= 1_000_000_000:
+        return f"{odds / 1_000_000_000:.2g}B"
+    if odds >= 1_000_000:
+        return f"{odds / 1_000_000:.2g}M"
+    if odds >= 100_000:
+        return f"{round(odds, -3):,.0f}"
+    return f"{round(odds):,}"
+
+
+def _log_bid_dodge(stats: dict) -> None:
+    global LAST_BID_DODGE_STATS
+    LAST_BID_DODGE_STATS = dict(stats)
+    target = int(stats.get("target_turns", 0))
+    if target <= 0:
+        return
+    session_id = str(stats.get("session_id") or "")
+    short_id = f"{session_id[:8]}…{session_id[-4:]}"
+    safe_turns = int(stats.get("safe_turns", 0))
+    candidates = int(stats.get("candidates", 0))
+    elapsed_s = float(stats.get("elapsed_ms", 0)) / 1000
+    if stats.get("hit_target"):
+        print(
+            f"🎲 BID-dodge: session {short_id} is battle-free for {safe_turns:,} follow-up turns "
+            f"(1-in-{_format_bid_dodge_odds(safe_turns)} odds) — searched {candidates:,} UUIDv7 seeds "
+            f"through Arena's seedrandom ARC4 replica in {elapsed_s:.2f}s"
+        )
+    elif elapsed_s >= BID_DODGE_SEARCH_BUDGET_S:
+        print(
+            f"🎲 BID-dodge: session {short_id} best found {safe_turns:,}/{target:,} battle-free turns "
+            f"after {elapsed_s:.2f}s budget (searched {candidates:,} seeds)"
+        )
+    else:
+        print(
+            f"🎲 BID-dodge: session {short_id} best found {safe_turns:,}/{target:,} battle-free turns "
+            f"after {elapsed_s:.2f}s (searched {candidates:,} seeds)"
+        )
 
 def _get_signed_url_expiry(url: str) -> Optional[float]:
     """Extract expiry timestamp from an S3/R2 signed URL."""
@@ -1410,6 +1565,8 @@ _DASHBOARD_NOTICES = {
         "Invalid proxy URL; nothing was saved. Use scheme://[user:pass@]host:port with http, https, socks5, or socks5h.",
         "err",
     ),
+    "bid_dodge_saved": ("Battle-free session target saved.", "ok"),
+    "bid_dodge_invalid": ("Battle-free turns must be a whole number from 0 to 150; nothing was saved.", "err"),
     "refreshed": ("Session and model list refreshed.", "ok"),
 }
 
@@ -1631,6 +1788,28 @@ async def save_proxy(
     config["proxy_url"] = normalized
     save_config(config)
     return RedirectResponse(url="/dashboard?notice=proxy_saved", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.post("/save-bid-dodge")
+async def save_bid_dodge(
+    request: Request,
+    session=Depends(get_current_session),
+    bid_dodge_turns: str = Form(""),
+    csrf_token: str = Form(""),
+):
+    if not session:
+        return RedirectResponse(url="/login")
+    _require_csrf(request, csrf_token)
+    try:
+        target_turns = int(bid_dodge_turns.strip())
+    except (AttributeError, ValueError):
+        return RedirectResponse(url="/dashboard?notice=bid_dodge_invalid", status_code=status.HTTP_303_SEE_OTHER)
+    if target_turns < 0 or target_turns > MAX_BID_DODGE_TURNS:
+        return RedirectResponse(url="/dashboard?notice=bid_dodge_invalid", status_code=status.HTTP_303_SEE_OTHER)
+    config = get_config()
+    config["bid_dodge_turns"] = target_turns
+    save_config(config)
+    return RedirectResponse(url="/dashboard?notice=bid_dodge_saved", status_code=status.HTTP_303_SEE_OTHER)
 
 
 @app.post("/refresh-tokens")
@@ -2323,7 +2502,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             if not session:
                 debug_print("🆕 Creating NEW conversation session")
                 # Generate session_id before message IDs so UUIDv7 timestamps stay monotonic.
-                session_id = generate_direct_battle_safe_session_id()
+                session_id, _bid = await asyncio.to_thread(
+                    pick_direct_battle_safe_session_id,
+                    target_turns=_bid_dodge_target(get_config()),
+                )
+                _log_bid_dodge(_bid)
                 conv_id = session_id
                 url = f"https://arena.ai{STREAM_CREATE_EVALUATION_PATH}"
             else:
@@ -3618,7 +3801,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         and http_method.upper() == "POST"
                                         and STREAM_CREATE_EVALUATION_PATH in url
                                     ):
-                                        session_id = generate_direct_battle_safe_session_id()
+                                        # Keep session UUID generation ahead of message IDs for UUIDv7 ordering.
+                                        session_id, _bid = await asyncio.to_thread(
+                                            pick_direct_battle_safe_session_id,
+                                            target_turns=_bid_dodge_target(get_config()),
+                                        )
+                                        _log_bid_dodge(_bid)
                                         user_msg_id = str(uuid7())
                                         model_msg_id = str(uuid7())
                                         payload["id"] = session_id

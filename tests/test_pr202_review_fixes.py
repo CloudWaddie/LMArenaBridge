@@ -171,6 +171,38 @@ class TestPr202ReviewFixes(BaseBridgeTest):
             await self._login(client)
             self.assertEqual((await client.get("/debug")).status_code, 200)
 
+    async def test_save_bid_dodge_validates_csrf_and_renders_current_value(self) -> None:
+        self.setup_config({"password": FIXTURE_PW, "auth_tokens": [], "bid_dodge_turns": 23})
+        async with self._client() as client:
+            csrf = await self._login(client)
+            missing_csrf = await client.post("/save-bid-dodge", data={"bid_dodge_turns": "37"})
+            wrong_csrf = await client.post(
+                "/save-bid-dodge", data={"bid_dodge_turns": "37", "csrf_token": "wrong-token"}
+            )
+            self.assertEqual(missing_csrf.status_code, 403)
+            self.assertEqual(wrong_csrf.status_code, 403)
+
+            saved = await client.post(
+                "/save-bid-dodge", data={"bid_dodge_turns": "37", "csrf_token": csrf}
+            )
+            self.assertEqual(saved.status_code, 303)
+            self.assertIn("notice=bid_dodge_saved", saved.headers["location"])
+            self.assertEqual(self.main.get_config()["bid_dodge_turns"], 37)
+
+            dashboard = await client.get("/dashboard")
+            self.assertIn('name="bid_dodge_turns" min="0" max="150" value="37"', dashboard.text)
+            debug = await client.get("/debug")
+            self.assertIn("bid_dodge_turns: 37", debug.text)
+
+            for invalid in ("151", "-1", "abc"):
+                response = await client.post(
+                    "/save-bid-dodge",
+                    data={"bid_dodge_turns": invalid, "csrf_token": csrf},
+                )
+                self.assertEqual(response.status_code, 303)
+                self.assertIn("notice=bid_dodge_invalid", response.headers["location"])
+                self.assertEqual(self.main.get_config()["bid_dodge_turns"], 37)
+
     async def test_invalid_proxy_rejected_and_existing_bad_value_tolerated(self) -> None:
         self.setup_config({"password": FIXTURE_PW, "auth_tokens": [], "proxy_url": "http://[::1"})
         async with self._client() as client:
@@ -210,4 +242,3 @@ class TestPr202ReviewFixes(BaseBridgeTest):
             )
             self.assertIn("notice=account_incomplete", r.headers["location"])
         self.assertEqual(self.main.get_config()["arena_email"], "old@example.com")
-

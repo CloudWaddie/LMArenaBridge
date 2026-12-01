@@ -16,6 +16,10 @@ As of 23 November 2026 the bridge works again against the live site — both str
 - Python 3.10+ (3.12 recommended), plus Playwright/Camoufox browsers for Cloudflare and reCAPTCHA handling.
 - *(Optional)* **Proxy:** Configure an HTTP/SOCKS5 proxy via `/dashboard`, `proxy_url` in `config.json`, or `LM_PROXY_URL` (supports standard URLs and `host:port:user:pass` shorthand).
 
+### Battle-free sessions
+
+Set `bid_dodge_turns` in `config.json` or `/dashboard` (default `80`, maximum `150`; `0` disables it). Arena's `direct-battle` mode can turn about 10% of follow-up turns into blind two-model battles. The bridge searches for UUIDv7 session IDs that avoid those turns and stops after five seconds, using the best ID found.
+
 ## Running
 
 ```bash

@@ -610,6 +610,11 @@ def render_dashboard_html(
     else:
         auth_pill = '<span class="pill pill-err">Not configured</span>'
 
+    email_stat_pill = (
+        '<span class="pill pill-ok">Enabled</span>'
+        if email_configured
+        else '<span class="pill pill-neutral">Not set</span>'
+    )
     email_pill = (
         f'<span class="pill pill-ok">Enabled ({html.escape(_mask_email(arena_email))})</span>'
         if email_configured
@@ -629,12 +634,28 @@ def render_dashboard_html(
         else "e.g. socks5h://user:pass@host:1080 or host:1080:user:pass"
     )
     bid_dodge_turns_esc = html.escape(str(bid_dodge_turns), quote=True)
+    bid_dodge_pill = (
+        f'<span class="pill pill-ok">{bid_dodge_turns} turns</span>'
+        if bid_dodge_turns > 0
+        else '<span class="pill pill-neutral">Off</span>'
+    )
     bid_dodge_stats_html = ""
     bid_dodge_stats = getattr(main_module, "LAST_BID_DODGE_STATS", {}) or {}
     if isinstance(bid_dodge_stats, dict) and bid_dodge_stats:
-        safe_turns_esc = html.escape(str(bid_dodge_stats.get("safe_turns", "")))
-        candidates_esc = html.escape(str(bid_dodge_stats.get("candidates", "")))
-        elapsed_ms_esc = html.escape(str(bid_dodge_stats.get("elapsed_ms", "")))
+        safe_raw = bid_dodge_stats.get("safe_turns", "")
+        cand_raw = bid_dodge_stats.get("candidates", "")
+        ms_raw = bid_dodge_stats.get("elapsed_ms", "")
+        try:
+            cand_str = f"{int(cand_raw):,}"
+        except (TypeError, ValueError):
+            cand_str = str(cand_raw)
+        try:
+            ms_str = f"{float(ms_raw):.1f}"
+        except (TypeError, ValueError):
+            ms_str = str(ms_raw)
+        safe_turns_esc = html.escape(str(safe_raw))
+        candidates_esc = html.escape(cand_str)
+        elapsed_ms_esc = html.escape(ms_str)
         bid_dodge_stats_html = (
             '<p class="desc">Last pick: '
             f"<strong>{safe_turns_esc}</strong> battle-free turns, "
@@ -710,6 +731,7 @@ def render_dashboard_html(
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 14px 16px;
+      min-width: 0;
     }}
     .stat-label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 6px; }}
     .stat-val {{ font-size: 20px; font-weight: 600; }}
@@ -728,6 +750,7 @@ def render_dashboard_html(
       border-radius: 10px;
       padding: 20px;
       margin-bottom: 16px;
+      min-width: 0;
     }}
     .grid-2 .panel {{ margin-bottom: 0; }}
     .panel-head {{
@@ -747,6 +770,10 @@ def render_dashboard_html(
       font-size: 11px;
       font-weight: 500;
       white-space: nowrap;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      vertical-align: middle;
     }}
     .pill-ok {{ background: var(--ok-bg); color: #86efac; }}
     .pill-warn {{ background: var(--warn-bg); color: #fcd34d; }}
@@ -838,7 +865,7 @@ def render_dashboard_html(
       </div>
       <div class="stat">
         <div class="stat-label">Email Auto-Refresh</div>
-        <div class="stat-val">{email_pill}</div>
+        <div class="stat-val">{email_stat_pill}</div>
       </div>
       <div class="stat">
         <div class="stat-label">Cloudflare Clearance</div>
@@ -977,7 +1004,26 @@ def render_dashboard_html(
 
       <section class="panel">
         <div class="panel-head">
+          <h2>Session &amp; Models</h2>
+          {cf_pill}
+        </div>
+        <p class="desc">
+          Cloudflare clearance: <code>{html.escape(_mask_secret(cf_clearance, prefix=10, suffix=6)) if cf_clearance else 'Not set'}</code><br>
+          Deployment ID: <code>{html.escape(deployment_id) if deployment_id else 'Not detected'}</code><br>
+          Models cached: <strong>{len(models)}</strong>
+        </p>
+        <form action="/refresh-tokens" method="post">
+          <input type="hidden" name="csrf_token" value="{csrf_esc}">
+          <button type="submit" class="btn btn-ghost">Refresh Session &amp; Models</button>
+        </form>
+      </section>
+    </div>
+
+    <div class="grid-2">
+      <section class="panel">
+        <div class="panel-head">
           <h2>Battle-free Sessions</h2>
+          {bid_dodge_pill}
         </div>
         <p class="desc">
           Arena's direct-battle mode secretly turns about 10% of follow-up turns into blind two-model battles.
@@ -998,33 +1044,17 @@ def render_dashboard_html(
 
       <section class="panel">
         <div class="panel-head">
-          <h2>Session &amp; Models</h2>
-          {cf_pill}
+          <h2>Top Models (Usage)</h2>
         </div>
-        <p class="desc">
-          Cloudflare clearance: <code>{html.escape(_mask_secret(cf_clearance, prefix=10, suffix=6)) if cf_clearance else 'Not set'}</code><br>
-          Deployment ID: <code>{html.escape(deployment_id) if deployment_id else 'Not detected'}</code><br>
-          Models cached: <strong>{len(models)}</strong>
-        </p>
-        <form action="/refresh-tokens" method="post">
-          <input type="hidden" name="csrf_token" value="{csrf_esc}">
-          <button type="submit" class="btn btn-ghost">Refresh Session &amp; Models</button>
-        </form>
+        {usage_html}
       </section>
     </div>
 
-    <section class="panel" style="margin-top: 16px;">
-      <div class="panel-head">
-        <h2>Top Models (Usage)</h2>
-      </div>
-      {usage_html}
-    </section>
-
-    <section id="debug" class="panel" style="margin-top: 16px;">
+    <section id="debug" class="panel">
       <div class="panel-head">
         <h2>Diagnostics (<code>/debug</code>)</h2>
         <div class="actions">
-          <button type="button" class="btn btn-ghost btn-sm" onclick="copyDebug()">Copy /debug output</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="copyDebug(this)">Copy /debug output</button>
           <a href="/debug" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Open Raw</a>
         </div>
       </div>
@@ -1044,9 +1074,8 @@ def render_dashboard_html(
     function copyFromAttr(btn) {{
       copyText(btn.getAttribute('data-copy') || '', btn);
     }}
-    function copyDebug() {{
+    function copyDebug(btn) {{
       var el = document.getElementById('debug-output');
-      var btn = event.target;
       copyText(el ? el.textContent : '', btn);
     }}
   </script>

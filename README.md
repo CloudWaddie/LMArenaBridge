@@ -1,55 +1,140 @@
+<div align="center">
+
 # LMArenaBridge
 
-An OpenAI-compatible API bridge to [LM Arena](https://arena.ai). It exposes `POST /api/v1/chat/completions` and proxies requests through LMArena's internal API, using browser automation to handle Cloudflare and reCAPTCHA challenges.
+**OpenAI- and Anthropic-compatible API bridge for [LM Arena](https://arena.ai)**
 
-## Status — November 2026
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![OpenAI Compatible](https://img.shields.io/badge/OpenAI-Compatible-412991?style=for-the-badge&logo=openai&logoColor=white)](#quick-start)
+[![GitHub Issues](https://img.shields.io/github/issues/CloudWaddie/LMArenaBridge?style=for-the-badge&color=3b82f6)](https://github.com/CloudWaddie/LMArenaBridge/issues)
+[![Last Commit](https://img.shields.io/github/last-commit/CloudWaddie/LMArenaBridge?style=for-the-badge&color=22c55e)](https://github.com/CloudWaddie/LMArenaBridge/commits/main)
 
-Sorry for going quiet — the repo sat without an update for about 3 months (since late August 2026), and in that time LMArena changed enough to break the bridge: chat now requires a real logged-in `arena-auth-prod-v1` session, the request payload and headers moved, and the old reCAPTCHA header auth is rejected outright.
+[Quick Start](#quick-start) · [Authentication](#authentication) · [Dashboard](#dashboard) · [Battle-Free Sessions](#battle-free-sessions) · [Configuration](#configuration) · [Diagnostics](#diagnostics-debug) · [Limitations](#chat-api-limitations)
 
-As of 23 November 2026 the bridge works again against the live site — both streaming and non-streaming completions return real responses. I intend to keep it maintained through at least 23 December 2026, so if LMArena breaks it again, file an issue and it should get fixed.
+</div>
 
-## What's required now
+---
 
-- A real **arena.ai** account. You have two ways to authenticate:
-  1. **Email & Password Auto-Refresh (Recommended):** Configure `arena_email` and `arena_password` in `config.json` (or via the `/dashboard` UI, or `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD` environment variables). Whenever cookies expire or return `401`, the bridge automatically signs in via `POST https://arena.ai/nextjs-api/sign-in/email` and saves all returned `Set-Cookie` headers.
-  2. **Manual Cookie Setup:** Signed-in Arena sessions exceed the single-cookie size limit and are split across `arena-auth-prod-v1.0` and `arena-auth-prod-v1.1`. **Do not paste `arena-auth-prod-v1.0` alone** (Arena returns `401 {"message":"User not found"}`). Combine `.0` + `.1` together — or paste a raw `Cookie` header or JSON cookie export array directly into `/dashboard`, and the bridge will merge the chunks automatically.
-- Python 3.10+ (3.12 recommended), plus Playwright/Camoufox browsers for Cloudflare and reCAPTCHA handling.
-- *(Optional)* **Proxy:** Configure an HTTP/SOCKS5 proxy via `/dashboard`, `proxy_url` in `config.json`, or `LM_PROXY_URL` (supports standard URLs and `host:port:user:pass` shorthand).
+LMArenaBridge exposes `POST /api/v1/chat/completions` (OpenAI) and `POST /api/v1/messages` (Anthropic) backed by LM Arena's evaluation API, with automatic session refresh, chunked cookie handling, proxy routing, and browser automation for Cloudflare and reCAPTCHA challenges.
 
-### Battle-free sessions
+> [!NOTE]
+> **Status — November/December 2026:** After a ~3 month hiatus, the bridge is working again against live `arena.ai` for both streaming and non-streaming completions. Arena now requires a real signed-in `arena-auth-prod-v1` session (legacy anonymous/reCAPTCHA-only auth is rejected). Maintenance is planned through at least 23 December 2026 — if Arena breaks something again, open an issue with your `/debug` output.
 
-Set `bid_dodge_turns` in `config.json` or `/dashboard` (default `80`, maximum `150`; `0` disables it). Arena's `direct-battle` mode can turn about 10% of follow-up turns into blind two-model battles. The bridge searches for UUIDv7 session IDs that avoid those turns and stops after five seconds, using the best ID found.
+---
 
-## Running
+## Dashboard
+
+Manage Arena credentials, chunked auth cookies, API keys, proxy routing, battle-free session targeting, and `/debug` diagnostics from a hardened dark-mode web console at `http://localhost:5102/dashboard`.
+
+![LMArenaBridge Dashboard — Overview & Auth](docs/images/dashboard-overview.png)
+
+![LMArenaBridge Dashboard — Proxy, Battle-Free Sessions & Usage](docs/images/dashboard-settings.png)
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Python 3.10+** (Python 3.12 recommended)
+- **Playwright / Camoufox** browsers for Cloudflare Turnstile and reCAPTCHA handling
+- A real **[arena.ai](https://arena.ai)** account
+
+### Install & Run
 
 ```bash
+pip install -r requirements.txt
 python -m src.main
 ```
 
-The server listens on `:5102` by default (configurable in `src/constants.py`). Manage Arena credentials, auth tokens, and API keys at `/dashboard` (default password: `admin` — change `password` in `config.json`). Send requests with `Authorization: Bearer <api-key>`:
+The server listens on **`http://localhost:5102`** by default (configurable in `src/constants.py`).
+
+1. Open **`http://localhost:5102/dashboard`** and sign in (default password: `admin`).
+2. Add your Arena email & password (or paste your session cookie) and create an API key.
+3. Point any OpenAI-compatible client at `http://localhost:5102/api/v1`:
 
 ```bash
 curl http://localhost:5102/api/v1/chat/completions \
   -H "Authorization: Bearer <api-key>" \
   -H "Content-Type: application/json" \
-  -d '{"model": "<model-id>", "messages": [{"role": "user", "content": "hi"}]}'
+  -d '{
+    "model": "<model-id>",
+    "messages": [{"role": "user", "content": "Hello!"}]
+  }'
 ```
+
+> [!CAUTION]
+> Change the default dashboard `password` (`admin`) in `config.json` before exposing the bridge beyond `localhost`. `config.json` stores live credentials and is gitignored — **never commit it**.
+
+---
+
+## Authentication
+
+You have two ways to authenticate with `arena.ai`:
+
+### 1. Email & Password Auto-Refresh *(Recommended)*
+
+Configure `arena_email` and `arena_password` in `/dashboard`, `config.json`, or via `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD`. Whenever cookies expire or upstream returns `401`, the bridge automatically signs in via `POST https://arena.ai/nextjs-api/sign-in/email` and persists all returned `Set-Cookie` headers (`arena-auth-prod-v1.0`, `.1`, `__cf_bm`, `_vcrr_*`).
+
+> [!TIP]
+> For security, `/dashboard` only accepts Arena password submissions over **HTTPS** or **localhost**.
+
+### 2. Manual Chunked Cookie Setup
+
+Signed-in Arena sessions exceed the browser single-cookie limit and are split across `arena-auth-prod-v1.0` and `arena-auth-prod-v1.1`.
+
+> [!WARNING]
+> **Do not paste `arena-auth-prod-v1.0` alone** — Arena rejects truncated sessions with `401 {"message":"User not found"}`. Concatenate `.0` + `.1` together, or paste a raw `Cookie` header or JSON cookie export directly into `/dashboard` and the bridge will merge the chunks automatically.
+
+---
+
+## Battle-Free Sessions
+
+Arena's `direct-battle` mode deterministically turns ~10% of follow-up turns into blind two-model battles using `seedrandom` (ARC4) seeded with the conversation's UUIDv7 session ID.
+
+LMArenaBridge ports Arena's exact PRNG and searches off the event loop for UUIDv7 session IDs whose rolls stay `>= 0.1` for a configurable number of consecutive follow-up turns (**default: `80`**, max: `150`, `0` disables).
+
+| Target (`bid_dodge_turns`) | Typical search time | Behavior |
+| :--- | :--- | :--- |
+| `0` | Instant | Disabled (standard random UUIDv7) |
+| `80` *(default)* | ~0.2 s per new chat | Battle-free for 80 follow-up turns |
+| `100` | ~1.6 s per new chat | Battle-free for 100 follow-up turns |
+| `120`–`150` | Capped at 5.0 s | Stops at the 5 s budget and uses the best ID found |
+
+Configure this in `/dashboard` (**Battle-free Sessions**) or via `bid_dodge_turns` in `config.json`.
+
+---
+
+## Configuration
+
+| Setting (`config.json`) | Env Var | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `password` | — | `"admin"` | Dashboard login password |
+| `arena_email` / `arena_password` | `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD` | `""` | Arena account for automatic HTTP sign-in & cookie refresh |
+| `auth_tokens` | — | `[]` | Combined `arena-auth-prod-v1` cookie tokens (auto-chunked on send) |
+| `proxy_url` | `LM_PROXY_URL` | `""` | Optional HTTP/HTTPS/SOCKS5 proxy (`scheme://user:pass@host:port` or `host:port:user:pass`) |
+| `bid_dodge_turns` | — | `80` | Battle-free follow-up turn target (`0`–`150`, 5 s search cap) |
+| `api_keys` | — | `[]` | Client API keys with per-key RPM rate limits |
+
+See [`CLAUDE.md`](CLAUDE.md) for architecture details, transport fallback order, and test commands.
+
+---
 
 ## Diagnostics (`/debug`)
 
-While logged in to the dashboard, open `GET /debug` (or copy it from `/dashboard`) to get a plain-text, copy-pasteable diagnostics summary (git commit, uptime, token health counts, loaded cookie names, model counts, config flags) with **no tokens, passwords, emails, or API keys**. Include `/debug` output when filing bug reports.
+While logged in to `/dashboard`, open **`GET /debug`** (or click **Copy /debug output** on the dashboard) for a plain-text, copy-pasteable report containing git commit, uptime, token health counts, loaded cookie names, model counts, proxy status, and config flags — with **no tokens, passwords, emails, or API keys**.
 
-See `CLAUDE.md` for the architecture overview and test commands.
+> [!IMPORTANT]
+> Always include `/debug` output when filing a bug report.
 
-## Chat API limitations
+---
 
-The OpenAI-compatible chat completions endpoint and the Anthropic-style `/api/v1/messages` endpoint are intended for chat, not as drop-in backends for Claude Code or other agents that require tool calling.
+## Chat API Limitations
 
-- The bridge sends only the final message's content for each new turn. It prepends system instructions as plain text, not as a separate system role. Follow-ups can reuse an existing Arena conversation, but the bridge does not replay the client-supplied history.
-- Tool definitions and tool choices are not sent to Arena. Tool calls and tool results are not supported.
-- `max_tokens` and reasoning controls such as `reasoning_effort` are not forwarded to Arena.
+The OpenAI-compatible `/api/v1/chat/completions` and Anthropic-style `/api/v1/messages` endpoints are intended for interactive chat, not as drop-in backends for coding agents that rely on native tool calling:
 
-## Notes
-
-- LMArena rate-limits chat creation aggressively (real `Retry-After` of ~20 minutes when hammered) — keep request bursts small.
-- Your `config.json` holds live credentials. It's gitignored — never commit it.
+- **History & system prompts:** System instructions are prepended as plain text. Follow-ups reuse the active Arena conversation rather than replaying arbitrary client-edited history.
+- **Tools:** Native tool definitions, `tool_choice`, and tool-call streaming are not natively supported by Arena's evaluation endpoint.
+- **Sampling controls:** Parameters such as `max_tokens` and `reasoning_effort` are not forwarded to Arena.
+- **Rate limits:** LM Arena rate-limits new conversation creation aggressively (real `Retry-After` windows up to ~20 minutes when hammered) — keep request bursts small.

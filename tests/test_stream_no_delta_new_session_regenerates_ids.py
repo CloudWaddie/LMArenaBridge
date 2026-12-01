@@ -8,7 +8,21 @@ from tests._stream_test_utils import BaseBridgeTest, FakeStreamContext, FakeStre
 
 class TestStreamNoDeltaNewSessionRegeneratesIds(BaseBridgeTest):
     async def test_new_session_retry_regenerates_ids_after_no_delta(self) -> None:
+        self.setup_config({"bid_dodge_turns": 47})
         payloads: list[dict] = []
+        picker_targets: list[int] = []
+
+        def fake_pick(*, target_turns: int):
+            session_id = str(self.main.uuid7())
+            picker_targets.append(target_turns)
+            return session_id, {
+                "session_id": session_id,
+                "target_turns": target_turns,
+                "safe_turns": target_turns,
+                "candidates": 1,
+                "elapsed_ms": 1.0,
+                "hit_target": True,
+            }
 
         def fake_stream(self, method, url, json=None, headers=None, timeout=None):  # noqa: ARG001
             payload = dict(json or {})
@@ -48,7 +62,9 @@ class TestStreamNoDeltaNewSessionRegeneratesIds(BaseBridgeTest):
                 )
             )
 
-        with patch.object(self.main, "get_models") as get_models_mock, patch.object(
+        with patch.object(self.main, "pick_direct_battle_safe_session_id", side_effect=fake_pick), patch.object(
+            self.main, "get_models"
+        ) as get_models_mock, patch.object(
             self.main,
             "refresh_recaptcha_token",
             AsyncMock(return_value="recaptcha-token"),
@@ -88,6 +104,7 @@ class TestStreamNoDeltaNewSessionRegeneratesIds(BaseBridgeTest):
         self.assertIn("Hello", response.text)
         self.assertIn("[DONE]", response.text)
         self.assertGreaterEqual(len(payloads), 2)
+        self.assertEqual(picker_targets, [47, 47])
         # modelBMessageId is intentionally absent: arena.ai rejects it now.
         for key in ("id", "userMessageId", "modelAMessageId"):
             with self.subTest(key=key):

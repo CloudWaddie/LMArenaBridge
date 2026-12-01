@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from . import constants
 from .auth import (
     ARENA_AUTH_COOKIE_CHUNK_SIZE,
     _decode_arena_auth_session_token,
@@ -177,6 +178,11 @@ def build_debug_report(main_module: Any) -> str:
     git_info = _get_git_info()
     config = main_module.get_config()
     models = main_module.get_models()
+    try:
+        bid_dodge_turns = int(config.get("bid_dodge_turns", constants.DEFAULT_BID_DODGE_TURNS))
+    except (TypeError, ValueError, OverflowError):
+        bid_dodge_turns = constants.DEFAULT_BID_DODGE_TURNS
+    bid_dodge_turns = max(0, min(bid_dodge_turns, constants.MAX_BID_DODGE_TURNS))
 
     raw_tokens = config.get("auth_tokens")
     tokens = [str(t or "").strip() for t in raw_tokens if str(t or "").strip()] if isinstance(raw_tokens, list) else []
@@ -229,6 +235,19 @@ def build_debug_report(main_module: Any) -> str:
     requests_24h = sum(1 for ts_list in api_key_usage.values() for ts in ts_list if now - ts < 86400)
     chat_sessions = getattr(main_module, "chat_sessions", {}) or {}
     active_sessions = sum(len(v) for v in chat_sessions.values() if isinstance(v, dict))
+    bid_dodge_last = getattr(main_module, "LAST_BID_DODGE_STATS", {}) or {}
+    bid_dodge_last_line = ""
+    if isinstance(bid_dodge_last, dict) and bid_dodge_last:
+        try:
+            bid_dodge_last_line = (
+                "bid_dodge_last: "
+                f"safe_turns={int(bid_dodge_last['safe_turns'])} "
+                f"target={int(bid_dodge_last['target_turns'])} "
+                f"candidates={int(bid_dodge_last['candidates'])} "
+                f"elapsed_ms={float(bid_dodge_last['elapsed_ms']):.1f}"
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            bid_dodge_last_line = ""
 
     lines = [
         "=== LMArenaBridge Debug Report ===",
@@ -296,9 +315,11 @@ def build_debug_report(main_module: Any) -> str:
         f"persist_arena_auth_cookie: {bool(config.get('persist_arena_auth_cookie'))}",
         f"prune_invalid_tokens: {bool(config.get('prune_invalid_tokens'))}",
         f"tool_calling_mode: {str(config.get('tool_calling_mode') or 'json')}",
+        f"bid_dodge_turns: {bid_dodge_turns}",
         f"camoufox_proxy_window_mode: {str(config.get('camoufox_proxy_window_mode') or '')}",
         f"camoufox_fetch_window_mode: {str(config.get('camoufox_fetch_window_mode') or '')}",
         f"chrome_fetch_window_mode: {str(config.get('chrome_fetch_window_mode') or '')}",
+        *([bid_dodge_last_line] if bid_dodge_last_line else []),
         "==================================",
     ])
     return "\n".join(lines) + "\n"
@@ -468,6 +489,11 @@ def render_dashboard_html(
 ) -> str:
     config = main_module.get_config()
     models = main_module.get_models()
+    try:
+        bid_dodge_turns = int(config.get("bid_dodge_turns", constants.DEFAULT_BID_DODGE_TURNS))
+    except (TypeError, ValueError, OverflowError):
+        bid_dodge_turns = constants.DEFAULT_BID_DODGE_TURNS
+    bid_dodge_turns = max(0, min(bid_dodge_turns, constants.MAX_BID_DODGE_TURNS))
     debug_text = build_debug_report(main_module)
 
     raw_tokens = config.get("auth_tokens")
@@ -584,6 +610,11 @@ def render_dashboard_html(
     else:
         auth_pill = '<span class="pill pill-err">Not configured</span>'
 
+    email_stat_pill = (
+        '<span class="pill pill-ok">Enabled</span>'
+        if email_configured
+        else '<span class="pill pill-neutral">Not set</span>'
+    )
     email_pill = (
         f'<span class="pill pill-ok">Enabled ({html.escape(_mask_email(arena_email))})</span>'
         if email_configured
@@ -602,6 +633,35 @@ def render_dashboard_html(
         if proxy_url
         else "e.g. socks5h://user:pass@host:1080 or host:1080:user:pass"
     )
+    bid_dodge_turns_esc = html.escape(str(bid_dodge_turns), quote=True)
+    bid_dodge_pill = (
+        f'<span class="pill pill-ok">{bid_dodge_turns} turns</span>'
+        if bid_dodge_turns > 0
+        else '<span class="pill pill-neutral">Off</span>'
+    )
+    bid_dodge_stats_html = ""
+    bid_dodge_stats = getattr(main_module, "LAST_BID_DODGE_STATS", {}) or {}
+    if isinstance(bid_dodge_stats, dict) and bid_dodge_stats:
+        safe_raw = bid_dodge_stats.get("safe_turns", "")
+        cand_raw = bid_dodge_stats.get("candidates", "")
+        ms_raw = bid_dodge_stats.get("elapsed_ms", "")
+        try:
+            cand_str = f"{int(cand_raw):,}"
+        except (TypeError, ValueError):
+            cand_str = str(cand_raw)
+        try:
+            ms_str = f"{float(ms_raw):.1f}"
+        except (TypeError, ValueError):
+            ms_str = str(ms_raw)
+        safe_turns_esc = html.escape(str(safe_raw))
+        candidates_esc = html.escape(cand_str)
+        elapsed_ms_esc = html.escape(ms_str)
+        bid_dodge_stats_html = (
+            '<p class="desc">Last pick: '
+            f"<strong>{safe_turns_esc}</strong> battle-free turns, "
+            f"<strong>{candidates_esc}</strong> seeds searched, "
+            f"<strong>{elapsed_ms_esc}</strong> ms.</p>"
+        )
     clear_proxy_btn = (
         '<button type="submit" name="action" value="clear" class="btn btn-danger" '
         "onclick=\"return confirm('Remove saved proxy setting?');\">Clear Proxy</button>"
@@ -671,6 +731,7 @@ def render_dashboard_html(
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 14px 16px;
+      min-width: 0;
     }}
     .stat-label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 6px; }}
     .stat-val {{ font-size: 20px; font-weight: 600; }}
@@ -689,6 +750,7 @@ def render_dashboard_html(
       border-radius: 10px;
       padding: 20px;
       margin-bottom: 16px;
+      min-width: 0;
     }}
     .grid-2 .panel {{ margin-bottom: 0; }}
     .panel-head {{
@@ -708,6 +770,10 @@ def render_dashboard_html(
       font-size: 11px;
       font-weight: 500;
       white-space: nowrap;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      vertical-align: middle;
     }}
     .pill-ok {{ background: var(--ok-bg); color: #86efac; }}
     .pill-warn {{ background: var(--warn-bg); color: #fcd34d; }}
@@ -799,7 +865,7 @@ def render_dashboard_html(
       </div>
       <div class="stat">
         <div class="stat-label">Email Auto-Refresh</div>
-        <div class="stat-val">{email_pill}</div>
+        <div class="stat-val">{email_stat_pill}</div>
       </div>
       <div class="stat">
         <div class="stat-label">Cloudflare Clearance</div>
@@ -953,18 +1019,42 @@ def render_dashboard_html(
       </section>
     </div>
 
-    <section class="panel" style="margin-top: 16px;">
-      <div class="panel-head">
-        <h2>Top Models (Usage)</h2>
-      </div>
-      {usage_html}
-    </section>
+    <div class="grid-2">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Battle-free Sessions</h2>
+          {bid_dodge_pill}
+        </div>
+        <p class="desc">
+          Arena's direct-battle mode secretly turns about 10% of follow-up turns into blind two-model battles.
+          The bridge picks session IDs whose turns stay single-model for the configured number of follow-ups.
+          80 takes about 0.2 seconds per new chat; every +7 turns doubles search time. Search stops after 5 seconds
+          and uses the best ID found. Set to 0 to turn this off.
+        </p>
+        {bid_dodge_stats_html}
+        <form action="/save-bid-dodge" method="post">
+          <input type="hidden" name="csrf_token" value="{csrf_esc}">
+          <div class="field">
+            <label for="bid_dodge_turns">Battle-free follow-up turns</label>
+            <input type="number" id="bid_dodge_turns" name="bid_dodge_turns" min="0" max="150" value="{bid_dodge_turns_esc}">
+          </div>
+          <button type="submit" class="btn">Save Target</button>
+        </form>
+      </section>
 
-    <section id="debug" class="panel" style="margin-top: 16px;">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Top Models (Usage)</h2>
+        </div>
+        {usage_html}
+      </section>
+    </div>
+
+    <section id="debug" class="panel">
       <div class="panel-head">
         <h2>Diagnostics (<code>/debug</code>)</h2>
         <div class="actions">
-          <button type="button" class="btn btn-ghost btn-sm" onclick="copyDebug()">Copy /debug output</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="copyDebug(this)">Copy /debug output</button>
           <a href="/debug" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Open Raw</a>
         </div>
       </div>
@@ -984,9 +1074,8 @@ def render_dashboard_html(
     function copyFromAttr(btn) {{
       copyText(btn.getAttribute('data-copy') || '', btn);
     }}
-    function copyDebug() {{
+    function copyDebug(btn) {{
       var el = document.getElementById('debug-output');
-      var btn = event.target;
       copyText(el ? el.textContent : '', btn);
     }}
   </script>

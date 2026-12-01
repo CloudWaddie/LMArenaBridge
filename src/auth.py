@@ -18,9 +18,12 @@ test patches on main.X continue to work.
 import asyncio
 import base64
 import json
+import os
 import re
 import time
 from typing import Optional
+
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 import requests
@@ -31,6 +34,126 @@ def _m():
     """Late import of main module so tests can patch main.X and it is reflected here."""
     from . import main
     return main
+
+ARENA_AUTH_COOKIE_CHUNK_SIZE = 3180
+_ARENA_AUTH_COOKIE_PAIR_RE = re.compile(r"(?:^|[;\s])(arena-auth-prod-v1(?:\.(\d+))?)=([^;\s]+)")
+
+
+def _format_arena_auth_cookie_pairs(token: str) -> list[tuple[str, str]]:
+    """
+    Format an arena auth token as cookie (name, value) pairs.
+    Long tokens (> 3180 bytes) are split into numbered chunks matching @supabase/ssr.
+    """
+    token = str(token or "").strip()
+    if not token:
+        return []
+    if len(token) > ARENA_AUTH_COOKIE_CHUNK_SIZE:
+        return [
+            (f"arena-auth-prod-v1.{idx}", token[i : i + ARENA_AUTH_COOKIE_CHUNK_SIZE])
+            for idx, i in enumerate(range(0, len(token), ARENA_AUTH_COOKIE_CHUNK_SIZE))
+        ]
+    return [("arena-auth-prod-v1", token)]
+
+
+def is_truncated_arena_auth_token(token: str) -> bool:
+    """
+    Return True when `token` looks like an incomplete `base64-...` auth cookie
+    (for example, only `arena-auth-prod-v1.0` without `arena-auth-prod-v1.1`).
+    """
+    tok = str(token or "").strip()
+    if not tok.startswith("base64-"):
+        return False
+    return _decode_arena_auth_session_token(tok) is None
+
+
+def normalize_arena_auth_token_input(raw: str) -> str:
+    """
+    Normalize a user-pasted auth token into a single `arena-auth-prod-v1` value.
+
+    Supports:
+    - Plain combined `base64-...` value
+    - Raw `Cookie` header or `arena-auth-prod-v1.0=...; arena-auth-prod-v1.1=...`
+    - JSON cookie export arrays (e.g. Cookie-Editor / EditThisCookie)
+    - Multi-line / whitespace-separated `.0` + `.1` chunks pasted together
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+
+    # 1) JSON cookie export array: [{"name": "arena-auth-prod-v1.0", "value": "..."}, ...]
+    if text.startswith("[") and text.endswith("]"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                combined = _combine_split_arena_auth_cookies(
+                    [c for c in parsed if isinstance(c, dict)]
+                )
+                if combined:
+                    return combined
+                for c in parsed:
+                    if isinstance(c, dict) and str(c.get("name") or "") == "arena-auth-prod-v1":
+                        val = str(c.get("value") or "").strip()
+                        if val:
+                            return val
+        except Exception:
+            pass
+
+    # 2) Cookie header / name=value pairs containing arena-auth-prod-v1(.N)=...
+    matches = _ARENA_AUTH_COOKIE_PAIR_RE.findall(text)
+    if matches:
+        chunks: dict[int, str] = {}
+        base_val = ""
+        for name, idx_str, val in matches:
+            val = val.strip().strip('"').strip("'")
+            if not val:
+                continue
+            if idx_str and idx_str.isdigit():
+                chunks[int(idx_str)] = val
+            elif name == "arena-auth-prod-v1" and not base_val:
+                base_val = val
+        if chunks:
+            return "".join(chunks[i] for i in sorted(chunks))
+        if base_val:
+            return base_val
+
+    # 3) Multi-line / whitespace-separated chunks (e.g. user pasted .0 then .1)
+    if any(ch.isspace() for ch in text):
+        joined = "".join(text.split())
+        if joined.startswith("base64-") and _decode_arena_auth_session_token(joined) is not None:
+            return joined
+
+    return text
+
+
+def _combine_split_token_entries(tokens: list[str]) -> list[str]:
+    """
+    If `tokens` contains a truncated `base64-...` entry (.0) followed by one or more
+    continuation entries (.1, .2, ...) that decode to a valid session when concatenated,
+    merge them into a single token entry.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        cur = tokens[i]
+        if cur.startswith("base64-") and _decode_arena_auth_session_token(cur) is None:
+            merged = cur
+            j = i + 1
+            found = False
+            while j < n and not tokens[j].startswith("base64-"):
+                merged += tokens[j]
+                if _decode_arena_auth_session_token(merged) is not None:
+                    out.append(merged)
+                    i = j + 1
+                    found = True
+                    break
+                j += 1
+            if found:
+                continue
+        out.append(cur)
+        i += 1
+    return out
+
 
 def _combine_split_arena_auth_cookies(cookies: list[dict]) -> Optional[str]:
     """
@@ -217,7 +340,8 @@ def get_request_headers_with_token(token: str, recaptcha_v3_token: Optional[str]
     _add_cookie("__cf_bm", cf_bm)
     _add_cookie("_cfuvid", cfuvid)
     _add_cookie("provisional_user_id", provisional_user_id)
-    _add_cookie("arena-auth-prod-v1", token)
+    for cookie_name, cookie_value in _format_arena_auth_cookie_pairs(token):
+        _add_cookie(cookie_name, cookie_value)
 
     headers: dict[str, str] = {
         "Content-Type": "text/plain;charset=UTF-8",
@@ -492,6 +616,242 @@ def is_probably_valid_arena_auth_token(token: str) -> bool:
 ARENA_AUTH_REFRESH_LOCK: asyncio.Lock = asyncio.Lock()
 
 
+def _extract_set_cookie_headers(resp) -> list[str]:
+    """Extract individual Set-Cookie header strings from a requests/cloudscraper/httpx response."""
+    set_cookie_headers: list[str] = []
+    try:
+        set_cookie_headers = list(resp.raw.headers.getlist("set-cookie") or [])
+    except Exception:
+        set_cookie_headers = []
+    if not set_cookie_headers:
+        try:
+            set_cookie_headers = list(resp.headers.get_list("set-cookie") or [])
+        except Exception:
+            raw = resp.headers.get("set-cookie")
+            set_cookie_headers = [raw] if raw else []
+        expanded: list[str] = []
+        for h in set_cookie_headers:
+            parts = re.split(r",\s*(?=[A-Za-z_][A-Za-z0-9_.\-]*=)", h)
+            expanded.extend(p for p in parts if p)
+        set_cookie_headers = expanded
+    return set_cookie_headers
+
+
+def _parse_set_cookie_pairs(set_cookie_headers: list[str]) -> list[dict[str, str]]:
+    """Parse Set-Cookie header strings into [{'name': ..., 'value': ...}] dicts."""
+    parsed: list[dict[str, str]] = []
+    for sc in set_cookie_headers or []:
+        if not isinstance(sc, str) or not sc:
+            continue
+        name_val = sc.split(";", 1)[0]
+        name, sep, value = name_val.partition("=")
+        if not sep:
+            continue
+        name = name.strip()
+        value = value.strip()
+        if name:
+            parsed.append({"name": name, "value": value})
+    return parsed
+
+
+def normalize_proxy_url(raw: str) -> str:
+    """
+    Normalize a proxy string into a standard URL.
+
+    Supports:
+    - Standard URLs: `socks5h://user:pass@host:port`, `http://user:pass@host:port`, `http://host:port`
+    - Shorthand `host:port:user:pass` (defaults to `socks5h://` for port 1080, `http://` otherwise)
+    - Shorthand `host:port`
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if "://" in text:
+        return text
+    parts = text.split(":")
+    if len(parts) == 4 and parts[1].isdigit():
+        host, port, user, pw = parts[0].strip(), parts[1].strip(), parts[2], parts[3]
+        scheme = "socks5h" if port == "1080" else "http"
+        return f"{scheme}://{quote(user, safe='')}:{quote(pw, safe='')}@{host}:{port}"
+    if len(parts) == 2 and parts[1].isdigit():
+        host, port = parts[0].strip(), parts[1].strip()
+        scheme = "socks5h" if port == "1080" else "http"
+        return f"{scheme}://{host}:{port}"
+    return text
+
+
+def mask_proxy_url(raw: str) -> str:
+    """Return a display-safe proxy string with any username/password redacted."""
+    url = normalize_proxy_url(raw)
+    if not url:
+        return ""
+    try:
+        parsed = urlsplit(url)
+        if not parsed.scheme or not parsed.hostname:
+            return "Configured"
+        netloc = f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
+        if parsed.username or parsed.password:
+            netloc = f"***:***@{netloc}"
+        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    except Exception:
+        return "Configured"
+
+
+def get_proxy_url(config: Optional[dict] = None) -> str:
+    cfg = config if isinstance(config, dict) else {}
+    raw = str(cfg.get("proxy_url") or os.environ.get("LM_PROXY_URL") or "").strip()
+    return normalize_proxy_url(raw)
+
+
+def get_requests_proxies(config: Optional[dict] = None) -> Optional[dict[str, str]]:
+    url = get_proxy_url(config)
+    return {"http": url, "https": url} if url else None
+
+
+def get_arena_email_credentials(config: Optional[dict] = None) -> tuple[str, str]:
+    """
+    Resolve Arena email/password credentials from config or environment variables.
+    Checks config['arena_email']/['arena_password'], config['managed_account'],
+    and LM_ARENA_EMAIL / LM_ARENA_PASSWORD.
+    """
+    cfg = config if isinstance(config, dict) else {}
+    account = cfg.get("managed_account") if isinstance(cfg.get("managed_account"), dict) else {}
+    email = str(
+        cfg.get("arena_email")
+        or account.get("address")
+        or os.environ.get("LM_ARENA_EMAIL")
+        or ""
+    ).strip()
+    password = str(
+        cfg.get("arena_password")
+        or account.get("password")
+        or os.environ.get("LM_ARENA_PASSWORD")
+        or ""
+    ).strip()
+    if email and password:
+        return email, password
+    return "", ""
+
+
+async def sign_in_arena_email_via_http(
+    email: str,
+    password: str,
+    config: Optional[dict] = None,
+) -> Optional[str]:
+    """
+    Sign into arena.ai via POST /nextjs-api/sign-in/email and capture all Set-Cookie headers.
+
+    Combines chunked `arena-auth-prod-v1.<n>` cookies and upserts all returned cookies
+    (including `__cf_bm`, `cf_clearance`, `provisional_user_id`, etc.) into `config`.
+    """
+    email = str(email or "").strip()
+    password = str(password or "").strip()
+    if not email or not password:
+        return None
+
+    cfg = config if isinstance(config, dict) else {}
+    ua = normalize_user_agent_value(cfg.get("user_agent")) or (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    )
+
+    cookies: dict[str, str] = {}
+    cookie_store = cfg.get("browser_cookies") if isinstance(cfg.get("browser_cookies"), dict) else {}
+    for cfg_key, cookie_name in (
+        ("cf_clearance", "cf_clearance"),
+        ("cf_bm", "__cf_bm"),
+        ("cfuvid", "_cfuvid"),
+        ("provisional_user_id", "provisional_user_id"),
+    ):
+        val = str(cfg.get(cfg_key) or cookie_store.get(cookie_name) or "").strip()
+        if val:
+            cookies[cookie_name] = val
+
+    headers: dict[str, str] = {
+        "Accept": "*/*",
+        "Content-Type": "application/json",
+        "Origin": "https://arena.ai",
+        "Referer": "https://arena.ai/",
+        "User-Agent": ua,
+    }
+    deployment_id = str(cfg.get("arena_web_deployment") or "").strip()
+    if deployment_id:
+        headers["x-arena-web-deployment"] = deployment_id
+        headers["x-deployment-id"] = deployment_id
+
+    payload = {
+        "email": email,
+        "password": password,
+        "shouldLinkHistory": True,
+    }
+
+    try:
+        import cloudscraper as _cs
+
+        proxies = get_requests_proxies(cfg)
+
+        def _cs_post():
+            scraper = _cs.create_scraper()
+            if proxies and hasattr(scraper, "proxies"):
+                scraper.proxies.update(proxies)
+            return scraper.post(
+                "https://arena.ai/nextjs-api/sign-in/email",
+                json=payload,
+                headers=headers,
+                cookies=cookies or None,
+                timeout=30,
+                allow_redirects=True,
+            )
+
+        resp = await asyncio.to_thread(_cs_post)
+    except Exception as exc:
+        _m().debug_print(f"⚠️ Arena email HTTP sign-in request failed: {type(exc).__name__}: {exc}")
+        return None
+
+    try:
+        data = resp.json()
+    except Exception:
+        data = None
+
+    status_code = int(getattr(resp, "status_code", 0) or 0)
+    if status_code != 200 or not isinstance(data, dict) or not data.get("success"):
+        err_msg = ""
+        if isinstance(data, dict):
+            if data.get("requiresVerification"):
+                err_msg = "email requires verification"
+            else:
+                err_msg = str(data.get("error") or data.get("message") or "").strip()
+        _m().debug_print(
+            f"⚠️ Arena email HTTP sign-in failed (HTTP {status_code}"
+            + (f": {err_msg}" if err_msg else "")
+            + ")."
+        )
+        return None
+
+    user_info = data.get("user")
+    if isinstance(user_info, dict) and user_info.get("emailConfirmed") is False:
+        _m().debug_print("⚠️ Arena email HTTP sign-in succeeded but email is not confirmed.")
+        return None
+
+    parsed_cookies = _parse_set_cookie_pairs(_extract_set_cookie_headers(resp))
+    if parsed_cookies:
+        _upsert_browser_session_into_config(cfg, parsed_cookies)
+
+    combined = _combine_split_arena_auth_cookies(parsed_cookies)
+    candidates: list[str] = []
+    if combined:
+        candidates.append(combined)
+    for c in parsed_cookies:
+        if c.get("name") == "arena-auth-prod-v1" and c.get("value"):
+            candidates.append(c["value"])
+
+    for new_value in candidates:
+        if is_probably_valid_arena_auth_token(new_value) and not is_arena_auth_token_expired(new_value, skew_seconds=0):
+            return new_value
+
+    return None
+
+
 async def refresh_arena_auth_token_via_lmarena_http(old_token: str, config: Optional[dict] = None) -> Optional[str]:
     """
     Best-effort refresh for `arena-auth-prod-v1` using LMArena itself.
@@ -537,12 +897,16 @@ async def refresh_arena_auth_token_via_lmarena_http(old_token: str, config: Opti
     except Exception:
         pass
 
-    cookies["arena-auth-prod-v1"] = old_token
+    for cookie_name, cookie_value in _format_arena_auth_cookie_pairs(old_token):
+        cookies[cookie_name] = cookie_value
 
     try:
         import cloudscraper as _cs
+        proxies = get_requests_proxies(cfg)
         def _cs_get():
             scraper = _cs.create_scraper()
+            if proxies and hasattr(scraper, "proxies"):
+                scraper.proxies.update(proxies)
             scraper.headers.update({"User-Agent": ua})
             return scraper.get("https://arena.ai/", cookies=cookies, timeout=30, allow_redirects=True)
         import asyncio as _aio
@@ -550,49 +914,18 @@ async def refresh_arena_auth_token_via_lmarena_http(old_token: str, config: Opti
     except (_cs.exceptions.CloudflareException, requests.exceptions.RequestException):
         return None
 
-    set_cookie_headers: list[str] = []
-    try:
-        # requests/urllib3 raw headers preserve each Set-Cookie as a separate entry;
-        # resp.headers joins them into one comma-separated string, which is hard to split safely.
-        set_cookie_headers = list(resp.raw.headers.getlist("set-cookie") or [])
-    except Exception:
-        set_cookie_headers = []
-    if not set_cookie_headers:
-        try:
-            set_cookie_headers = list(resp.headers.get_list("set-cookie") or [])
-        except Exception:
-            raw = resp.headers.get("set-cookie")
-            set_cookie_headers = [raw] if raw else []
-        # get_list may still return comma-joined headers; split on cookie-pair boundaries
-        # (a comma followed by token=), which is safe because Expires uses ", " before a weekday number/word.
-        expanded: list[str] = []
-        for h in set_cookie_headers:
-            parts = re.split(r",\s*(?=[A-Za-z_][A-Za-z0-9_.\-]*=)", h)
-            expanded.extend(p for p in parts if p)
-        set_cookie_headers = expanded
+    set_cookie_headers = _extract_set_cookie_headers(resp)
+    parsed_cookies = _parse_set_cookie_pairs(set_cookie_headers)
+    if parsed_cookies and isinstance(cfg, dict):
+        _upsert_browser_session_into_config(cfg, parsed_cookies)
 
     candidates: list[str] = []
-    chunks: dict[int, str] = {}
-    for sc in set_cookie_headers or []:
-        if not isinstance(sc, str) or not sc:
-            continue
-        name_val = sc.split(";", 1)[0]
-        name, _, value = name_val.partition("=")
-        name = name.strip()
-        value = value.strip()
-        if name == "arena-auth-prod-v1" and value:
-            candidates.append(value)
-            continue
-        # LMArena splits long session cookies into arena-auth-prod-v1.<n> chunks.
-        if name.startswith("arena-auth-prod-v1."):
-            suffix = name.rsplit(".", 1)[1]
-            if suffix.isdigit() and value:
-                chunks[int(suffix)] = value
-    if chunks:
-        try:
-            candidates.append("".join(chunks[i] for i in sorted(chunks)))
-        except Exception:
-            pass
+    combined = _combine_split_arena_auth_cookies(parsed_cookies)
+    if combined:
+        candidates.append(combined)
+    for c in parsed_cookies:
+        if c.get("name") == "arena-auth-prod-v1" and c.get("value"):
+            candidates.append(c["value"])
 
     for new_value in candidates:
         # Accept even if identical (some servers still refresh internal tokens while keeping value stable),
@@ -780,8 +1113,22 @@ def _persist_refreshed_auth_token(
         if str(disk_cfg.get("auth_token") or "").strip() == old_token:
             disk_cfg["auth_token"] = new_token
         cookies = disk_cfg.get("browser_cookies")
-        if isinstance(cookies, dict) and cookies.get("arena-auth-prod-v1") == old_token:
+        if not isinstance(cookies, dict):
+            cookies = {}
+            disk_cfg["browser_cookies"] = cookies
+        # Merge any updated browser cookies captured during HTTP refresh/sign-in.
+        src_cookies = cfg.get("browser_cookies") if isinstance(cfg, dict) else None
+        if isinstance(src_cookies, dict):
+            for k, v in src_cookies.items():
+                if k and v is not None and str(v).strip():
+                    cookies[str(k)] = str(v)
+        if cookies.get("arena-auth-prod-v1") == old_token or new_token:
             cookies["arena-auth-prod-v1"] = new_token
+        if isinstance(cfg, dict):
+            for top_key in ("cf_clearance", "cf_bm", "cfuvid", "provisional_user_id", "arena_web_deployment"):
+                val = str(cfg.get(top_key) or "").strip()
+                if val:
+                    disk_cfg[top_key] = val
         if managed_account is not None:
             disk_cfg["managed_account"] = managed_account
         _m().save_config(disk_cfg, preserve_auth_tokens=False)
@@ -818,30 +1165,42 @@ async def maybe_refresh_expired_auth_tokens(exclude_tokens: Optional[set] = None
             continue
         if t.startswith("base64-") and is_arena_auth_token_expired(t):
             expired_base64.append(t)
-    if not expired_base64:
-        return None
+    if expired_base64:
+        async with ARENA_AUTH_REFRESH_LOCK:
+            cfg = _m().get_config()
+            tokens = cfg.get("auth_tokens", [])
+            if not isinstance(tokens, list):
+                tokens = []
 
-    async with ARENA_AUTH_REFRESH_LOCK:
-        cfg = _m().get_config()
-        tokens = cfg.get("auth_tokens", [])
-        if not isinstance(tokens, list):
-            tokens = []
+            for old in list(expired_base64):
+                if old in excluded:
+                    continue
+                if old not in tokens:
+                    continue
+                if not is_arena_auth_token_expired(old):
+                    continue
 
-        for old in list(expired_base64):
-            if old in excluded:
-                continue
-            if old not in tokens:
-                continue
-            if not is_arena_auth_token_expired(old):
-                continue
+                new_token = await _m().refresh_arena_auth_token_via_supabase(old)
+                if not new_token:
+                    continue
 
-            new_token = await _m().refresh_arena_auth_token_via_supabase(old)
-            if not new_token:
-                continue
+                _m().EPHEMERAL_ARENA_AUTH_TOKEN = new_token
+                _persist_refreshed_auth_token(cfg, old, new_token)
+                return new_token
 
-            _m().EPHEMERAL_ARENA_AUTH_TOKEN = new_token
-            _persist_refreshed_auth_token(cfg, old, new_token)
-            return new_token
+    # Fallback: direct HTTP email/password sign-in when configured and no valid token exists.
+    email, password = get_arena_email_credentials(cfg)
+    if email and password:
+        async with ARENA_AUTH_REFRESH_LOCK:
+            cfg = _m().get_config()
+            email, password = get_arena_email_credentials(cfg)
+            if email and password:
+                new_token = await _m().sign_in_arena_email_via_http(email, password, cfg)
+                if new_token and new_token not in excluded:
+                    _m().EPHEMERAL_ARENA_AUTH_TOKEN = new_token
+                    old_to_replace = expired_base64[0] if expired_base64 else ""
+                    _persist_refreshed_auth_token(cfg, old_to_replace, new_token)
+                    return new_token
 
     return None
 
@@ -849,10 +1208,8 @@ async def maybe_refresh_expired_auth_tokens(exclude_tokens: Optional[set] = None
 async def try_refresh_arena_auth_token(
     current_token: str, config: Optional[dict] = None
 ) -> Optional[str]:
-    """Refresh an `arena-auth-prod-v1` token after 401 (LMArena HTTP -> Supabase -> account recovery)."""
+    """Refresh an `arena-auth-prod-v1` token after 401 (LMArena HTTP -> Supabase -> email HTTP sign-in -> account recovery)."""
     token = str(current_token or "").strip()
-    if not token.startswith("base64-"):
-        return None
 
     cfg = config if isinstance(config, dict) else {}
     if not cfg:
@@ -863,18 +1220,33 @@ async def try_refresh_arena_auth_token(
         except Exception:
             pass
 
-    for refresh_fn in (
-        lambda: _m().refresh_arena_auth_token_via_lmarena_http(token, cfg),
-        lambda: _m().refresh_arena_auth_token_via_supabase(token),
-    ):
+    if token.startswith("base64-") and not is_truncated_arena_auth_token(token):
+        for refresh_fn in (
+            lambda: _m().refresh_arena_auth_token_via_lmarena_http(token, cfg),
+            lambda: _m().refresh_arena_auth_token_via_supabase(token),
+        ):
+            try:
+                refreshed = await refresh_fn()
+            except Exception:
+                refreshed = None
+            if refreshed:
+                _m().EPHEMERAL_ARENA_AUTH_TOKEN = refreshed
+                _persist_refreshed_auth_token(cfg, token, refreshed)
+                return refreshed
+
+    email, password = get_arena_email_credentials(cfg)
+    if email and password:
         try:
-            refreshed = await refresh_fn()
+            refreshed = await _m().sign_in_arena_email_via_http(email, password, cfg)
         except Exception:
             refreshed = None
         if refreshed:
             _m().EPHEMERAL_ARENA_AUTH_TOKEN = refreshed
             _persist_refreshed_auth_token(cfg, token, refreshed)
             return refreshed
+
+    if not token.startswith("base64-") and not (email and password):
+        return None
 
     try:
         from .account_recovery import recover_arena_auth_session
@@ -899,8 +1271,13 @@ def get_next_auth_token(exclude_tokens: set = None, *, allow_ephemeral_fallback:
     if not isinstance(auth_tokens, list):
         auth_tokens = []
 
-    # Normalize and drop empty tokens.
-    auth_tokens = [str(t or "").strip() for t in auth_tokens if str(t or "").strip()]
+    # Normalize and drop empty tokens, and combine split .0/.1 chunks pasted as separate entries.
+    auth_tokens = [
+        normalize_arena_auth_token_input(str(t or ""))
+        for t in auth_tokens
+        if str(t or "").strip()
+    ]
+    auth_tokens = _combine_split_token_entries([t for t in auth_tokens if t])
 
     # Drop tokens we can confidently determine are expired, *except* base64 session cookies.
     # Expired base64 session cookies can often be refreshed via `Set-Cookie` (see

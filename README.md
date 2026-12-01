@@ -10,8 +10,11 @@ As of 23 November 2026 the bridge works again against the live site — both str
 
 ## What's required now
 
-- A real arena.ai account. Drop your `arena-auth-prod-v1` cookie into `auth_tokens` in `config.json`. The bridge refreshes the ~20-minute session automatically (including the new chunked `.0`/`.1` cookie format) and persists it back to config.
-- Python 3.12+, plus Playwright/Camoufox browsers for Cloudflare and reCAPTCHA handling.
+- A real **arena.ai** account. You have two ways to authenticate:
+  1. **Email & Password Auto-Refresh (Recommended):** Configure `arena_email` and `arena_password` in `config.json` (or via the `/dashboard` UI, or `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD` environment variables). Whenever cookies expire or return `401`, the bridge automatically signs in via `POST https://arena.ai/nextjs-api/sign-in/email` and saves all returned `Set-Cookie` headers.
+  2. **Manual Cookie Setup:** Signed-in Arena sessions exceed the single-cookie size limit and are split across `arena-auth-prod-v1.0` and `arena-auth-prod-v1.1`. **Do not paste `arena-auth-prod-v1.0` alone** (Arena returns `401 {"message":"User not found"}`). Combine `.0` + `.1` together — or paste a raw `Cookie` header or JSON cookie export array directly into `/dashboard`, and the bridge will merge the chunks automatically.
+- Python 3.10+ (3.12 recommended), plus Playwright/Camoufox browsers for Cloudflare and reCAPTCHA handling.
+- *(Optional)* **Proxy:** Configure an HTTP/SOCKS5 proxy via `/dashboard`, `proxy_url` in `config.json`, or `LM_PROXY_URL` (supports standard URLs and `host:port:user:pass` shorthand).
 
 ## Running
 
@@ -19,14 +22,18 @@ As of 23 November 2026 the bridge works again against the live site — both str
 python -m src.main
 ```
 
-The server listens on `:8000`. Send requests with `Authorization: Bearer <api-key>` (keys are managed via `config.json` or the dashboard at `/dashboard`).
+The server listens on `:5102` by default (configurable in `src/constants.py`). Manage Arena credentials, auth tokens, and API keys at `/dashboard` (default password: `admin` — change `password` in `config.json`). Send requests with `Authorization: Bearer <api-key>`:
 
 ```bash
-curl http://localhost:8000/api/v1/chat/completions \
+curl http://localhost:5102/api/v1/chat/completions \
   -H "Authorization: Bearer <api-key>" \
   -H "Content-Type: application/json" \
   -d '{"model": "<model-id>", "messages": [{"role": "user", "content": "hi"}]}'
 ```
+
+## Diagnostics (`/debug`)
+
+Open `GET /debug` (or copy it from `/dashboard`) to get a plain-text, copy-pasteable diagnostics summary (git commit, uptime, token health counts, loaded cookie names, model counts, config flags) with **no tokens, passwords, emails, or API keys**. Include `/debug` output when filing bug reports.
 
 See `CLAUDE.md` for the architecture overview and test commands.
 

@@ -22,7 +22,7 @@ import uvicorn
 from camoufox.async_api import AsyncCamoufox
 from fastapi import FastAPI, HTTPException, Depends, status, Form, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
 
 import httpx
@@ -58,6 +58,10 @@ from .recaptcha import (
     get_cached_recaptcha_token,
 )
 from .auth import (
+    ARENA_AUTH_COOKIE_CHUNK_SIZE,
+    _format_arena_auth_cookie_pairs,
+    is_truncated_arena_auth_token,
+    normalize_arena_auth_token_input,
     _combine_split_arena_auth_cookies,
     _capture_ephemeral_arena_auth_token_from_cookies,
     _upsert_browser_session_into_config,
@@ -71,6 +75,19 @@ from .auth import (
     get_arena_auth_token_expiry_epoch,
     is_arena_auth_token_expired,
     is_probably_valid_arena_auth_token,
+    _extract_set_cookie_headers,
+    _parse_set_cookie_pairs,
+    normalize_proxy_url,
+    validate_proxy_url,
+    mask_proxy_url,
+    get_proxy_url,
+    get_requests_proxies,
+    get_httpx_proxy_kwargs,
+    get_playwright_proxy,
+    browser_proxy_kwargs,
+    canonicalize_auth_tokens,
+    get_arena_email_credentials,
+    sign_in_arena_email_via_http,
     refresh_arena_auth_token_via_lmarena_http,
     refresh_arena_auth_token_via_supabase,
     maybe_refresh_expired_auth_tokens_via_lmarena_http,
@@ -80,6 +97,7 @@ from .auth import (
     remove_auth_token,
     ARENA_AUTH_REFRESH_LOCK,
 )
+from . import dashboard as _dashboard_module
 
 from .transport import (
     BrowserFetchStreamResponse,
@@ -346,7 +364,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
         })
 
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(**get_httpx_proxy_kwargs(get_config())) as client:
                 response = await client.post(
                     f"https://arena.ai{constants.STORAGE_GENERATE_UPLOAD_URL_PATH}",
                     headers=request_headers,
@@ -377,7 +395,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
         # Step 2: Upload image to R2 storage
         debug_print(f"📤 Step 2: Uploading image to R2 storage ({len(image_data)} bytes)")
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(**get_httpx_proxy_kwargs(get_config())) as client:
                 response = await client.put(
                     upload_url,
                     content=image_data,
@@ -397,7 +415,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
         debug_print(f"📤 Step 3: Requesting signed download URL")
         normalized_key = key.lstrip("/") if isinstance(key, str) else key
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(**get_httpx_proxy_kwargs(get_config())) as client:
                 response = await client.post(
                     f"https://arena.ai{constants.STORAGE_GET_SIGNED_URL_PATH}",
                     headers=request_headers,
@@ -684,6 +702,14 @@ def get_config():
     except Exception as e:
         debug_print(f"⚠️  Error setting config defaults: {e}")
 
+    # Present one canonical entry per session (e.g. `.0` + `.1` chunks stored separately) so every
+    # consumer (refresh, uploads, dashboard indexes) sees the same token values.
+    if isinstance(config.get("auth_tokens"), list):
+        try:
+            config["auth_tokens"] = canonicalize_auth_tokens(config["auth_tokens"])
+        except Exception as e:
+            debug_print(f"⚠️  Error normalizing auth tokens: {e}")
+
     return config
 
 
@@ -802,7 +828,7 @@ async def rate_limit_api_key(key: str = Depends(API_KEY_HEADER)):
 
 async def _refresh_public_model_catalog():
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, **get_httpx_proxy_kwargs(get_config())) as client:
             response = await client.get("https://arena.ai/nextjs-api/model-catalog")
             response.raise_for_status()
         catalog = response.json()
@@ -848,7 +874,9 @@ async def get_initial_data():
     debug_print("Starting initial data retrieval...")
     await _refresh_public_model_catalog()
     try:
-        async with AsyncCamoufox(headless=True, main_world_eval=True) as browser:
+        async with AsyncCamoufox(
+            headless=True, main_world_eval=True, **(await browser_proxy_kwargs(get_config()))
+        ) as browser:
             page = await browser.new_page()
             
             # Set up route interceptor BEFORE navigating
@@ -992,6 +1020,10 @@ async def get_initial_data():
                 page_body = await page.content()
             except Exception as e:
                 debug_print(f"❌ Error reading page content: {e}")
+
+            # Reload after browser I/O so discovery writes below don't restore settings that were
+            # changed (e.g. cleared credentials or proxy) while we awaited the page.
+            config = get_config()
 
             # Extract Next-Action IDs from captured JavaScript responses (Aggressive Discovery)
             debug_print(f"\nExtracting Next-Action IDs from {len(captured_responses)} captured JS responses...")
@@ -1148,866 +1180,357 @@ async def startup_event():
         debug_print(f"❌ Error during startup: {e}")
         # Continue anyway - server should still start
 
-# --- UI Endpoints (Login/Dashboard) ---
+# --- Diagnostics & UI Endpoints (Debug/Login/Dashboard) ---
+
+@app.get("/debug", response_class=PlainTextResponse)
+async def debug_diagnostics(session=Depends(get_current_session)):
+    """Return a raw, copy-pasteable plain-text diagnostics report with no sensitive values."""
+    if not session:
+        return PlainTextResponse(
+            content="Log in at /dashboard to view the /debug report.\n",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            headers=_dashboard_module.security_headers(),
+        )
+    report = _dashboard_module.build_debug_report(sys.modules[__name__])
+    return PlainTextResponse(content=report, headers=_dashboard_module.security_headers())
+
 
 @app.get("/", response_class=HTMLResponse)
 async def root_redirect():
     return RedirectResponse(url="/dashboard")
 
+
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request, error: Optional[str] = None):
     if await get_current_session(request):
         return RedirectResponse(url="/dashboard")
-    
-    error_msg = '<div class="error-message">Invalid password. Please try again.</div>' if error else ''
-    
-    return f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>Login - LMArena Bridge</title>
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-                * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-                body {{
-                    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    min-height: 100vh;
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    padding: 20px;
-                }}
-                .login-container {{
-                    background: white;
-                    padding: 40px;
-                    border-radius: 10px;
-                    box-shadow: 0 10px 40px rgba(0,0,0,0.2);
-                    width: 100%;
-                    max-width: 400px;
-                }}
-                h1 {{
-                    color: #333;
-                    margin-bottom: 10px;
-                    font-size: 28px;
-                }}
-                .subtitle {{
-                    color: #666;
-                    margin-bottom: 30px;
-                    font-size: 14px;
-                }}
-                .form-group {{
-                    margin-bottom: 20px;
-                }}
-                label {{
-                    display: block;
-                    margin-bottom: 8px;
-                    color: #555;
-                    font-weight: 500;
-                }}
-                input[type="password"] {{
-                    width: 100%;
-                    padding: 12px;
-                    border: 2px solid #e1e8ed;
-                    border-radius: 6px;
-                    font-size: 16px;
-                    transition: border-color 0.3s;
-                }}
-                input[type="password"]:focus {{
-                    outline: none;
-                    border-color: #667eea;
-                }}
-                button {{
-                    width: 100%;
-                    padding: 12px;
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white;
-                    border: none;
-                    border-radius: 6px;
-                    font-size: 16px;
-                    font-weight: 600;
-                    cursor: pointer;
-                    transition: transform 0.2s;
-                }}
-                button:hover {{
-                    transform: translateY(-2px);
-                }}
-                button:active {{
-                    transform: translateY(0);
-                }}
-                .error-message {{
-                    background: #fee;
-                    color: #c33;
-                    padding: 12px;
-                    border-radius: 6px;
-                    margin-bottom: 20px;
-                    border-left: 4px solid #c33;
-                .error-message {{
-                    background: #fee;
-                    color: #c33;
-                    padding: 12px;
-                    border-radius: 6px;
-                    margin-bottom: 20px;
-                    border-left: 4px solid #c33;
-                }}
-                .password-hint {{
-                    font-size: 12px;
-                    color: #888;
-                    margin-top: 8px;
-                }}
-                .password-hint code {{
-                    background: #f5f5f5;
-                    padding: 2px 6px;
-                    border-radius: 4px;
-                    font-family: monospace;
-                }}
-            </style>
-        </head>
-        <body>
-            <div class="login-container">
-                <h1>LMArena Bridge</h1>
-                <div class="subtitle">Sign in to access the dashboard</div>
-                {error_msg}
-                <form action="/login" method="post">
-                    <div class="form-group">
-                        <label for="password">Password</label>
-                        <input type="password" id="password" name="password" placeholder="Enter your password" required autofocus>
-                    <div class="form-group">
-                        <label for="password">Password</label>
-                        <input type="password" id="password" name="password" placeholder="Enter your password" required autofocus>
-                        <div class="password-hint">Default password: <code>admin</code></div>
-                    </div>
-                    <button type="submit">Sign In</button>
-                </form>
-            </div>
-        </body>
-        </html>
-    """
+    config = get_config()
+    body = _dashboard_module.render_login_html(
+        error=bool(error),
+        default_password_hint=(str(config.get("password") or "") == "admin"),
+    )
+    return HTMLResponse(content=body, headers=_dashboard_module.security_headers())
+
 
 @app.post("/login")
-async def login_submit(response: Response, password: str = Form(...)):
+async def login_submit(request: Request, password: str = Form(...)):
     config = get_config()
-    if password == config.get("password"):
-        session_id = str(uuid.uuid4())
-        dashboard_sessions[session_id] = "admin"
+    expected = str(config.get("password") or "")
+    if _dashboard_module.verify_dashboard_password(password, expected):
+        session_id = secrets.token_urlsafe(32)
+        dashboard_sessions[session_id] = {
+            "user": "admin",
+            "csrf": secrets.token_urlsafe(32),
+            "created": time.time(),
+        }
         response = RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
-        response.set_cookie(key="session_id", value=session_id, httponly=True)
+        response.set_cookie(
+            key="session_id",
+            value=session_id,
+            httponly=True,
+            samesite="lax",
+            secure=(request.url.scheme == "https"),
+            path="/",
+        )
         return response
     return RedirectResponse(url="/login?error=1", status_code=status.HTTP_303_SEE_OTHER)
 
+
 @app.get("/logout")
-async def logout(request: Request, response: Response):
+async def logout(request: Request):
     session_id = request.cookies.get("session_id")
     if session_id in dashboard_sessions:
         del dashboard_sessions[session_id]
     response = RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
-    response.delete_cookie("session_id")
+    response.delete_cookie("session_id", path="/")
     return response
 
+
+def _is_secure_or_loopback_request(request: Request) -> bool:
+    """True when the request arrived over HTTPS (directly or via a proxy) or from this machine."""
+    if request.url.scheme == "https":
+        return True
+    if str(request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower() == "https":
+        return True
+    host = str(getattr(request.client, "host", "") or "")
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host in ("localhost", "testclient")
+
+
+def _require_csrf(request: Request, csrf_token: str) -> None:
+    session_id = request.cookies.get("session_id")
+    if not _dashboard_module.verify_csrf_token(dashboard_sessions, session_id, csrf_token):
+        raise HTTPException(status_code=403, detail="Invalid or missing CSRF token")
+
+
+_DASHBOARD_NOTICES = {
+    "token_added": ("Auth token added.", "ok"),
+    "token_truncated": (
+        "Token was saved, but it looks like a truncated arena-auth-prod-v1.0 chunk missing arena-auth-prod-v1.1. "
+        "Concatenate both chunks or paste the full Cookie header / JSON export.",
+        "warn",
+    ),
+    "token_deleted": ("Auth token removed.", "ok"),
+    "account_saved": ("Arena account credentials saved.", "ok"),
+    "account_signed_in": ("Signed in to arena.ai and saved fresh session cookies.", "ok"),
+    "account_signin_failed": (
+        "Credentials saved, but arena.ai sign-in failed. Check your email/password or Cloudflare status in /debug.",
+        "err",
+    ),
+    "account_cleared": ("Saved Arena account credentials removed.", "ok"),
+    "account_incomplete": ("Enter both an Arena email and password; nothing was saved.", "err"),
+    "account_insecure": (
+        "Refusing to accept an Arena password over plain HTTP. Open the dashboard via HTTPS or localhost; "
+        "nothing was saved.",
+        "err",
+    ),
+    "key_created": ("API key created.", "ok"),
+    "key_deleted": ("API key deleted.", "ok"),
+    "proxy_saved": ("Proxy settings saved.", "ok"),
+    "proxy_cleared": ("Proxy settings cleared (using direct connection).", "ok"),
+    "proxy_invalid": (
+        "Invalid proxy URL; nothing was saved. Use scheme://[user:pass@]host:port with http, https, socks5, or socks5h.",
+        "err",
+    ),
+    "refreshed": ("Session and model list refreshed.", "ok"),
+}
+
+
 @app.get("/dashboard", response_class=HTMLResponse)
-async def dashboard(session: str = Depends(get_current_session)):
+async def dashboard(
+    request: Request,
+    session=Depends(get_current_session),
+    notice: Optional[str] = None,
+):
     if not session:
         return RedirectResponse(url="/login")
-
+    session_id = request.cookies.get("session_id")
+    csrf_token = _dashboard_module.get_session_csrf_token(dashboard_sessions, session_id)
+    notice_text, notice_level = _DASHBOARD_NOTICES.get(str(notice or ""), (None, "ok"))
     try:
-        config = get_config()
-        models = get_models()
+        body = _dashboard_module.render_dashboard_html(
+            sys.modules[__name__],
+            csrf_token=csrf_token,
+            notice=notice_text,
+            notice_level=notice_level,
+        )
+        return HTMLResponse(content=body, headers=_dashboard_module.security_headers())
     except Exception as e:
         debug_print(f"❌ Error loading dashboard data: {e}")
-        # Return error page
-        return HTMLResponse(f"""
-            <html><body style="font-family: sans-serif; padding: 40px; text-align: center;">
-                <h1>⚠️ Dashboard Error</h1>
-                <p>Failed to load configuration: {str(e)}</p>
-                <p><a href="/logout">Logout</a> | <a href="/dashboard">Retry</a></p>
-            </body></html>
-        """, status_code=500)
+        return HTMLResponse(
+            "<html><body style=\"font-family:sans-serif;padding:40px\"><h1>Dashboard Error</h1>"
+            "<p>Failed to load configuration. Check server logs.</p>"
+            "<p><a href=\"/dashboard\">Retry</a> | <a href=\"/logout\">Logout</a></p></body></html>",
+            status_code=500,
+            headers=_dashboard_module.security_headers(),
+        )
 
-    # Render API Keys
-    keys_html = ""
-    for key in config["api_keys"]:
-        key_name = key.get("name") or "Unnamed Key"
-        key_value = key.get("key") or ""
-        rpm_value = key.get("rpm", 60)
-        created_date = time.strftime('%Y-%m-%d %H:%M', time.localtime(key.get('created', 0)))
-        keys_html += f"""
-            <tr>
-                <td><strong>{key_name}</strong></td>
-                <td><code class="api-key-code">{key_value}</code></td>
-                <td><span class="badge">{rpm_value} RPM</span></td>
-                <td><small>{created_date}</small></td>
-                <td>
-                    <form action='/delete-key' method='post' style='margin:0;' onsubmit='return confirm("Delete this API key?");'>
-                        <input type='hidden' name='key_id' value='{key_value}'>
-                        <button type='submit' class='btn-delete'>Delete</button>
-                    </form>
-                </td>
-            </tr>
-        """
-
-    # Render Models (limit to first 20 with text output)
-    text_models = [m for m in models if m.get('capabilities', {}).get('outputCapabilities', {}).get('text')]
-    models_html = ""
-    for i, model in enumerate(text_models[:20]):
-        rank = model.get('rank', '?')
-        org = model.get('organization', 'Unknown')
-        models_html += f"""
-            <div class="model-card">
-                <div class="model-header">
-                    <span class="model-name">{model.get('publicName', 'Unnamed')}</span>
-                    <span class="model-rank">Rank {rank}</span>
-                </div>
-                <div class="model-org">{org}</div>
-            </div>
-        """
-    
-    if not models_html:
-        models_html = '<div class="no-data">No models found. Token may be invalid or expired.</div>'
-
-    # Render Stats
-    stats_html = ""
-    if model_usage_stats:
-        for model, count in sorted(model_usage_stats.items(), key=lambda x: x[1], reverse=True)[:10]:
-            stats_html += f"<tr><td>{model}</td><td><strong>{count}</strong></td></tr>"
-    else:
-        stats_html = "<tr><td colspan='2' class='no-data'>No usage data yet</td></tr>"
-
-    # Check token status - check both legacy auth_token and new auth_tokens list
-    has_auth_token = bool(str(config.get("auth_token") or "").strip()) or any(config.get("auth_tokens") or [])
-    token_status = "✅ Configured" if has_auth_token else "❌ Not Set"
-    token_class = "status-good" if has_auth_token else "status-bad"
-    
-    cf_status = "✅ Configured" if config.get("cf_clearance") else "❌ Not Set"
-    cf_class = "status-good" if config.get("cf_clearance") else "status-bad"
-    
-    # Get recent activity count (last 24 hours)
-    recent_activity = sum(1 for timestamps in api_key_usage.values() for t in timestamps if time.time() - t < 86400)
-
-    return f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>Dashboard - LMArena Bridge</title>
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.js"></script>
-            <style>
-                @keyframes fadeIn {{
-                    from {{ opacity: 0; transform: translateY(20px); }}
-                    to {{ opacity: 1; transform: translateY(0); }}
-                }}
-                @keyframes slideIn {{
-                    from {{ opacity: 0; transform: translateX(-20px); }}
-                    to {{ opacity: 1; transform: translateX(0); }}
-                }}
-                @keyframes pulse {{
-                    0%, 100% {{ transform: scale(1); }}
-                    50% {{ transform: scale(1.05); }}
-                }}
-                @keyframes shimmer {{
-                    0% {{ background-position: -1000px 0; }}
-                    100% {{ background-position: 1000px 0; }}
-                }}
-                * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-                body {{
-                    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-                    background: #f5f7fa;
-                    color: #333;
-                    line-height: 1.6;
-                }}
-                .header {{
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white;
-                    padding: 20px 0;
-                    box-shadow: 0 2px 10px rgba(0,0,0,0.1);
-                }}
-                .header-content {{
-                    max-width: 1200px;
-                    margin: 0 auto;
-                    padding: 0 20px;
-                    display: flex;
-                    justify-content: space-between;
-                    align-items: center;
-                }}
-                h1 {{
-                    font-size: 24px;
-                    font-weight: 600;
-                }}
-                .logout-btn {{
-                    background: rgba(255,255,255,0.2);
-                    color: white;
-                    padding: 8px 16px;
-                    border-radius: 6px;
-                    text-decoration: none;
-                    transition: background 0.3s;
-                }}
-                .logout-btn:hover {{
-                    background: rgba(255,255,255,0.3);
-                }}
-                .container {{
-                    max-width: 1200px;
-                    margin: 30px auto;
-                    padding: 0 20px;
-                }}
-                .section {{
-                    background: white;
-                    border-radius: 10px;
-                    padding: 25px;
-                    margin-bottom: 25px;
-                    box-shadow: 0 2px 8px rgba(0,0,0,0.05);
-                }}
-                .section-header {{
-                    display: flex;
-                    justify-content: space-between;
-                    align-items: center;
-                    margin-bottom: 20px;
-                    padding-bottom: 15px;
-                    border-bottom: 2px solid #f0f0f0;
-                }}
-                h2 {{
-                    font-size: 20px;
-                    color: #333;
-                    font-weight: 600;
-                }}
-                .status-badge {{
-                    padding: 6px 12px;
-                    border-radius: 6px;
-                    font-size: 13px;
-                    font-weight: 600;
-                }}
-                .status-good {{ background: #d4edda; color: #155724; }}
-                .status-bad {{ background: #f8d7da; color: #721c24; }}
-                table {{
-                    width: 100%;
-                    border-collapse: collapse;
-                }}
-                th {{
-                    background: #f8f9fa;
-                    padding: 12px;
-                    text-align: left;
-                    font-weight: 600;
-                    color: #555;
-                    font-size: 14px;
-                    border-bottom: 2px solid #e9ecef;
-                }}
-                td {{
-                    padding: 12px;
-                    border-bottom: 1px solid #f0f0f0;
-                }}
-                tr:hover {{
-                    background: #f8f9fa;
-                }}
-                .form-group {{
-                    margin-bottom: 15px;
-                }}
-                label {{
-                    display: block;
-                    margin-bottom: 6px;
-                    font-weight: 500;
-                    color: #555;
-                }}
-                input[type="text"], input[type="number"], textarea {{
-                    width: 100%;
-                    padding: 10px;
-                    border: 2px solid #e1e8ed;
-                    border-radius: 6px;
-                    font-size: 14px;
-                    font-family: inherit;
-                    transition: border-color 0.3s;
-                }}
-                input:focus, textarea:focus {{
-                    outline: none;
-                    border-color: #667eea;
-                }}
-                textarea {{
-                    resize: vertical;
-                    font-family: 'Courier New', monospace;
-                    min-height: 100px;
-                }}
-                button, .btn {{
-                    padding: 10px 20px;
-                    border: none;
-                    border-radius: 6px;
-                    font-size: 14px;
-                    font-weight: 600;
-                    cursor: pointer;
-                    transition: all 0.3s;
-                }}
-                button[type="submit"]:not(.btn-delete) {{
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white;
-                }}
-                button[type="submit"]:not(.btn-delete):hover {{
-                    transform: translateY(-2px);
-                    box-shadow: 0 4px 12px rgba(102, 126, 234, 0.4);
-                }}
-                .btn-delete {{
-                    background: #dc3545;
-                    color: white;
-                    padding: 6px 12px;
-                    font-size: 13px;
-                }}
-                .btn-delete:hover {{
-                    background: #c82333;
-                }}
-                .api-key-code {{
-                    background: #f8f9fa;
-                    padding: 4px 8px;
-                    border-radius: 4px;
-                    font-family: 'Courier New', monospace;
-                    font-size: 12px;
-                    color: #495057;
-                }}
-                .badge {{
-                    background: #e7f3ff;
-                    color: #0066cc;
-                    padding: 4px 8px;
-                    border-radius: 4px;
-                    font-size: 12px;
-                    font-weight: 600;
-                }}
-                .model-grid {{
-                    display: grid;
-                    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-                    gap: 15px;
-                    margin-top: 15px;
-                }}
-                .model-card {{
-                    background: #f8f9fa;
-                    padding: 15px;
-                    border-radius: 8px;
-                    border-left: 4px solid #667eea;
-                }}
-                .model-header {{
-                    display: flex;
-                    justify-content: space-between;
-                    align-items: center;
-                    margin-bottom: 8px;
-                }}
-                .model-name {{
-                    font-weight: 600;
-                    color: #333;
-                    font-size: 14px;
-                }}
-                .model-rank {{
-                    background: #667eea;
-                    color: white;
-                    padding: 2px 8px;
-                    border-radius: 12px;
-                    font-size: 11px;
-                    font-weight: 600;
-                }}
-                .model-org {{
-                    color: #666;
-                    font-size: 12px;
-                }}
-                .no-data {{
-                    text-align: center;
-                    color: #999;
-                    padding: 20px;
-                    font-style: italic;
-                }}
-                .stats-grid {{
-                    display: grid;
-                    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-                    gap: 20px;
-                    margin-bottom: 20px;
-                }}
-                .stat-card {{
-                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                    color: white;
-                    padding: 20px;
-                    border-radius: 8px;
-                    text-align: center;
-                    animation: fadeIn 0.6s ease-out;
-                    transition: transform 0.3s;
-                }}
-                .stat-card:hover {{
-                    transform: translateY(-5px);
-                    box-shadow: 0 8px 16px rgba(102, 126, 234, 0.4);
-                }}
-                .section {{
-                    animation: slideIn 0.5s ease-out;
-                }}
-                .section:nth-child(2) {{ animation-delay: 0.1s; }}
-                .section:nth-child(3) {{ animation-delay: 0.2s; }}
-                .section:nth-child(4) {{ animation-delay: 0.3s; }}
-                .model-card {{
-                    animation: fadeIn 0.4s ease-out;
-                    transition: transform 0.2s, box-shadow 0.2s;
-                }}
-                .model-card:hover {{
-                    transform: translateY(-3px);
-                    box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-                }}
-                .stat-value {{
-                    font-size: 32px;
-                    font-weight: bold;
-                    margin-bottom: 5px;
-                }}
-                .stat-label {{
-                    font-size: 14px;
-                    opacity: 0.9;
-                }}
-                .form-row {{
-                    display: grid;
-                    grid-template-columns: 2fr 1fr auto;
-                    gap: 10px;
-                    align-items: end;
-                }}
-                @media (max-width: 768px) {{
-                    .form-row {{
-                        grid-template-columns: 1fr;
-                    }}
-                    .model-grid {{
-                        grid-template-columns: 1fr;
-                    }}
-                }}
-            </style>
-        </head>
-        <body>
-            <div class="header">
-                <div class="header-content">
-                    <h1>🚀 LMArena Bridge Dashboard</h1>
-                    <a href="/logout" class="logout-btn">Logout</a>
-                </div>
-            </div>
-
-            <div class="container">
-                <!-- Stats Overview -->
-                <div class="stats-grid">
-                    <div class="stat-card">
-                        <div class="stat-value">{len(config['api_keys'])}</div>
-                        <div class="stat-label">API Keys</div>
-                    </div>
-                    <div class="stat-card">
-                        <div class="stat-value">{len(text_models)}</div>
-                        <div class="stat-label">Available Models</div>
-                    </div>
-                    <div class="stat-card">
-                        <div class="stat-value">{sum(model_usage_stats.values())}</div>
-                        <div class="stat-label">Total Requests</div>
-                    </div>
-                </div>
-
-                <!-- Arena Auth Token -->
-                <div class="section">
-                    <div class="section-header">
-                        <h2>🔐 Arena Authentication Tokens</h2>
-                        <span class="status-badge {token_class}">{token_status}</span>
-                    </div>
-                    
-                    <h3 style="margin-bottom: 15px; font-size: 16px;">Multiple Auth Tokens (Round-Robin)</h3>
-                    <p style="color: #666; margin-bottom: 15px;">Add multiple tokens for automatic cycling. Each conversation will use a consistent token.</p>
-                    
-                    {''.join([f'''
-                    <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 10px; padding: 10px; background: #f8f9fa; border-radius: 6px;">
-                        <code style="flex: 1; font-family: 'Courier New', monospace; font-size: 12px; word-break: break-all;">{token[:50]}...</code>
-                        <form action="/delete-auth-token" method="post" style="margin: 0;" onsubmit="return confirm('Delete this token?');">
-                            <input type="hidden" name="token_index" value="{i}">
-                            <button type="submit" class="btn-delete">Delete</button>
-                        </form>
-                    </div>
-                    ''' for i, token in enumerate(config.get("auth_tokens", []))])}
-                    
-                    {('<div class="no-data">No tokens configured. Add tokens below.</div>' if not config.get("auth_tokens") else '')}
-                    
-                    <h3 style="margin-top: 25px; margin-bottom: 15px; font-size: 16px;">Add New Token</h3>
-                    <form action="/add-auth-token" method="post">
-                        <div class="form-group">
-                            <label for="new_auth_token">New Arena Auth Token</label>
-                            <textarea id="new_auth_token" name="new_auth_token" placeholder="Paste a new arena-auth-prod-v1 token here" required></textarea>
-                        </div>
-                        <button type="submit">Add Token</button>
-                    </form>
-                </div>
-
-                <!-- Cloudflare Clearance -->
-                <div class="section">
-                    <div class="section-header">
-                        <h2>☁️ Cloudflare Clearance</h2>
-                        <span class="status-badge {cf_class}">{cf_status}</span>
-                    </div>
-                    <p style="color: #666; margin-bottom: 15px;">This is automatically fetched on startup. If API requests fail with 404 errors, the token may have expired.</p>
-                    <code style="background: #f8f9fa; padding: 10px; display: block; border-radius: 6px; word-break: break-all; margin-bottom: 15px;">
-                        {config.get("cf_clearance", "Not set")}
-                    </code>
-                    <form action="/refresh-tokens" method="post" style="margin-top: 15px;">
-                        <button type="submit" style="background: #28a745;">🔄 Refresh Tokens &amp; Models</button>
-                    </form>
-                    <p style="color: #999; font-size: 13px; margin-top: 10px;"><em>Note: This will fetch a fresh cf_clearance token and update the model list.</em></p>
-                </div>
-
-                <!-- API Keys -->
-                <div class="section">
-                    <div class="section-header">
-                        <h2>🔑 API Keys</h2>
-                    </div>
-                    <table>
-                        <thead>
-                            <tr>
-                                <th>Name</th>
-                                <th>Key</th>
-                                <th>Rate Limit</th>
-                                <th>Created</th>
-                                <th>Action</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {keys_html if keys_html else '<tr><td colspan="5" class="no-data">No API keys configured</td></tr>'}
-                        </tbody>
-                    </table>
-                    
-                    <h3 style="margin-top: 30px; margin-bottom: 15px; font-size: 18px;">Create New API Key</h3>
-                    <form action="/create-key" method="post">
-                        <div class="form-row">
-                            <div class="form-group">
-                                <label for="name">Key Name</label>
-                                <input type="text" id="name" name="name" placeholder="e.g., Production Key" required>
-                            </div>
-                            <div class="form-group">
-                                <label for="rpm">Rate Limit (RPM)</label>
-                                <input type="number" id="rpm" name="rpm" value="60" min="1" max="1000" required>
-                            </div>
-                            <div class="form-group">
-                                <label>&nbsp;</label>
-                                <button type="submit">Create Key</button>
-                            </div>
-                        </div>
-                    </form>
-                </div>
-
-                <!-- Usage Statistics -->
-                <div class="section">
-                    <div class="section-header">
-                        <h2>📊 Usage Statistics</h2>
-                    </div>
-                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 30px; margin-bottom: 30px;">
-                        <div>
-                            <h3 style="text-align: center; margin-bottom: 15px; font-size: 16px; color: #666;">Model Usage Distribution</h3>
-                            <canvas id="modelPieChart" style="max-height: 300px;"></canvas>
-                        </div>
-                        <div>
-                            <h3 style="text-align: center; margin-bottom: 15px; font-size: 16px; color: #666;">Request Count by Model</h3>
-                            <canvas id="modelBarChart" style="max-height: 300px;"></canvas>
-                        </div>
-                    </div>
-                    <table>
-                        <thead>
-                            <tr>
-                                <th>Model</th>
-                                <th>Requests</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {stats_html}
-                        </tbody>
-                    </table>
-                </div>
-
-                <!-- Available Models -->
-                <div class="section">
-                    <div class="section-header">
-                        <h2>🤖 Available Models</h2>
-                    </div>
-                    <p style="color: #666; margin-bottom: 15px;">Showing top 20 text-based models (Rank 1 = Best)</p>
-                    <div class="model-grid">
-                        {models_html}
-                    </div>
-                </div>
-            </div>
-            
-            <script>
-                // Prepare data for charts
-                const statsData = {json.dumps(dict(sorted(model_usage_stats.items(), key=lambda x: x[1], reverse=True)[:10]))};
-                const modelNames = Object.keys(statsData);
-                const modelCounts = Object.values(statsData);
-                
-                // Generate colors for charts
-                const colors = [
-                    '#667eea', '#764ba2', '#f093fb', '#4facfe',
-                    '#43e97b', '#fa709a', '#fee140', '#30cfd0',
-                    '#a8edea', '#fed6e3'
-                ];
-                
-                // Pie Chart
-                if (modelNames.length > 0) {{
-                    const pieCtx = document.getElementById('modelPieChart').getContext('2d');
-                    new Chart(pieCtx, {{
-                        type: 'doughnut',
-                        data: {{
-                            labels: modelNames,
-                            datasets: [{{
-                                data: modelCounts,
-                                backgroundColor: colors,
-                                borderWidth: 2,
-                                borderColor: '#fff'
-                            }}]
-                        }},
-                        options: {{
-                            responsive: true,
-                            maintainAspectRatio: true,
-                            plugins: {{
-                                legend: {{
-                                    position: 'bottom',
-                                    labels: {{
-                                        padding: 15,
-                                        font: {{
-                                            size: 11
-                                        }}
-                                    }}
-                                }},
-                                tooltip: {{
-                                    callbacks: {{
-                                        label: function(context) {{
-                                            const label = context.label || '';
-                                            const value = context.parsed || 0;
-                                            const total = context.dataset.data.reduce((a, b) => a + b, 0);
-                                            const percentage = ((value / total) * 100).toFixed(1);
-                                            return label + ': ' + value + ' (' + percentage + '%)';
-                                        }}
-                                    }}
-                                }}
-                            }}
-                        }}
-                    }});
-                    
-                    // Bar Chart
-                    const barCtx = document.getElementById('modelBarChart').getContext('2d');
-                    new Chart(barCtx, {{
-                        type: 'bar',
-                        data: {{
-                            labels: modelNames,
-                            datasets: [{{
-                                label: 'Requests',
-                                data: modelCounts,
-                                backgroundColor: colors[0],
-                                borderColor: colors[1],
-                                borderWidth: 1
-                            }}]
-                        }},
-                        options: {{
-                            responsive: true,
-                            maintainAspectRatio: true,
-                            plugins: {{
-                                legend: {{
-                                    display: false
-                                }},
-                                tooltip: {{
-                                    callbacks: {{
-                                        label: function(context) {{
-                                            return 'Requests: ' + context.parsed.y;
-                                        }}
-                                    }}
-                                }}
-                            }},
-                            scales: {{
-                                y: {{
-                                    beginAtZero: true,
-                                    ticks: {{
-                                        stepSize: 1
-                                    }}
-                                }},
-                                x: {{
-                                    ticks: {{
-                                        font: {{
-                                            size: 10
-                                        }},
-                                        maxRotation: 45,
-                                        minRotation: 45
-                                    }}
-                                }}
-                            }}
-                        }}
-                    }});
-                }} else {{
-                    // Show "no data" message
-                    document.getElementById('modelPieChart').parentElement.innerHTML = '<p style="text-align: center; color: #999; padding: 50px;">No usage data yet</p>';
-                    document.getElementById('modelBarChart').parentElement.innerHTML = '<p style="text-align: center; color: #999; padding: 50px;">No usage data yet</p>';
-                }}
-            </script>
-        </body>
-        </html>
-    """
 
 @app.post("/update-auth-token")
-async def update_auth_token(session: str = Depends(get_current_session), auth_token: str = Form(...)):
+async def update_auth_token(
+    request: Request,
+    session=Depends(get_current_session),
+    auth_token: str = Form(...),
+    csrf_token: str = Form(""),
+):
     if not session:
         return RedirectResponse(url="/login")
+    _require_csrf(request, csrf_token)
     config = get_config()
-    config["auth_token"] = auth_token.strip()
+    config["auth_token"] = normalize_arena_auth_token_input(auth_token)
     save_config(config, preserve_auth_tokens=False)
-    return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(url="/dashboard?notice=token_added", status_code=status.HTTP_303_SEE_OTHER)
+
 
 @app.post("/create-key")
-async def create_key(session: str = Depends(get_current_session), name: str = Form(...), rpm: int = Form(...)):
+async def create_key(
+    request: Request,
+    session=Depends(get_current_session),
+    name: str = Form(...),
+    rpm: int = Form(...),
+    csrf_token: str = Form(""),
+):
     if not session:
         return RedirectResponse(url="/login")
+    _require_csrf(request, csrf_token)
     try:
         config = get_config()
         new_key = {
-            "name": name.strip(),
+            "name": name.strip()[:80] or "Unnamed Key",
             "key": f"sk-lmab-{uuid.uuid4()}",
-            "rpm": max(1, min(rpm, 1000)),  # Clamp between 1-1000
-            "created": int(time.time())
+            "rpm": max(1, min(rpm, 1000)),
+            "created": int(time.time()),
         }
         config["api_keys"].append(new_key)
         save_config(config)
     except Exception as e:
         debug_print(f"❌ Error creating key: {e}")
-    return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(url="/dashboard?notice=key_created", status_code=status.HTTP_303_SEE_OTHER)
+
 
 @app.post("/delete-key")
-async def delete_key(session: str = Depends(get_current_session), key_id: str = Form(...)):
+async def delete_key(
+    request: Request,
+    session=Depends(get_current_session),
+    key_id: str = Form(...),
+    csrf_token: str = Form(""),
+):
     if not session:
         return RedirectResponse(url="/login")
+    _require_csrf(request, csrf_token)
     try:
         config = get_config()
-        config["api_keys"] = [k for k in config["api_keys"] if k["key"] != key_id]
+        config["api_keys"] = [k for k in config["api_keys"] if k.get("key") != key_id]
         save_config(config)
     except Exception as e:
         debug_print(f"❌ Error deleting key: {e}")
-    return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(url="/dashboard?notice=key_deleted", status_code=status.HTTP_303_SEE_OTHER)
+
 
 @app.post("/add-auth-token")
-async def add_auth_token(session: str = Depends(get_current_session), new_auth_token: str = Form(...)):
+async def add_auth_token(
+    request: Request,
+    session=Depends(get_current_session),
+    new_auth_token: str = Form(...),
+    csrf_token: str = Form(""),
+):
     if not session:
         return RedirectResponse(url="/login")
+    _require_csrf(request, csrf_token)
+    notice = "token_added"
     try:
         config = get_config()
-        token = new_auth_token.strip()
-        if token and token not in config.get("auth_tokens", []):
-            if "auth_tokens" not in config:
+        token = normalize_arena_auth_token_input(new_auth_token)
+        if token:
+            if is_truncated_arena_auth_token(token):
+                notice = "token_truncated"
+            if "auth_tokens" not in config or not isinstance(config["auth_tokens"], list):
                 config["auth_tokens"] = []
-            config["auth_tokens"].append(token)
-            save_config(config, preserve_auth_tokens=False)
+            if token not in config["auth_tokens"]:
+                config["auth_tokens"].append(token)
+                save_config(config, preserve_auth_tokens=False)
     except Exception as e:
         debug_print(f"❌ Error adding auth token: {e}")
-    return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(url=f"/dashboard?notice={notice}", status_code=status.HTTP_303_SEE_OTHER)
+
 
 @app.post("/delete-auth-token")
-async def delete_auth_token(session: str = Depends(get_current_session), token_index: int = Form(...)):
+async def delete_auth_token(
+    request: Request,
+    session=Depends(get_current_session),
+    token_index: int = Form(...),
+    csrf_token: str = Form(""),
+):
     if not session:
         return RedirectResponse(url="/login")
+    _require_csrf(request, csrf_token)
     try:
         config = get_config()
         auth_tokens = config.get("auth_tokens", [])
         if 0 <= token_index < len(auth_tokens):
-            auth_tokens.pop(token_index)
+            removed = str(auth_tokens.pop(token_index) or "").strip()
             config["auth_tokens"] = auth_tokens
+            if removed and removed not in auth_tokens:
+                if str(config.get("auth_token") or "").strip() == removed:
+                    config["auth_token"] = ""
+                cookie_store = config.get("browser_cookies")
+                if isinstance(cookie_store, dict) and str(cookie_store.get("arena-auth-prod-v1") or "").strip() == removed:
+                    cookie_store.pop("arena-auth-prod-v1", None)
+                global EPHEMERAL_ARENA_AUTH_TOKEN
+                if str(EPHEMERAL_ARENA_AUTH_TOKEN or "").strip() == removed:
+                    EPHEMERAL_ARENA_AUTH_TOKEN = None
             save_config(config, preserve_auth_tokens=False)
     except Exception as e:
         debug_print(f"❌ Error deleting auth token: {e}")
-    return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(url="/dashboard?notice=token_deleted", status_code=status.HTTP_303_SEE_OTHER)
 
-@app.post("/refresh-tokens")
-async def refresh_tokens(session: str = Depends(get_current_session)):
+
+@app.post("/save-arena-account")
+async def save_arena_account(
+    request: Request,
+    session=Depends(get_current_session),
+    arena_email: str = Form(""),
+    arena_password: str = Form(""),
+    action: str = Form("save_and_login"),
+    csrf_token: str = Form(""),
+):
     if not session:
         return RedirectResponse(url="/login")
+    _require_csrf(request, csrf_token)
+    config = get_config()
+    if action == "clear":
+        config["arena_email"] = ""
+        config["arena_password"] = ""
+        save_config(config, preserve_auth_tokens=False)
+        return RedirectResponse(url="/dashboard?notice=account_cleared", status_code=status.HTTP_303_SEE_OTHER)
+
+    email = arena_email.strip()
+    new_pw = arena_password.strip()
+    if new_pw and not _is_secure_or_loopback_request(request):
+        return RedirectResponse(url="/dashboard?notice=account_insecure", status_code=status.HTTP_303_SEE_OTHER)
+    # Only reuse the stored password for the same account; never pair it with a different email.
+    stored_email = str(config.get("arena_email") or "").strip()
+    pw = new_pw or (str(config.get("arena_password") or "").strip() if email.lower() == stored_email.lower() else "")
+    if not email or not pw:
+        return RedirectResponse(url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER)
+    config["arena_email"] = email
+    config["arena_password"] = pw
+    save_config(config, preserve_auth_tokens=False)
+
+    if action == "save_and_login":
+        new_token = await sign_in_arena_email_via_http(email, pw, config)
+        if new_token:
+            global EPHEMERAL_ARENA_AUTH_TOKEN
+            EPHEMERAL_ARENA_AUTH_TOKEN = new_token
+            from .auth import _persist_refreshed_auth_token
+
+            _persist_refreshed_auth_token(config, "", new_token)
+            return RedirectResponse(url="/dashboard?notice=account_signed_in", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(url="/dashboard?notice=account_signin_failed", status_code=status.HTTP_303_SEE_OTHER)
+
+    return RedirectResponse(url="/dashboard?notice=account_saved", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.post("/save-proxy")
+async def save_proxy(
+    request: Request,
+    session=Depends(get_current_session),
+    proxy_url: str = Form(""),
+    action: str = Form("save"),
+    csrf_token: str = Form(""),
+):
+    if not session:
+        return RedirectResponse(url="/login")
+    _require_csrf(request, csrf_token)
+    config = get_config()
+    if action == "clear" or not proxy_url.strip():
+        config["proxy_url"] = ""
+        save_config(config)
+        return RedirectResponse(url="/dashboard?notice=proxy_cleared", status_code=status.HTTP_303_SEE_OTHER)
+    normalized = normalize_proxy_url(proxy_url)
+    if validate_proxy_url(normalized):
+        return RedirectResponse(url="/dashboard?notice=proxy_invalid", status_code=status.HTTP_303_SEE_OTHER)
+    config["proxy_url"] = normalized
+    save_config(config)
+    return RedirectResponse(url="/dashboard?notice=proxy_saved", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.post("/refresh-tokens")
+async def refresh_tokens(
+    request: Request,
+    session=Depends(get_current_session),
+    csrf_token: str = Form(""),
+):
+    if not session:
+        return RedirectResponse(url="/login")
+    _require_csrf(request, csrf_token)
     try:
         await get_initial_data()
     except Exception as e:
         debug_print(f"❌ Error refreshing tokens: {e}")
-    return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(url="/dashboard?notice=refreshed", status_code=status.HTTP_303_SEE_OTHER)
 
 # --- Userscript Proxy Support ---
 
@@ -2762,6 +2285,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             if refreshed:
                 debug_print("🔄 Refreshed arena-auth-prod-v1 session.")
                 current_token = refreshed
+                force_browser_transports_in_stream = False
         headers = get_request_headers_with_token(current_token, recaptcha_token)
         if current_token:
             debug_print(f"🔑 Using token (round-robin): {current_token[:20]}...")
@@ -2793,8 +2317,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             for attempt in range(max_retries):
                 try:
                     import cloudscraper as _cs
+                    _proxies = get_requests_proxies(config)
                     def _cs_request():
                         scraper = _cs.create_scraper()
+                        if _proxies and hasattr(scraper, "proxies"):
+                            scraper.proxies.update(_proxies)
                         if http_method == "PUT":
                             return scraper.put(url, json=payload, headers=headers, timeout=120)
                         else:
@@ -3230,7 +2757,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                             if stream_context is None:
                                 # Last-resort: httpx streaming fallback.
-                                client = await stack.enter_async_context(httpx.AsyncClient())
+                                client = await stack.enter_async_context(
+                                    httpx.AsyncClient(**get_httpx_proxy_kwargs(config))
+                                )
                                 if http_method == "PUT":
                                     stream_context = client.stream('PUT', url, json=payload, headers=headers, timeout=120)
                                 else:
@@ -3709,9 +3238,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             yield ka
                                         continue
                                     debug_print("No more tokens available for streaming request.")
+                                    truncated_hint = (
+                                        " Your token looks like a truncated arena-auth-prod-v1.0 chunk missing arena-auth-prod-v1.1."
+                                        if is_truncated_arena_auth_token(current_token)
+                                        else ""
+                                    )
                                     yield _sse_error(
-                                        "Unauthorized: Your LMArena auth token has expired or is invalid. "
-                                        "Please get a new auth token from the dashboard.",
+                                        f"Unauthorized: Your LMArena auth token has expired or is invalid.{truncated_hint} "
+                                        "Please combine both .0 and .1 chunks or configure email/password auto-refresh in the dashboard.",
                                         "authentication_error",
                                         HTTPStatus.UNAUTHORIZED,
                                     )
@@ -3909,9 +3443,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             current_token = get_next_auth_token(exclude_tokens=failed_tokens)
                                             headers = get_request_headers_with_token(current_token, recaptcha_token)
                                         except HTTPException:
+                                            truncated_hint = (
+                                                " Your token looks like a truncated arena-auth-prod-v1.0 chunk missing arena-auth-prod-v1.1."
+                                                if is_truncated_arena_auth_token(current_token)
+                                                else ""
+                                            )
                                             yield _sse_error(
-                                                "Unauthorized: Your LMArena auth token has expired or is invalid. "
-                                                "Please get a new auth token from the dashboard.",
+                                                f"Unauthorized: Your LMArena auth token has expired or is invalid.{truncated_hint} "
+                                                "Please combine both .0 and .1 chunks or configure email/password auto-refresh in the dashboard.",
                                                 "authentication_error",
                                                 HTTPStatus.UNAUTHORIZED,
                                             )
@@ -4034,9 +3573,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         # rate-limit budget isn't spent on a response nobody reads.
                         try:
                             _stop_session = session["conversation_id"] if session else locals().get("session_id")
+                            _stop_cookie_header = "; ".join(
+                                f"{k}={v}" for k, v in _format_arena_auth_cookie_pairs(current_token)
+                            )
                             _stop_headers = {
                                 "Content-Type": "text/plain;charset=UTF-8",
-                                "cookie": f"arena-auth-prod-v1={current_token}",
+                                "cookie": _stop_cookie_header,
                             }
                             _dep = str((config or {}).get("arena_web_deployment") or "").strip()
                             if _dep:
@@ -4044,7 +3586,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 _stop_headers["x-deployment-id"] = _dep
                             if _stop_session and model_msg_id:
                                 async def _post_stop():
-                                    async with httpx.AsyncClient(timeout=10.0) as _stop_client:
+                                    async with httpx.AsyncClient(
+                                        timeout=10.0, **get_httpx_proxy_kwargs(config)
+                                    ) as _stop_client:
                                         await _stop_client.post(
                                             f"https://arena.ai/nextjs-api/stream/stop/{_stop_session}/messages/{model_msg_id}",
                                             headers=_stop_headers,
@@ -4493,9 +4037,10 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             lmarena_error = None
             try:
                 error_body = e.response.json()
-                if isinstance(error_body, dict) and "error" in error_body:
-                    lmarena_error = error_body["error"]
-                    debug_print(f"📛 LMArena error message: {lmarena_error}")
+                if isinstance(error_body, dict):
+                    lmarena_error = error_body.get("error") or error_body.get("message")
+                    if lmarena_error:
+                        debug_print(f"📛 LMArena error message: {lmarena_error}")
             except:
                 pass
             
@@ -4505,7 +4050,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 error_type = "rate_limit_error"
             elif e.response.status_code == HTTPStatus.UNAUTHORIZED:
                 prefix = f"Unauthorized: {lmarena_error}." if lmarena_error else "Unauthorized:"
-                error_detail = f"{prefix} Your LMArena auth token has expired or is invalid. Please get a new auth token from the dashboard."
+                truncated_hint = (
+                    " Your token appears to be a truncated arena-auth-prod-v1.0 chunk missing arena-auth-prod-v1.1."
+                    if is_truncated_arena_auth_token(current_token)
+                    else ""
+                )
+                error_detail = (
+                    f"{prefix} Your LMArena auth token has expired or is invalid.{truncated_hint} "
+                    "Please combine both .0 and .1 chunks or configure email/password auto-refresh in the dashboard."
+                )
                 error_type = "authentication_error"
             elif e.response.status_code == HTTPStatus.FORBIDDEN:
                 error_detail = f"Forbidden: Access to this resource is denied. {e.response.text}"

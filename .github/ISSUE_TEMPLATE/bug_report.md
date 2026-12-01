@@ -13,19 +13,17 @@ A clear and concise description of what the bug is.
 **To Reproduce**
 Steps to reproduce the behavior:
 1. Go to '...'
-2. Click on '....'
+2. Run '...'
 3. See error
 
 **Expected behavior**
 A clear and concise description of what you expected to happen.
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+**Debug Output (`/debug`)**
+Log in to `/dashboard`, then open `http://localhost:5102/debug` (or your bridge URL + `/debug`) and paste the full output below. It contains no tokens, passwords, emails, or API keys.
+```
+<paste /debug output here>
+```
 
-**Info (please complete the following information):**
-- OS: [e.g. iOS]
-- Git Commit Hash of the version you are using
-- Python version
-
-**Additional context**
-Add any other context about the problem here. If applicable, please include logs here.
+**Logs / Additional context**
+Paste relevant bridge/client logs (redact any personal info if present) and any other context about the problem.

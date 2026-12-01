@@ -20,7 +20,10 @@ from .auth import (
     _decode_arena_auth_session_token,
     _persist_refreshed_auth_token,
     _upsert_browser_session_into_config,
+    get_arena_email_credentials,
+    browser_proxy_kwargs,
     is_arena_auth_token_expired,
+    sign_in_arena_email_via_http,
 )
 from .recaptcha import find_chrome_executable
 
@@ -75,12 +78,13 @@ def _extract_arena_auth_from_cookies(cookies: list[dict[str, Any]]) -> str:
 
 
 @asynccontextmanager
-async def _arena_email_page(address: str, headless: bool):
+async def _arena_email_page(address: str, headless: bool, cfg: Optional[dict[str, Any]] = None):
     """Launch Chrome, open Arena's email dialog, submit `address`, and yield `(page, context)`."""
     launch_kwargs: dict[str, Any] = {
         "headless": bool(headless),
         "args": ["--disable-blink-features=AutomationControlled", "--window-position=-2400,-2400"],
     }
+    launch_kwargs.update(await browser_proxy_kwargs(cfg))
     chrome_exe = find_chrome_executable()
     if chrome_exe:
         launch_kwargs["executable_path"] = chrome_exe
@@ -181,7 +185,7 @@ async def login_arena_email_account(
     if not address or not password:
         return None
     cfg = config if isinstance(config, dict) else {}
-    async with _arena_email_page(address, headless) as (page, context):
+    async with _arena_email_page(address, headless, cfg) as (page, context):
         await page.get_by_role("heading", name=re.compile(r"Log In to your account", re.I)).wait_for(
             state="visible", timeout=20000
         )
@@ -207,7 +211,7 @@ async def signup_arena_email_account(
     cfg = config if isinstance(config, dict) else {}
     started_at = time.time()
 
-    async with _arena_email_page(address, headless) as (page, context):
+    async with _arena_email_page(address, headless, cfg) as (page, context):
         await page.wait_for_timeout(2500)
         dialog_text = (await page.locator("[role='dialog']").inner_text()).lower()
         for marker in _EMAIL_BLOCKED_MARKERS:
@@ -257,17 +261,22 @@ async def recover_arena_auth_session(
         account = cfg.get("managed_account") if isinstance(cfg.get("managed_account"), dict) else {}
         env_or_cfg = lambda env, key, default="": str(os.environ.get(env) or cfg.get(key) or default).strip()
 
-        email_addr = str(account.get("address") or os.environ.get("LM_ARENA_EMAIL") or "").strip()
-        email_pw = str(account.get("password") or os.environ.get("LM_ARENA_PASSWORD") or "").strip()
+        email_addr, email_pw = get_arena_email_credentials(cfg)
         token: Optional[str] = None
         new_managed_account: Optional[dict] = None
 
         if email_addr and email_pw:
             try:
-                _main.debug_print(f"🔐 Attempting Arena email re-login for {email_addr}...")
-                token = await login_arena_email_account(email_addr, email_pw, config=cfg)
+                _main.debug_print(f"🔐 Attempting Arena email HTTP sign-in for {email_addr}...")
+                token = await sign_in_arena_email_via_http(email_addr, email_pw, config=cfg)
             except Exception as exc:
-                _main.debug_print(f"⚠️ Arena email re-login failed: {type(exc).__name__}: {exc}")
+                _main.debug_print(f"⚠️ Arena email HTTP sign-in failed: {type(exc).__name__}: {exc}")
+            if not token:
+                try:
+                    _main.debug_print(f"🔐 Attempting Arena email browser re-login for {email_addr}...")
+                    token = await login_arena_email_account(email_addr, email_pw, config=cfg)
+                except Exception as exc:
+                    _main.debug_print(f"⚠️ Arena email re-login failed: {type(exc).__name__}: {exc}")
 
         if not token:
             imap_host = env_or_cfg("LM_IMAP_HOST", "imap_host")

@@ -26,8 +26,9 @@ dependencies = [
     "uvicorn[standard]>=0.23.0",
     "camoufox",
     "playwright",
-    "httpx",
+    "httpx[socks]",
     "cloudscraper",
+    "requests[socks]",
     "python-multipart",
 ]
 

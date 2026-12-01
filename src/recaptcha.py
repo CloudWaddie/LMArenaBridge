@@ -484,6 +484,7 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> Optional[str]:
             executable_path=chrome_path,
             headless=False,  # Headful for better reCAPTCHA score/warmup
             user_agent=user_agent or None,
+            **(await _m().browser_proxy_kwargs(config)),
             args=[
                 "--disable-blink-features=AutomationControlled",
                 "--no-first-run",
@@ -575,8 +576,12 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> Optional[str]:
                     ua_now = await page.evaluate("() => navigator.userAgent")
                 except Exception:
                     ua_now = user_agent
-                if _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now):
-                    _m().save_config(config)
+                _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now)
+                # Apply to the current on-disk config: `config` was loaded before browser I/O and
+                # may predate dashboard edits (credentials, proxy) made while we awaited.
+                disk_cfg = _m().get_config()
+                if _m()._upsert_browser_session_into_config(disk_cfg, fresh_cookies, user_agent=ua_now):
+                    _m().save_config(disk_cfg)
             except Exception:
                 pass
 
@@ -632,7 +637,9 @@ async def get_recaptcha_v3_token() -> Optional[str]:
 
         # Use main world (main_world_eval=True) to access wrappedJSObject properly.
         # This bypasses Firefox's Xray wrapper for cross-origin reCAPTCHA objects.
-        async with _m().AsyncCamoufox(headless=True, main_world_eval=True) as browser:
+        async with _m().AsyncCamoufox(
+            headless=True, main_world_eval=True, **(await _m().browser_proxy_kwargs(config))
+        ) as browser:
             context = await browser.new_context()
             if cf_clearance:
                 await context.add_cookies([{

@@ -1028,6 +1028,7 @@ async def fetch_lmarena_stream_via_chrome(
             executable_path=chrome_path,
             headless=bool(headless),
             user_agent=user_agent or None,
+            **(await _m().browser_proxy_kwargs(config)),
             args=[
                 "--disable-blink-features=AutomationControlled",
                 "--no-first-run",
@@ -1131,8 +1132,12 @@ async def fetch_lmarena_stream_via_chrome(
                     ua_now = await page.evaluate("() => navigator.userAgent")
                 except Exception:
                     ua_now = user_agent
-                if _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now):
-                    _m().save_config(config)
+                _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now)
+                # Apply to the current on-disk config: `config` was loaded before browser I/O and
+                # may predate dashboard edits (credentials, proxy) made while we awaited.
+                disk_cfg = _m().get_config()
+                if _m()._upsert_browser_session_into_config(disk_cfg, fresh_cookies, user_agent=ua_now):
+                    _m().save_config(disk_cfg)
             except Exception:
                 pass
 
@@ -1283,7 +1288,9 @@ async def fetch_lmarena_stream_via_camoufox(
         except Exception:
             headless = True
 
-        async with _m().AsyncCamoufox(headless=headless, main_world_eval=True) as browser:
+        async with _m().AsyncCamoufox(
+            headless=headless, main_world_eval=True, **(await _m().browser_proxy_kwargs(config))
+        ) as browser:
             context = await browser.new_context(user_agent=user_agent or None)
             # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.
             try:
@@ -1428,8 +1435,12 @@ async def fetch_lmarena_stream_via_camoufox(
                     ua_now = await page.evaluate("() => navigator.userAgent")
                 except Exception:
                     ua_now = user_agent
-                if _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now):
-                    _m().save_config(config)
+                _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now)
+                # Apply to the current on-disk config: `config` was loaded before browser I/O and
+                # may predate dashboard edits (credentials, proxy) made while we awaited.
+                disk_cfg = _m().get_config()
+                if _m()._upsert_browser_session_into_config(disk_cfg, fresh_cookies, user_agent=ua_now):
+                    _m().save_config(disk_cfg)
             except Exception:
                 pass
 
@@ -1782,6 +1793,7 @@ async def camoufox_proxy_worker():
     proxy_recaptcha_sitekey = _m().RECAPTCHA_SITEKEY
     proxy_recaptcha_action = _m().RECAPTCHA_ACTION
     last_signup_attempt_at: float = 0.0
+    launched_proxy_url = ""
     
     queue = _get_userscript_proxy_queue()
 
@@ -1801,6 +1813,10 @@ async def camoufox_proxy_worker():
                     elif not context.pages:
                         _m().debug_print("⚠️ Camoufox proxy context has no pages. Relaunching...")
                         needs_launch = True
+                    elif _m().get_proxy_url(_m().get_config()) != launched_proxy_url:
+                        # The proxy is a launch option, so a changed setting needs a new browser.
+                        _m().debug_print("🔁 Proxy setting changed. Relaunching Camoufox proxy browser...")
+                        needs_launch = True
                 except Exception:
                     needs_launch = True
 
@@ -1817,6 +1833,7 @@ async def camoufox_proxy_worker():
                 page = None
 
                 cfg = _m().get_config()
+                launched_proxy_url = _m().get_proxy_url(cfg)
                 recaptcha_sitekey, recaptcha_action = _m().get_recaptcha_settings(cfg)
                 proxy_recaptcha_sitekey = recaptcha_sitekey
                 proxy_recaptcha_action = recaptcha_action
@@ -1853,9 +1870,12 @@ async def camoufox_proxy_worker():
                         main_world_eval=True,
                         persistent_context=True,
                         user_data_dir=str(profile_dir),
+                        **(await _m().browser_proxy_kwargs(cfg)),
                     )
                 else:
-                    browser_cm = _m().AsyncCamoufox(headless=headless, main_world_eval=True)
+                    browser_cm = _m().AsyncCamoufox(
+                        headless=headless, main_world_eval=True, **(await _m().browser_proxy_kwargs(cfg))
+                    )
 
                 try:
                     browser = await asyncio.wait_for(browser_cm.__aenter__(), timeout=launch_timeout)
@@ -1868,7 +1888,9 @@ async def camoufox_proxy_worker():
                         except Exception:
                             pass
                         persistent_context_enabled = False
-                        browser_cm = _m().AsyncCamoufox(headless=headless, main_world_eval=True)
+                        browser_cm = _m().AsyncCamoufox(
+                            headless=headless, main_world_eval=True, **(await _m().browser_proxy_kwargs(cfg))
+                        )
                         browser = await asyncio.wait_for(browser_cm.__aenter__(), timeout=launch_timeout)
                     else:
                         raise

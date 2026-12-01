@@ -218,8 +218,13 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
                 "api_keys": [{"name": "Prod", "key": "sk-lmab-super-secret-key", "rpm": 60}],
             }
         )
+        self.main.dashboard_sessions.clear()
         transport = httpx.ASGITransport(app=self.main.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            anon = await client.get("/debug")
+            self.assertEqual(anon.status_code, 401)
+            self.assertNotIn("auth_tokens_total", anon.text)
+            await client.post("/login", data={"password": "super-secret-dashboard-pw"})
             res = await client.get("/debug")
 
         self.assertEqual(res.status_code, 200)

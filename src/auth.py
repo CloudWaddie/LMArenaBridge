@@ -23,7 +23,7 @@ import re
 import time
 from typing import Optional
 
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 import requests
@@ -153,6 +153,14 @@ def _combine_split_token_entries(tokens: list[str]) -> list[str]:
         out.append(cur)
         i += 1
     return out
+
+
+def canonicalize_auth_tokens(tokens: object) -> list[str]:
+    """Normalize configured auth token entries and merge separately stored `.0`/`.1` chunks."""
+    if not isinstance(tokens, list):
+        return []
+    normalized = [normalize_arena_auth_token_input(str(t or "")) for t in tokens if str(t or "").strip()]
+    return _combine_split_token_entries([t for t in normalized if t])
 
 
 def _combine_split_arena_auth_cookies(cookies: list[dict]) -> Optional[str]:
@@ -680,6 +688,38 @@ def normalize_proxy_url(raw: str) -> str:
     return text
 
 
+SUPPORTED_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+
+
+def validate_proxy_url(url: str) -> Optional[str]:
+    """Return an error message when `url` is not a usable proxy URL, otherwise None."""
+    text = str(url or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+        host = parsed.hostname
+    except ValueError as exc:
+        return f"Invalid proxy URL: {exc}"
+    if parsed.scheme.lower() not in SUPPORTED_PROXY_SCHEMES:
+        return f"Unsupported proxy scheme {parsed.scheme or '(none)'!r}; use http, https, socks5, or socks5h."
+    if not host:
+        return "Proxy URL is missing a host."
+    if port is None:
+        return "Proxy URL is missing a port."
+    return None
+
+
+def get_proxy_scheme(url: str) -> str:
+    """Return the proxy URL scheme, or 'invalid' when it cannot be parsed."""
+    if not url:
+        return "none"
+    if validate_proxy_url(url):
+        return "invalid"
+    return urlsplit(url).scheme.lower()
+
+
 def mask_proxy_url(raw: str) -> str:
     """Return a display-safe proxy string with any username/password redacted."""
     url = normalize_proxy_url(raw)
@@ -708,6 +748,38 @@ def get_requests_proxies(config: Optional[dict] = None) -> Optional[dict[str, st
     return {"http": url, "https": url} if url else None
 
 
+def get_httpx_proxy_kwargs(config: Optional[dict] = None) -> dict[str, str]:
+    """Keyword arguments for `httpx.AsyncClient` that route through the configured proxy."""
+    url = get_proxy_url(config)
+    return {"proxy": url} if url else {}
+
+
+def get_playwright_proxy(config: Optional[dict] = None) -> Optional[dict[str, str]]:
+    """Return a Playwright/Camoufox `proxy` setting for the configured proxy, if any."""
+    url = get_proxy_url(config)
+    if not url or validate_proxy_url(url):
+        return None
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme == "socks5h":
+        scheme = "socks5"
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    proxy: dict[str, str] = {"server": f"{scheme}://{host}:{parsed.port}"}
+    if parsed.username:
+        proxy["username"] = unquote(parsed.username)
+    if parsed.password:
+        proxy["password"] = unquote(parsed.password)
+    return proxy
+
+
+def browser_proxy_kwargs(config: Optional[dict] = None) -> dict[str, dict[str, str]]:
+    """Keyword arguments for Playwright/Camoufox launches that route through the configured proxy."""
+    proxy = get_playwright_proxy(config)
+    return {"proxy": proxy} if proxy else {}
+
+
 def get_arena_email_credentials(config: Optional[dict] = None) -> tuple[str, str]:
     """
     Resolve Arena email/password credentials from config or environment variables.
@@ -716,20 +788,17 @@ def get_arena_email_credentials(config: Optional[dict] = None) -> tuple[str, str
     """
     cfg = config if isinstance(config, dict) else {}
     account = cfg.get("managed_account") if isinstance(cfg.get("managed_account"), dict) else {}
-    email = str(
-        cfg.get("arena_email")
-        or account.get("address")
-        or os.environ.get("LM_ARENA_EMAIL")
-        or ""
-    ).strip()
-    password = str(
-        cfg.get("arena_password")
-        or account.get("password")
-        or os.environ.get("LM_ARENA_PASSWORD")
-        or ""
-    ).strip()
-    if email and password:
-        return email, password
+    # Resolve complete pairs in precedence order so one source's email is never paired
+    # with another source's password.
+    for email, password in (
+        (cfg.get("arena_email"), cfg.get("arena_password")),
+        (account.get("address"), account.get("password")),
+        (os.environ.get("LM_ARENA_EMAIL"), os.environ.get("LM_ARENA_PASSWORD")),
+    ):
+        email = str(email or "").strip()
+        password = str(password or "").strip()
+        if email and password:
+            return email, password
     return "", ""
 
 
@@ -975,6 +1044,7 @@ async def refresh_arena_auth_token_via_supabase(old_token: str, *, anon_key: Opt
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(connect=10.0, read=20.0, write=10.0, pool=10.0),
             follow_redirects=True,
+            **get_httpx_proxy_kwargs(_m().get_config()),
         ) as client:
             resp = await client.post(url, headers=headers, json={"refresh_token": refresh_token})
     except Exception:
@@ -1116,13 +1186,19 @@ def _persist_refreshed_auth_token(
         if not isinstance(cookies, dict):
             cookies = {}
             disk_cfg["browser_cookies"] = cookies
-        # Merge any updated browser cookies captured during HTTP refresh/sign-in.
+        previous_browser_token = str(cookies.get("arena-auth-prod-v1") or "").strip()
+        # Merge non-auth browser cookies captured during HTTP refresh/sign-in. The auth
+        # session itself lives in `auth_tokens`; a browser copy is only kept in sync when
+        # one already existed, so deleting the token in the dashboard fully removes it.
         src_cookies = cfg.get("browser_cookies") if isinstance(cfg, dict) else None
         if isinstance(src_cookies, dict):
             for k, v in src_cookies.items():
-                if k and v is not None and str(v).strip():
-                    cookies[str(k)] = str(v)
-        if cookies.get("arena-auth-prod-v1") == old_token or new_token:
+                if not k or v is None or not str(v).strip():
+                    continue
+                if str(k).startswith("arena-auth-prod-v1"):
+                    continue
+                cookies[str(k)] = str(v)
+        if previous_browser_token and previous_browser_token == old_token:
             cookies["arena-auth-prod-v1"] = new_token
         if isinstance(cfg, dict):
             for top_key in ("cf_clearance", "cf_bm", "cfuvid", "provisional_user_id", "arena_web_deployment"):
@@ -1134,6 +1210,24 @@ def _persist_refreshed_auth_token(
         _m().save_config(disk_cfg, preserve_auth_tokens=False)
     except Exception:
         pass
+
+
+def has_usable_signed_in_auth_token(cfg: Optional[dict], exclude_tokens: Optional[set] = None) -> bool:
+    """True when config already holds a non-expired, non-excluded signed-in Arena session."""
+    excluded = exclude_tokens or set()
+    cfg = cfg if isinstance(cfg, dict) else {}
+    for t in canonicalize_auth_tokens(cfg.get("auth_tokens")):
+        if t in excluded or not t.startswith("base64-"):
+            continue
+        session = _decode_arena_auth_session_token(t)
+        if not isinstance(session, dict):
+            continue
+        user = session.get("user") if isinstance(session.get("user"), dict) else {}
+        if user.get("is_anonymous") is True:
+            continue
+        if not is_arena_auth_token_expired(t):
+            return True
+    return False
 
 
 async def maybe_refresh_expired_auth_tokens(exclude_tokens: Optional[set] = None) -> Optional[str]:
@@ -1190,11 +1284,11 @@ async def maybe_refresh_expired_auth_tokens(exclude_tokens: Optional[set] = None
 
     # Fallback: direct HTTP email/password sign-in when configured and no valid token exists.
     email, password = get_arena_email_credentials(cfg)
-    if email and password:
+    if email and password and not has_usable_signed_in_auth_token(cfg, excluded):
         async with ARENA_AUTH_REFRESH_LOCK:
             cfg = _m().get_config()
             email, password = get_arena_email_credentials(cfg)
-            if email and password:
+            if email and password and not has_usable_signed_in_auth_token(cfg, excluded):
                 new_token = await _m().sign_in_arena_email_via_http(email, password, cfg)
                 if new_token and new_token not in excluded:
                     _m().EPHEMERAL_ARENA_AUTH_TOKEN = new_token
@@ -1272,12 +1366,7 @@ def get_next_auth_token(exclude_tokens: set = None, *, allow_ephemeral_fallback:
         auth_tokens = []
 
     # Normalize and drop empty tokens, and combine split .0/.1 chunks pasted as separate entries.
-    auth_tokens = [
-        normalize_arena_auth_token_input(str(t or ""))
-        for t in auth_tokens
-        if str(t or "").strip()
-    ]
-    auth_tokens = _combine_split_token_entries([t for t in auth_tokens if t])
+    auth_tokens = canonicalize_auth_tokens(auth_tokens)
 
     # Drop tokens we can confidently determine are expired, *except* base64 session cookies.
     # Expired base64 session cookies can often be refreshed via `Set-Cookie` (see

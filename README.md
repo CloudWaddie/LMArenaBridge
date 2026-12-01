@@ -33,7 +33,7 @@ curl http://localhost:5102/api/v1/chat/completions \
 
 ## Diagnostics (`/debug`)
 
-Open `GET /debug` (or copy it from `/dashboard`) to get a plain-text, copy-pasteable diagnostics summary (git commit, uptime, token health counts, loaded cookie names, model counts, config flags) with **no tokens, passwords, emails, or API keys**. Include `/debug` output when filing bug reports.
+While logged in to the dashboard, open `GET /debug` (or copy it from `/dashboard`) to get a plain-text, copy-pasteable diagnostics summary (git commit, uptime, token health counts, loaded cookie names, model counts, config flags) with **no tokens, passwords, emails, or API keys**. Include `/debug` output when filing bug reports.
 
 See `CLAUDE.md` for the architecture overview and test commands.
 

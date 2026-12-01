@@ -78,9 +78,14 @@ from .auth import (
     _extract_set_cookie_headers,
     _parse_set_cookie_pairs,
     normalize_proxy_url,
+    validate_proxy_url,
     mask_proxy_url,
     get_proxy_url,
     get_requests_proxies,
+    get_httpx_proxy_kwargs,
+    get_playwright_proxy,
+    browser_proxy_kwargs,
+    canonicalize_auth_tokens,
     get_arena_email_credentials,
     sign_in_arena_email_via_http,
     refresh_arena_auth_token_via_lmarena_http,
@@ -359,7 +364,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
         })
 
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(**get_httpx_proxy_kwargs(get_config())) as client:
                 response = await client.post(
                     f"https://arena.ai{constants.STORAGE_GENERATE_UPLOAD_URL_PATH}",
                     headers=request_headers,
@@ -390,7 +395,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
         # Step 2: Upload image to R2 storage
         debug_print(f"📤 Step 2: Uploading image to R2 storage ({len(image_data)} bytes)")
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(**get_httpx_proxy_kwargs(get_config())) as client:
                 response = await client.put(
                     upload_url,
                     content=image_data,
@@ -410,7 +415,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
         debug_print(f"📤 Step 3: Requesting signed download URL")
         normalized_key = key.lstrip("/") if isinstance(key, str) else key
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(**get_httpx_proxy_kwargs(get_config())) as client:
                 response = await client.post(
                     f"https://arena.ai{constants.STORAGE_GET_SIGNED_URL_PATH}",
                     headers=request_headers,
@@ -697,6 +702,14 @@ def get_config():
     except Exception as e:
         debug_print(f"⚠️  Error setting config defaults: {e}")
 
+    # Present one canonical entry per session (e.g. `.0` + `.1` chunks stored separately) so every
+    # consumer (refresh, uploads, dashboard indexes) sees the same token values.
+    if isinstance(config.get("auth_tokens"), list):
+        try:
+            config["auth_tokens"] = canonicalize_auth_tokens(config["auth_tokens"])
+        except Exception as e:
+            debug_print(f"⚠️  Error normalizing auth tokens: {e}")
+
     return config
 
 
@@ -815,7 +828,7 @@ async def rate_limit_api_key(key: str = Depends(API_KEY_HEADER)):
 
 async def _refresh_public_model_catalog():
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, **get_httpx_proxy_kwargs(get_config())) as client:
             response = await client.get("https://arena.ai/nextjs-api/model-catalog")
             response.raise_for_status()
         catalog = response.json()
@@ -861,7 +874,9 @@ async def get_initial_data():
     debug_print("Starting initial data retrieval...")
     await _refresh_public_model_catalog()
     try:
-        async with AsyncCamoufox(headless=True, main_world_eval=True) as browser:
+        async with AsyncCamoufox(
+            headless=True, main_world_eval=True, **browser_proxy_kwargs(get_config())
+        ) as browser:
             page = await browser.new_page()
             
             # Set up route interceptor BEFORE navigating
@@ -1005,6 +1020,10 @@ async def get_initial_data():
                 page_body = await page.content()
             except Exception as e:
                 debug_print(f"❌ Error reading page content: {e}")
+
+            # Reload after browser I/O so discovery writes below don't restore settings that were
+            # changed (e.g. cleared credentials or proxy) while we awaited the page.
+            config = get_config()
 
             # Extract Next-Action IDs from captured JavaScript responses (Aggressive Discovery)
             debug_print(f"\nExtracting Next-Action IDs from {len(captured_responses)} captured JS responses...")
@@ -1164,8 +1183,14 @@ async def startup_event():
 # --- Diagnostics & UI Endpoints (Debug/Login/Dashboard) ---
 
 @app.get("/debug", response_class=PlainTextResponse)
-async def debug_diagnostics():
+async def debug_diagnostics(session=Depends(get_current_session)):
     """Return a raw, copy-pasteable plain-text diagnostics report with no sensitive values."""
+    if not session:
+        return PlainTextResponse(
+            content="Log in at /dashboard to view the /debug report.\n",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            headers=_dashboard_module.security_headers(),
+        )
     report = _dashboard_module.build_debug_report(sys.modules[__name__])
     return PlainTextResponse(content=report, headers=_dashboard_module.security_headers())
 
@@ -1221,6 +1246,19 @@ async def logout(request: Request):
     return response
 
 
+def _is_secure_or_loopback_request(request: Request) -> bool:
+    """True when the request arrived over HTTPS (directly or via a proxy) or from this machine."""
+    if request.url.scheme == "https":
+        return True
+    if str(request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower() == "https":
+        return True
+    host = str(getattr(request.client, "host", "") or "")
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host in ("localhost", "testclient")
+
+
 def _require_csrf(request: Request, csrf_token: str) -> None:
     session_id = request.cookies.get("session_id")
     if not _dashboard_module.verify_csrf_token(dashboard_sessions, session_id, csrf_token):
@@ -1242,10 +1280,20 @@ _DASHBOARD_NOTICES = {
         "err",
     ),
     "account_cleared": ("Saved Arena account credentials removed.", "ok"),
+    "account_incomplete": ("Enter both an Arena email and password; nothing was saved.", "err"),
+    "account_insecure": (
+        "Refusing to accept an Arena password over plain HTTP. Open the dashboard via HTTPS or localhost; "
+        "nothing was saved.",
+        "err",
+    ),
     "key_created": ("API key created.", "ok"),
     "key_deleted": ("API key deleted.", "ok"),
     "proxy_saved": ("Proxy settings saved.", "ok"),
     "proxy_cleared": ("Proxy settings cleared (using direct connection).", "ok"),
+    "proxy_invalid": (
+        "Invalid proxy URL; nothing was saved. Use scheme://[user:pass@]host:port with http, https, socks5, or socks5h.",
+        "err",
+    ),
     "refreshed": ("Session and model list refreshed.", "ok"),
 }
 
@@ -1382,8 +1430,17 @@ async def delete_auth_token(
         config = get_config()
         auth_tokens = config.get("auth_tokens", [])
         if 0 <= token_index < len(auth_tokens):
-            auth_tokens.pop(token_index)
+            removed = str(auth_tokens.pop(token_index) or "").strip()
             config["auth_tokens"] = auth_tokens
+            if removed and removed not in auth_tokens:
+                if str(config.get("auth_token") or "").strip() == removed:
+                    config["auth_token"] = ""
+                cookie_store = config.get("browser_cookies")
+                if isinstance(cookie_store, dict) and str(cookie_store.get("arena-auth-prod-v1") or "").strip() == removed:
+                    cookie_store.pop("arena-auth-prod-v1", None)
+                global EPHEMERAL_ARENA_AUTH_TOKEN
+                if str(EPHEMERAL_ARENA_AUTH_TOKEN or "").strip() == removed:
+                    EPHEMERAL_ARENA_AUTH_TOKEN = None
             save_config(config, preserve_auth_tokens=False)
     except Exception as e:
         debug_print(f"❌ Error deleting auth token: {e}")
@@ -1410,12 +1467,19 @@ async def save_arena_account(
         return RedirectResponse(url="/dashboard?notice=account_cleared", status_code=status.HTTP_303_SEE_OTHER)
 
     email = arena_email.strip()
-    pw = arena_password.strip() or str(config.get("arena_password") or "").strip()
+    new_pw = arena_password.strip()
+    if new_pw and not _is_secure_or_loopback_request(request):
+        return RedirectResponse(url="/dashboard?notice=account_insecure", status_code=status.HTTP_303_SEE_OTHER)
+    # Only reuse the stored password for the same account; never pair it with a different email.
+    stored_email = str(config.get("arena_email") or "").strip()
+    pw = new_pw or (str(config.get("arena_password") or "").strip() if email.lower() == stored_email.lower() else "")
+    if not email or not pw:
+        return RedirectResponse(url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER)
     config["arena_email"] = email
     config["arena_password"] = pw
     save_config(config, preserve_auth_tokens=False)
 
-    if action == "save_and_login" and email and pw:
+    if action == "save_and_login":
         new_token = await sign_in_arena_email_via_http(email, pw, config)
         if new_token:
             global EPHEMERAL_ARENA_AUTH_TOKEN
@@ -1445,7 +1509,10 @@ async def save_proxy(
         config["proxy_url"] = ""
         save_config(config)
         return RedirectResponse(url="/dashboard?notice=proxy_cleared", status_code=status.HTTP_303_SEE_OTHER)
-    config["proxy_url"] = normalize_proxy_url(proxy_url)
+    normalized = normalize_proxy_url(proxy_url)
+    if validate_proxy_url(normalized):
+        return RedirectResponse(url="/dashboard?notice=proxy_invalid", status_code=status.HTTP_303_SEE_OTHER)
+    config["proxy_url"] = normalized
     save_config(config)
     return RedirectResponse(url="/dashboard?notice=proxy_saved", status_code=status.HTTP_303_SEE_OTHER)
 
@@ -2690,9 +2757,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                             if stream_context is None:
                                 # Last-resort: httpx streaming fallback.
-                                _stream_proxy = get_proxy_url(config)
-                                _client_kwargs = {"proxy": _stream_proxy} if _stream_proxy else {}
-                                client = await stack.enter_async_context(httpx.AsyncClient(**_client_kwargs))
+                                client = await stack.enter_async_context(
+                                    httpx.AsyncClient(**get_httpx_proxy_kwargs(config))
+                                )
                                 if http_method == "PUT":
                                     stream_context = client.stream('PUT', url, json=payload, headers=headers, timeout=120)
                                 else:
@@ -3519,7 +3586,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 _stop_headers["x-deployment-id"] = _dep
                             if _stop_session and model_msg_id:
                                 async def _post_stop():
-                                    async with httpx.AsyncClient(timeout=10.0) as _stop_client:
+                                    async with httpx.AsyncClient(
+                                        timeout=10.0, **get_httpx_proxy_kwargs(config)
+                                    ) as _stop_client:
                                         await _stop_client.post(
                                             f"https://arena.ai/nextjs-api/stream/stop/{_stop_session}/messages/{model_msg_id}",
                                             headers=_stop_headers,

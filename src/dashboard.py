@@ -14,13 +14,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlsplit
 
 from .auth import (
     ARENA_AUTH_COOKIE_CHUNK_SIZE,
     _decode_arena_auth_session_token,
     get_arena_email_credentials,
     get_arena_auth_token_expiry_epoch,
+    get_proxy_scheme,
     get_proxy_url,
     is_arena_auth_token_expired,
     is_probably_valid_arena_auth_token,
@@ -262,7 +262,7 @@ def build_debug_report(main_module: Any) -> str:
         )
 
     proxy_url = get_proxy_url(config)
-    proxy_scheme = urlsplit(proxy_url).scheme if proxy_url else "none"
+    proxy_scheme = get_proxy_scheme(proxy_url)
 
     lines.extend([
         "",

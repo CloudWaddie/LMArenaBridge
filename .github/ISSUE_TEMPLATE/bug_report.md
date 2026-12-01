@@ -20,7 +20,7 @@ Steps to reproduce the behavior:
 A clear and concise description of what you expected to happen.
 
 **Debug Output (`/debug`)**
-Open `http://localhost:5102/debug` (or your bridge URL + `/debug`) and paste the full output below. It contains no tokens, passwords, emails, or API keys.
+Log in to `/dashboard`, then open `http://localhost:5102/debug` (or your bridge URL + `/debug`) and paste the full output below. It contains no tokens, passwords, emails, or API keys.
 ```
 <paste /debug output here>
 ```

@@ -21,6 +21,7 @@ from .auth import (
     _persist_refreshed_auth_token,
     _upsert_browser_session_into_config,
     get_arena_email_credentials,
+    get_playwright_proxy,
     is_arena_auth_token_expired,
     sign_in_arena_email_via_http,
 )
@@ -77,12 +78,15 @@ def _extract_arena_auth_from_cookies(cookies: list[dict[str, Any]]) -> str:
 
 
 @asynccontextmanager
-async def _arena_email_page(address: str, headless: bool):
+async def _arena_email_page(address: str, headless: bool, cfg: Optional[dict[str, Any]] = None):
     """Launch Chrome, open Arena's email dialog, submit `address`, and yield `(page, context)`."""
     launch_kwargs: dict[str, Any] = {
         "headless": bool(headless),
         "args": ["--disable-blink-features=AutomationControlled", "--window-position=-2400,-2400"],
     }
+    proxy = get_playwright_proxy(cfg)
+    if proxy:
+        launch_kwargs["proxy"] = proxy
     chrome_exe = find_chrome_executable()
     if chrome_exe:
         launch_kwargs["executable_path"] = chrome_exe
@@ -183,7 +187,7 @@ async def login_arena_email_account(
     if not address or not password:
         return None
     cfg = config if isinstance(config, dict) else {}
-    async with _arena_email_page(address, headless) as (page, context):
+    async with _arena_email_page(address, headless, cfg) as (page, context):
         await page.get_by_role("heading", name=re.compile(r"Log In to your account", re.I)).wait_for(
             state="visible", timeout=20000
         )
@@ -209,7 +213,7 @@ async def signup_arena_email_account(
     cfg = config if isinstance(config, dict) else {}
     started_at = time.time()
 
-    async with _arena_email_page(address, headless) as (page, context):
+    async with _arena_email_page(address, headless, cfg) as (page, context):
         await page.wait_for_timeout(2500)
         dialog_text = (await page.locator("[role='dialog']").inner_text()).lower()
         for marker in _EMAIL_BLOCKED_MARKERS:

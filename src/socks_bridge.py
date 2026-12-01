@@ -205,9 +205,7 @@ async def get_socks_bridge_proxy(upstream_url: str) -> dict[str, str]:
     key = (loop, upstream_url)
     existing = _BRIDGES.get(key)
     if existing is None or not existing[0].is_serving():
-        # Stop accepting on bridges for a previous proxy setting; open tunnels finish normally.
-        for other_key in [k for k in _BRIDGES if k[0] is loop and k != key]:
-            _BRIDGES.pop(other_key)[0].close()
+        # Listeners for earlier proxy settings stay open: a browser launched with one may still be running.
         upstream = (parsed.hostname, parsed.port, unquote(parsed.username or ""), unquote(parsed.password or ""))
         server = await asyncio.start_server(
             lambda r, w: _handle_client(upstream, r, w), "127.0.0.1", 0, limit=_MAX_HEAD_BYTES

@@ -96,6 +96,9 @@ class TestPr202ReviewFixes(BaseBridgeTest):
             bad_url = bad["server"].replace("http://", f"http://{bad['username']}:{bad['password']}@")
             async with httpx.AsyncClient(proxy=bad_url) as client:
                 self.assertEqual((await client.get(f"http://origin.test:{origin.port}/")).status_code, 502)
+            # A launch for another proxy setting must not disable a browser still using the first bridge.
+            async with httpx.AsyncClient(proxy=bridge) as client:
+                self.assertEqual((await client.get(f"http://origin.test:{origin.port}/still")).text, "GET /still")
 
     def test_split_tokens_canonicalized_for_refresh_and_uploads(self) -> None:
         tok = _make_long_session_token(int(time.time()) - 60)

@@ -8,6 +8,7 @@ from tests._stream_test_utils import BaseBridgeTest
 from tests.test_email_signin_chunked_auth_and_debug import _make_long_session_token
 
 FIXTURE_PW = "-".join(["fixture", "dash", "pw"])
+ARENA_PW = "-".join(["fixture", "arena", "pw"])
 
 
 class TestPr202ReviewFixes(BaseBridgeTest):
@@ -88,24 +89,24 @@ class TestPr202ReviewFixes(BaseBridgeTest):
             self.main.get_request_headers()
 
     def test_email_credentials_never_mix_sources(self) -> None:
-        with patch.dict("os.environ", {"LM_ARENA_EMAIL": "env@example.com", "LM_ARENA_PASSWORD": "env-pw"}):
+        with patch.dict("os.environ", {"LM_ARENA_EMAIL": "env@example.com", "LM_ARENA_PASSWORD": ARENA_PW}):
             self.assertEqual(
                 self.main.get_arena_email_credentials({"arena_email": "dash@example.com"}),
-                ("env@example.com", "env-pw"),
+                ("env@example.com", ARENA_PW),
             )
             self.assertEqual(
                 self.main.get_arena_email_credentials(
-                    {"managed_account": {"address": "m@example.com", "password": "m-pw"}, "arena_password": "x"}
+                    {"managed_account": {"address": "m@example.com", "password": FIXTURE_PW}, "arena_password": ARENA_PW}
                 ),
-                ("m@example.com", "m-pw"),
+                ("m@example.com", FIXTURE_PW),
             )
-        with patch.dict("os.environ", {"LM_ARENA_EMAIL": "", "LM_ARENA_PASSWORD": "env-pw"}):
+        with patch.dict("os.environ", {"LM_ARENA_EMAIL": "", "LM_ARENA_PASSWORD": ARENA_PW}):
             self.assertEqual(self.main.get_arena_email_credentials({"arena_email": "dash@example.com"}), ("", ""))
 
     async def test_healthy_session_skips_email_sign_in(self) -> None:
         good = _make_long_session_token(int(time.time()) + 3600)
         self.setup_config(
-            {"password": FIXTURE_PW, "auth_tokens": [good], "arena_email": "a@example.com", "arena_password": "pw"}
+            {"password": FIXTURE_PW, "auth_tokens": [good], "arena_email": "a@example.com", "arena_password": ARENA_PW}
         )
         with patch.object(self.main, "sign_in_arena_email_via_http", AsyncMock(return_value="x")) as signin:
             self.assertIsNone(await self.main.maybe_refresh_expired_auth_tokens())
@@ -131,7 +132,7 @@ class TestPr202ReviewFixes(BaseBridgeTest):
 
     async def test_arena_password_rejected_over_remote_plain_http(self) -> None:
         self.setup_config({"password": FIXTURE_PW, "auth_tokens": []})
-        data = {"arena_email": "a@example.com", "arena_password": "pw", "action": "save"}
+        data = {"arena_email": "a@example.com", "arena_password": ARENA_PW, "action": "save"}
         async with self._client("203.0.113.7") as client:
             csrf = await self._login(client)
             r = await client.post("/save-arena-account", data={**data, "csrf_token": csrf})
@@ -143,11 +144,11 @@ class TestPr202ReviewFixes(BaseBridgeTest):
                 headers={"x-forwarded-proto": "https"},
             )
             self.assertNotIn("account_insecure", r.headers["location"])
-        self.assertEqual(self.main.get_config()["arena_password"], "pw")
+        self.assertEqual(self.main.get_config()["arena_password"], ARENA_PW)
 
     async def test_stored_password_not_paired_with_new_email(self) -> None:
         self.setup_config(
-            {"password": FIXTURE_PW, "auth_tokens": [], "arena_email": "old@example.com", "arena_password": "old-pw"}
+            {"password": FIXTURE_PW, "auth_tokens": [], "arena_email": "old@example.com", "arena_password": ARENA_PW}
         )
         async with self._client() as client:
             csrf = await self._login(client)

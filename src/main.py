@@ -1441,6 +1441,25 @@ def _warn_on_default_dashboard_password(config: dict) -> None:
     )
 
 
+def _ensure_default_api_key(config: dict) -> bool:
+    """Provision a key on a fresh install so clients have something to authenticate with.
+
+    Without this, a first run would start with no keys and serve anonymous traffic to
+    anything that can reach the port. Returns True when a key was generated.
+    """
+    if config.get("api_keys"):
+        return False
+    config["api_keys"] = [
+        {
+            "name": "Default Key",
+            "key": f"sk-lmab-{uuid.uuid4()}",
+            "rpm": 60,
+            "created": int(time.time()),
+        }
+    ]
+    return True
+
+
 async def startup_event():
     # Prevent unit tests (TestClient/ASGITransport) from clobbering the user's real config.json
     # and running slow browser/network startup routines.
@@ -1450,15 +1469,10 @@ async def startup_event():
     try:
         # Ensure config and models files exist
         config = get_config()
-        if not config.get("api_keys"):
-            config["api_keys"] = [
-                {
-                    "name": "Default Key",
-                    "key": f"sk-lmab-{uuid.uuid4()}",
-                    "rpm": 60,
-                    "created": int(time.time()),
-                }
-            ]
+        if _ensure_default_api_key(config):
+            safe_print(
+                f"🔑 Generated an initial API key for this install: {config['api_keys'][0]['key']}"
+            )
         save_config(config)
         save_models(get_models())
         # Load usage stats from config

@@ -1,5 +1,5 @@
 # Direct runtime dependencies. Regenerate the pinned lock with:
-#   uv pip compile requirements.in --python-version 3.12 --generate-hashes -o requirements.txt
+#   uv pip compile requirements.in --python-version 3.10 --generate-hashes -o requirements.txt
 fastapi
 uvicorn[standard]
 camoufox

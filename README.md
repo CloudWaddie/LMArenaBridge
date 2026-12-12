@@ -51,8 +51,8 @@ python -m src.main
 Runtime dependencies are declared in `requirements.in` and locked into `requirements.txt` with hashes; test and lint tooling lives in `requirements-dev.in` / `requirements-dev.txt`. After changing either `.in` file, regenerate its lock:
 
 ```bash
-uv pip compile requirements.in --python-version 3.12 --generate-hashes -o requirements.txt
-uv pip compile requirements-dev.in --python-version 3.12 --generate-hashes -o requirements-dev.txt
+uv pip compile requirements.in --python-version 3.10 --generate-hashes -o requirements.txt
+uv pip compile requirements-dev.in --python-version 3.10 --generate-hashes -o requirements-dev.txt
 ```
 
 The server listens on **`http://localhost:5102`** by default (configurable in `src/constants.py`).

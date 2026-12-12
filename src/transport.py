@@ -2130,334 +2130,6 @@ async def camoufox_proxy_worker():
                 except Exception:
                     pass
 
-            async def _get_auth_cookie_value() -> str:
-                nonlocal context, page
-                if context is None:
-                    return ""
-                try:
-                    cookies = await _get_arena_context_cookies(
-                        context, page_url=str(getattr(page, "url", "") or "")
-                    )
-                except Exception:
-                    return ""
-                try:
-                    _m()._capture_ephemeral_arena_auth_token_from_cookies(cookies or [])
-                    # Also persist cookies to config.json when capturing
-                    _cfg = _m().get_config()
-                    if _m()._upsert_browser_session_into_config(_cfg, cookies):
-                        _m().save_config(_cfg)
-                except Exception:
-                    pass
-                candidates: list[str] = []
-
-                # First check for combined split cookies (.0 and .1)
-                combined = _m()._combine_split_arena_auth_cookies(cookies)
-                if combined:
-                    candidates.append(combined)
-
-                for c in cookies or []:
-                    try:
-                        if str(c.get("name") or "") != "arena-auth-prod-v1":
-                            continue
-                        value = str(c.get("value") or "").strip()
-                        if value:
-                            candidates.append(value)
-                    except Exception:
-                        continue
-                for value in candidates:
-                    try:
-                        if not _m().is_arena_auth_token_expired(value, skew_seconds=0):
-                            return value
-                    except Exception:
-                        return value
-                if candidates:
-                    return candidates[0]
-                return ""
-
-            async def _attempt_anonymous_signup(*, min_interval_seconds: float = 20.0) -> None:
-                nonlocal last_signup_attempt_at, page, context
-                if page is None or context is None:
-                    return
-                now = _m().time.time()
-                if (now - float(last_signup_attempt_at or 0.0)) < float(min_interval_seconds):
-                    return
-                last_signup_attempt_at = now
-
-                # First, give LMArena a chance to create an anonymous user itself (it already ships a
-                # Turnstile-backed sign-up flow in the app). We just wait/poll for the auth cookie.
-                try:
-                    for _ in range(20):
-                        cur = await _get_auth_cookie_value()
-                        if cur and not _m().is_arena_auth_token_expired(cur, skew_seconds=0):
-                            return
-                        with contextlib.suppress(Exception):
-                            await _m().click_turnstile(page)
-                        await asyncio.sleep(0.5)
-                except Exception:
-                    pass
-
-                # If the cookie is missing but an auth session is still present in localStorage, recover it now.
-                try:
-                    recovered = await _m()._maybe_inject_arena_auth_cookie_from_localstorage(
-                        page, context
-                    )
-                    if recovered and not _m().is_arena_auth_token_expired(
-                        recovered, skew_seconds=0
-                    ):
-                        return
-                except Exception:
-                    pass
-
-                try:
-                    cfg_now = _m().get_config()
-                except Exception:
-                    cfg_now = {}
-                cookie_store = cfg_now.get("browser_cookies") if isinstance(cfg_now, dict) else None
-                provisional_user_id = ""
-                if isinstance(cfg_now, dict):
-                    provisional_user_id = str(cfg_now.get("provisional_user_id") or "").strip()
-                if (not provisional_user_id) and isinstance(cookie_store, dict):
-                    provisional_user_id = str(cookie_store.get("provisional_user_id") or "").strip()
-                if not provisional_user_id:
-                    provisional_user_id = str(uuid.uuid4())
-
-                # Try to force a fresh anonymous signup by rotating the provisional ID and clearing any stale auth.
-                try:
-                    fresh_provisional = str(uuid.uuid4())
-                    await _m()._set_provisional_user_id_in_browser(
-                        page,
-                        context,
-                        provisional_user_id=fresh_provisional,
-                    )
-                    provisional_user_id = fresh_provisional
-                except Exception:
-                    pass
-                try:
-                    try:
-                        page_url = str(getattr(page, "url", "") or "")
-                    except Exception:
-                        page_url = ""
-                    clear_specs: list[dict] = []
-                    for origin in _arena_origin_candidates(page_url):
-                        clear_specs.append(
-                            {
-                                "name": "arena-auth-prod-v1",
-                                "value": "",
-                                "url": origin,
-                                "path": "/",
-                                "expires": 1,
-                            }
-                        )
-                    if clear_specs:
-                        await context.add_cookies(clear_specs)
-                except Exception:
-                    pass
-                with contextlib.suppress(Exception):
-                    await page.goto(
-                        "https://arena.ai/?mode=direct",
-                        wait_until="domcontentloaded",
-                        timeout=120000,
-                    )
-                try:
-                    for _ in range(30):
-                        cur = await _get_auth_cookie_value()
-                        if cur and not _m().is_arena_auth_token_expired(cur, skew_seconds=0):
-                            return
-                        with contextlib.suppress(Exception):
-                            await _m().click_turnstile(page)
-                        await asyncio.sleep(0.5)
-                except Exception:
-                    pass
-
-                # Turnstile token minting:
-                # Avoid long-running `page.evaluate` promises (they can hang if the page reloads). Render once, then poll
-                # `turnstile.getResponse(widgetId)` from Python and click the widget if it becomes interactive.
-                render_turnstile_js = _RENDER_TURNSTILE_JS
-
-                poll_turnstile_js = """({ widgetId }) => {
-                  const w = (window.wrappedJSObject || window);
-                  try {
-                    const tok = w.__LM_BRIDGE_TURNSTILE_TOKEN;
-                    if (tok && String(tok).trim()) return String(tok);
-                    if (!w.turnstile || typeof w.turnstile.getResponse !== 'function') return '';
-                    return String(w.turnstile.getResponse(widgetId) || '');
-                  } catch (e) {
-                    return '';
-                  }
-                }"""
-
-                cleanup_turnstile_js = """({ widgetId }) => {
-                  const w = (window.wrappedJSObject || window);
-                  try { if (w.turnstile && typeof w.turnstile.remove === 'function') w.turnstile.remove(widgetId); } catch (e) {}
-                  try {
-                    const el = w.document.getElementById('lm-bridge-turnstile');
-                    if (el) el.remove();
-                  } catch (e) {}
-                  try { delete w.__LM_BRIDGE_TURNSTILE_WIDGET_ID; } catch (e) {}
-                  try { delete w.__LM_BRIDGE_TURNSTILE_TOKEN; } catch (e) {}
-                  return true;
-                }"""
-
-                token_value = ""
-                widget_id = None
-                stage = ""
-                err = ""
-                try:
-                    mint_info = await asyncio.wait_for(
-                        page.evaluate(render_turnstile_js, {"sitekey": _m().TURNSTILE_SITEKEY}),
-                        timeout=30.0,
-                    )
-                except Exception as e:
-                    mint_info = {"ok": False, "stage": "evaluate_error", "error": str(e)}
-                if isinstance(mint_info, dict):
-                    try:
-                        widget_id = mint_info.get("widgetId")
-                    except Exception:
-                        widget_id = None
-                    try:
-                        stage = str(mint_info.get("stage") or "")
-                    except Exception:
-                        stage = ""
-                    try:
-                        err = str(mint_info.get("error") or "")
-                    except Exception:
-                        err = ""
-                if widget_id is None:
-                    _m().debug_print(
-                        f"⚠️ Camoufox proxy: Turnstile render failed (stage={stage} err={err[:120]})"
-                    )
-                    return
-
-                started = _m().time.monotonic()
-                try:
-                    while (_m().time.monotonic() - started) < 130.0:
-                        try:
-                            cur = await asyncio.wait_for(
-                                page.evaluate(poll_turnstile_js, {"widgetId": widget_id}),
-                                timeout=5.0,
-                            )
-                        except Exception:
-                            cur = ""
-                        token_value = str(cur or "").strip()
-                        if token_value:
-                            break
-                        with contextlib.suppress(Exception):
-                            await _m().click_turnstile(page)
-                        await asyncio.sleep(1.0)
-                finally:
-                    with contextlib.suppress(Exception):
-                        await page.evaluate(cleanup_turnstile_js, {"widgetId": widget_id})
-
-                if not token_value:
-                    _m().debug_print("⚠️ Camoufox proxy: Turnstile mint failed (timeout).")
-                    return
-
-                try:
-                    if provisional_user_id:
-                        _m().debug_print(
-                            f"🦊 Camoufox proxy: provisional_user_id (trunc): {provisional_user_id[:8]}...{provisional_user_id[-4:]}"
-                        )
-                    resp = await _m()._camoufox_proxy_signup_anonymous_user(
-                        page,
-                        turnstile_token=token_value,
-                        provisional_user_id=provisional_user_id,
-                        recaptcha_sitekey=proxy_recaptcha_sitekey,
-                        recaptcha_action="sign_up",
-                    )
-                except Exception:
-                    resp = None
-
-                status = 0
-                try:
-                    status = int((resp or {}).get("status") or 0) if isinstance(resp, dict) else 0
-                except Exception:
-                    status = 0
-                _m().debug_print(f"🦊 Camoufox proxy: /nextjs-api/sign-up status {status}")
-
-                # Some sign-up responses return the Supabase session JSON in the body instead of setting a cookie.
-                # When that happens, encode it into the `arena-auth-prod-v1` cookie format and inject it.
-                try:
-                    body_text = (
-                        str((resp or {}).get("body") or "") if isinstance(resp, dict) else ""
-                    )
-                except Exception:
-                    body_text = ""
-                if status >= 400 and body_text:
-                    _m().debug_print(
-                        f"🦊 Camoufox proxy: /nextjs-api/sign-up body (trunc): {body_text[:200]}"
-                    )
-                if status == 400 and "User already exists" in body_text:
-                    with contextlib.suppress(Exception):
-                        await _m()._maybe_inject_arena_auth_cookie_from_localstorage(page, context)
-                try:
-                    derived_cookie = _m().maybe_build_arena_auth_cookie_from_signup_response_body(
-                        body_text
-                    )
-                except Exception:
-                    derived_cookie = None
-                if derived_cookie:
-                    try:
-                        if not _m().is_arena_auth_token_expired(derived_cookie, skew_seconds=0):
-                            await context.add_cookies(
-                                _arena_auth_cookie_specs(
-                                    derived_cookie,
-                                    page_url=str(getattr(page, "url", "") or ""),
-                                )
-                            )
-                            _m()._capture_ephemeral_arena_auth_token_from_cookies(
-                                [{"name": "arena-auth-prod-v1", "value": derived_cookie}]
-                            )
-                            _m().debug_print(
-                                "🦊 Camoufox proxy: injected arena-auth cookie from sign-up response body."
-                            )
-                    except Exception:
-                        pass
-
-                # Wait for the cookie to appear
-                try:
-                    wait_loops = 10
-                    try:
-                        if status == 400 and "User already exists" in str(body_text or ""):
-                            # Existing provisional user IDs can lead to 400s from sign-up without immediately
-                            # surfacing the auth cookie. Reload and poll longer to give the app time to restore
-                            # the session cookie.
-                            wait_loops = 40
-                            with contextlib.suppress(Exception):
-                                await page.goto(
-                                    "https://arena.ai/?mode=direct",
-                                    wait_until="domcontentloaded",
-                                    timeout=120000,
-                                )
-                    except Exception:
-                        pass
-                    for _ in range(int(wait_loops)):
-                        cur = str(await _get_auth_cookie_value() or "").strip()
-                        if not cur or _m().is_arena_auth_token_expired(cur, skew_seconds=0):
-                            await asyncio.sleep(1.0)
-                            continue
-                        _m().debug_print(
-                            "🦊 Camoufox proxy: acquired arena-auth-prod-v1 cookie (anonymous user)."
-                        )
-                        # Save to browser_cookies so plain HTTP requests can use it without browser transport
-                        try:
-                            cfg = _m().get_config()
-                            if _m()._upsert_browser_session_into_config(
-                                cfg, [{"name": "arena-auth-prod-v1", "value": cur}]
-                            ):
-                                _m().save_config(cfg)
-                                _m().debug_print(
-                                    "🦊 Camoufox proxy: saved arena-auth to browser_cookies for HTTP fallback."
-                                )
-                        except (OSError, json.JSONDecodeError) as e:
-                            _m().debug_print(
-                                f"🦊 Camoufox proxy: failed to save arena-auth to config: {e}"
-                            )
-                        except Exception:
-                            pass
-                        break
-                except Exception:
-                    pass
-
             # --- 2. PROCESS JOBS ---
             try:
                 job_id = await asyncio.wait_for(queue.get(), timeout=1.0)
@@ -2725,7 +2397,7 @@ async def camoufox_proxy_worker():
                 # Use existing browser cookie if valid, to avoid clobbering fresh anonymous sessions
                 browser_auth_cookie = ""
                 with contextlib.suppress(Exception):
-                    browser_auth_cookie = await _get_auth_cookie_value()
+                    browser_auth_cookie = await _camoufox_proxy_auth_cookie_value(page, context)
 
                 auth_token = str(job.get("arena_auth_token") or "").strip()
 
@@ -2777,7 +2449,7 @@ async def camoufox_proxy_worker():
 
             # If the job did not provide a usable auth cookie, ensure the browser session has one.
             try:
-                current_cookie = await _get_auth_cookie_value()
+                current_cookie = await _camoufox_proxy_auth_cookie_value(page, context)
             except Exception:
                 current_cookie = ""
             if current_cookie:
@@ -2800,7 +2472,12 @@ async def camoufox_proxy_worker():
             if needs_signup and not os.environ.get("PYTEST_CURRENT_TEST"):
                 with contextlib.suppress(Exception):
                     job["phase"] = "signup"
-                await _attempt_anonymous_signup(min_interval_seconds=20.0)
+                last_signup_attempt_at = await _camoufox_proxy_attempt_anonymous_signup(
+                    page,
+                    context,
+                    recaptcha_sitekey=proxy_recaptcha_sitekey,
+                    last_attempt_at=last_signup_attempt_at,
+                )
 
             try:
                 try:
@@ -2849,3 +2526,331 @@ async def camoufox_proxy_worker():
             # Mark for relaunch
             browser = None
             page = None
+
+
+async def _camoufox_proxy_auth_cookie_value(page, context) -> str:
+    if context is None:
+        return ""
+    try:
+        cookies = await _get_arena_context_cookies(
+            context, page_url=str(getattr(page, "url", "") or "")
+        )
+    except Exception:
+        return ""
+    try:
+        _m()._capture_ephemeral_arena_auth_token_from_cookies(cookies or [])
+        # Also persist cookies to config.json when capturing
+        _cfg = _m().get_config()
+        if _m()._upsert_browser_session_into_config(_cfg, cookies):
+            _m().save_config(_cfg)
+    except Exception:
+        pass
+    candidates: list[str] = []
+
+    # First check for combined split cookies (.0 and .1)
+    combined = _m()._combine_split_arena_auth_cookies(cookies)
+    if combined:
+        candidates.append(combined)
+
+    for c in cookies or []:
+        try:
+            if str(c.get("name") or "") != "arena-auth-prod-v1":
+                continue
+            value = str(c.get("value") or "").strip()
+            if value:
+                candidates.append(value)
+        except Exception:
+            continue
+    for value in candidates:
+        try:
+            if not _m().is_arena_auth_token_expired(value, skew_seconds=0):
+                return value
+        except Exception:
+            return value
+    if candidates:
+        return candidates[0]
+    return ""
+
+
+async def _camoufox_proxy_attempt_anonymous_signup(
+    page,
+    context,
+    *,
+    recaptcha_sitekey: str,
+    last_attempt_at: float,
+    min_interval_seconds: float = 20.0,
+) -> float:
+    """Try to obtain an anonymous Arena session.
+
+    Returns the timestamp of this attempt so the caller can keep rate-limiting it.
+    """
+    if page is None or context is None:
+        return last_attempt_at
+    now = _m().time.time()
+    if (now - float(last_attempt_at or 0.0)) < float(min_interval_seconds):
+        return last_attempt_at
+    last_attempt_at = now
+
+    # First, give LMArena a chance to create an anonymous user itself (it already ships a
+    # Turnstile-backed sign-up flow in the app). We just wait/poll for the auth cookie.
+    try:
+        for _ in range(20):
+            cur = await _camoufox_proxy_auth_cookie_value(page, context)
+            if cur and not _m().is_arena_auth_token_expired(cur, skew_seconds=0):
+                return last_attempt_at
+            with contextlib.suppress(Exception):
+                await _m().click_turnstile(page)
+            await asyncio.sleep(0.5)
+    except Exception:
+        pass
+
+    # If the cookie is missing but an auth session is still present in localStorage, recover it now.
+    try:
+        recovered = await _m()._maybe_inject_arena_auth_cookie_from_localstorage(page, context)
+        if recovered and not _m().is_arena_auth_token_expired(recovered, skew_seconds=0):
+            return last_attempt_at
+    except Exception:
+        pass
+
+    try:
+        cfg_now = _m().get_config()
+    except Exception:
+        cfg_now = {}
+    cookie_store = cfg_now.get("browser_cookies") if isinstance(cfg_now, dict) else None
+    provisional_user_id = ""
+    if isinstance(cfg_now, dict):
+        provisional_user_id = str(cfg_now.get("provisional_user_id") or "").strip()
+    if (not provisional_user_id) and isinstance(cookie_store, dict):
+        provisional_user_id = str(cookie_store.get("provisional_user_id") or "").strip()
+    if not provisional_user_id:
+        provisional_user_id = str(uuid.uuid4())
+
+    # Try to force a fresh anonymous signup by rotating the provisional ID and clearing any stale auth.
+    try:
+        fresh_provisional = str(uuid.uuid4())
+        await _m()._set_provisional_user_id_in_browser(
+            page,
+            context,
+            provisional_user_id=fresh_provisional,
+        )
+        provisional_user_id = fresh_provisional
+    except Exception:
+        pass
+    try:
+        try:
+            page_url = str(getattr(page, "url", "") or "")
+        except Exception:
+            page_url = ""
+        clear_specs: list[dict] = []
+        for origin in _arena_origin_candidates(page_url):
+            clear_specs.append(
+                {
+                    "name": "arena-auth-prod-v1",
+                    "value": "",
+                    "url": origin,
+                    "path": "/",
+                    "expires": 1,
+                }
+            )
+        if clear_specs:
+            await context.add_cookies(clear_specs)
+    except Exception:
+        pass
+    with contextlib.suppress(Exception):
+        await page.goto(
+            "https://arena.ai/?mode=direct",
+            wait_until="domcontentloaded",
+            timeout=120000,
+        )
+    try:
+        for _ in range(30):
+            cur = await _camoufox_proxy_auth_cookie_value(page, context)
+            if cur and not _m().is_arena_auth_token_expired(cur, skew_seconds=0):
+                return last_attempt_at
+            with contextlib.suppress(Exception):
+                await _m().click_turnstile(page)
+            await asyncio.sleep(0.5)
+    except Exception:
+        pass
+
+    # Turnstile token minting:
+    # Avoid long-running `page.evaluate` promises (they can hang if the page reloads). Render once, then poll
+    # `turnstile.getResponse(widgetId)` from Python and click the widget if it becomes interactive.
+    render_turnstile_js = _RENDER_TURNSTILE_JS
+
+    poll_turnstile_js = """({ widgetId }) => {
+      const w = (window.wrappedJSObject || window);
+      try {
+        const tok = w.__LM_BRIDGE_TURNSTILE_TOKEN;
+        if (tok && String(tok).trim()) return String(tok);
+        if (!w.turnstile || typeof w.turnstile.getResponse !== 'function') return '';
+        return String(w.turnstile.getResponse(widgetId) || '');
+      } catch (e) {
+        return '';
+      }
+    }"""
+
+    cleanup_turnstile_js = """({ widgetId }) => {
+      const w = (window.wrappedJSObject || window);
+      try { if (w.turnstile && typeof w.turnstile.remove === 'function') w.turnstile.remove(widgetId); } catch (e) {}
+      try {
+        const el = w.document.getElementById('lm-bridge-turnstile');
+        if (el) el.remove();
+      } catch (e) {}
+      try { delete w.__LM_BRIDGE_TURNSTILE_WIDGET_ID; } catch (e) {}
+      try { delete w.__LM_BRIDGE_TURNSTILE_TOKEN; } catch (e) {}
+      return true;
+    }"""
+
+    token_value = ""
+    widget_id = None
+    stage = ""
+    err = ""
+    try:
+        mint_info = await asyncio.wait_for(
+            page.evaluate(render_turnstile_js, {"sitekey": _m().TURNSTILE_SITEKEY}),
+            timeout=30.0,
+        )
+    except Exception as e:
+        mint_info = {"ok": False, "stage": "evaluate_error", "error": str(e)}
+    if isinstance(mint_info, dict):
+        try:
+            widget_id = mint_info.get("widgetId")
+        except Exception:
+            widget_id = None
+        try:
+            stage = str(mint_info.get("stage") or "")
+        except Exception:
+            stage = ""
+        try:
+            err = str(mint_info.get("error") or "")
+        except Exception:
+            err = ""
+    if widget_id is None:
+        _m().debug_print(
+            f"⚠️ Camoufox proxy: Turnstile render failed (stage={stage} err={err[:120]})"
+        )
+        return last_attempt_at
+
+    started = _m().time.monotonic()
+    try:
+        while (_m().time.monotonic() - started) < 130.0:
+            try:
+                cur = await asyncio.wait_for(
+                    page.evaluate(poll_turnstile_js, {"widgetId": widget_id}),
+                    timeout=5.0,
+                )
+            except Exception:
+                cur = ""
+            token_value = str(cur or "").strip()
+            if token_value:
+                break
+            with contextlib.suppress(Exception):
+                await _m().click_turnstile(page)
+            await asyncio.sleep(1.0)
+    finally:
+        with contextlib.suppress(Exception):
+            await page.evaluate(cleanup_turnstile_js, {"widgetId": widget_id})
+
+    if not token_value:
+        _m().debug_print("⚠️ Camoufox proxy: Turnstile mint failed (timeout).")
+        return last_attempt_at
+
+    try:
+        if provisional_user_id:
+            _m().debug_print(
+                f"🦊 Camoufox proxy: provisional_user_id (trunc): {provisional_user_id[:8]}...{provisional_user_id[-4:]}"
+            )
+        resp = await _m()._camoufox_proxy_signup_anonymous_user(
+            page,
+            turnstile_token=token_value,
+            provisional_user_id=provisional_user_id,
+            recaptcha_sitekey=recaptcha_sitekey,
+            recaptcha_action="sign_up",
+        )
+    except Exception:
+        resp = None
+
+    status = 0
+    try:
+        status = int((resp or {}).get("status") or 0) if isinstance(resp, dict) else 0
+    except Exception:
+        status = 0
+    _m().debug_print(f"🦊 Camoufox proxy: /nextjs-api/sign-up status {status}")
+
+    # Some sign-up responses return the Supabase session JSON in the body instead of setting a cookie.
+    # When that happens, encode it into the `arena-auth-prod-v1` cookie format and inject it.
+    try:
+        body_text = str((resp or {}).get("body") or "") if isinstance(resp, dict) else ""
+    except Exception:
+        body_text = ""
+    if status >= 400 and body_text:
+        _m().debug_print(f"🦊 Camoufox proxy: /nextjs-api/sign-up body (trunc): {body_text[:200]}")
+    if status == 400 and "User already exists" in body_text:
+        with contextlib.suppress(Exception):
+            await _m()._maybe_inject_arena_auth_cookie_from_localstorage(page, context)
+    try:
+        derived_cookie = _m().maybe_build_arena_auth_cookie_from_signup_response_body(body_text)
+    except Exception:
+        derived_cookie = None
+    if derived_cookie:
+        try:
+            if not _m().is_arena_auth_token_expired(derived_cookie, skew_seconds=0):
+                await context.add_cookies(
+                    _arena_auth_cookie_specs(
+                        derived_cookie,
+                        page_url=str(getattr(page, "url", "") or ""),
+                    )
+                )
+                _m()._capture_ephemeral_arena_auth_token_from_cookies(
+                    [{"name": "arena-auth-prod-v1", "value": derived_cookie}]
+                )
+                _m().debug_print(
+                    "🦊 Camoufox proxy: injected arena-auth cookie from sign-up response body."
+                )
+        except Exception:
+            pass
+
+    # Wait for the cookie to appear
+    try:
+        wait_loops = 10
+        try:
+            if status == 400 and "User already exists" in str(body_text or ""):
+                # Existing provisional user IDs can lead to 400s from sign-up without immediately
+                # surfacing the auth cookie. Reload and poll longer to give the app time to restore
+                # the session cookie.
+                wait_loops = 40
+                with contextlib.suppress(Exception):
+                    await page.goto(
+                        "https://arena.ai/?mode=direct",
+                        wait_until="domcontentloaded",
+                        timeout=120000,
+                    )
+        except Exception:
+            pass
+        for _ in range(int(wait_loops)):
+            cur = str(await _camoufox_proxy_auth_cookie_value(page, context) or "").strip()
+            if not cur or _m().is_arena_auth_token_expired(cur, skew_seconds=0):
+                await asyncio.sleep(1.0)
+                continue
+            _m().debug_print(
+                "🦊 Camoufox proxy: acquired arena-auth-prod-v1 cookie (anonymous user)."
+            )
+            # Save to browser_cookies so plain HTTP requests can use it without browser transport
+            try:
+                cfg = _m().get_config()
+                if _m()._upsert_browser_session_into_config(
+                    cfg, [{"name": "arena-auth-prod-v1", "value": cur}]
+                ):
+                    _m().save_config(cfg)
+                    _m().debug_print(
+                        "🦊 Camoufox proxy: saved arena-auth to browser_cookies for HTTP fallback."
+                    )
+            except (OSError, json.JSONDecodeError) as e:
+                _m().debug_print(f"🦊 Camoufox proxy: failed to save arena-auth to config: {e}")
+            except Exception:
+                pass
+            break
+    except Exception:
+        pass
+    return last_attempt_at

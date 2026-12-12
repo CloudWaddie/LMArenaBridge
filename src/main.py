@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse, urlsplit
 
+import cloudscraper
 import httpx
 import requests
 import uvicorn
@@ -100,6 +101,18 @@ from .recaptcha import (
     get_recaptcha_v3_token,
     get_recaptcha_v3_token_with_chrome,
     refresh_recaptcha_token,
+)
+from .retry_budget import StreamRetryBudget
+from .stream_parse import (
+    ArenaStreamCollector,
+    StreamEvent,
+    aiter_with_keepalive,
+)
+from .stream_parse import (
+    extract_media_markdown as _extract_arena_media_markdown,
+)
+from .stream_parse import (
+    parse_citation_sources as _parse_arena_citation_sources,
 )
 from .tool_calling import (
     anthropic_to_openai_request,
@@ -198,6 +211,37 @@ ARENA_ORIGIN_HEADER = constants.ARENA_ORIGIN_HEADER
 ARENA_REFERER_HEADER = constants.ARENA_REFERER_HEADER
 SUPABASE_JWT_PATTERN = constants.SUPABASE_JWT_PATTERN
 CLOUDFLARE_CHALLENGE_TITLE = constants.CLOUDFLARE_CHALLENGE_TITLE
+
+
+def _cloudscraper_request(
+    url: str,
+    *,
+    http_method: str,
+    payload,
+    headers: dict,
+    proxies,
+):
+    """Perform one LMArena request through cloudscraper (runs in a worker thread)."""
+    scraper = cloudscraper.create_scraper()
+    if proxies and hasattr(scraper, "proxies"):
+        scraper.proxies.update(proxies)
+    if http_method == "PUT":
+        return scraper.put(url, json=payload, headers=headers, timeout=120)
+    return scraper.post(url, json=payload, headers=headers, timeout=120)
+
+
+async def _post_stream_stop(
+    session_id: str,
+    message_id: str,
+    headers: dict,
+    config: dict,
+) -> None:
+    """Ask Arena to stop an in-flight message. Scheduled detached once a stream is cancelled."""
+    async with httpx.AsyncClient(timeout=10.0, **get_httpx_proxy_kwargs(config)) as client:
+        await client.post(
+            f"https://arena.ai/nextjs-api/stream/stop/{session_id}/messages/{message_id}",
+            headers=headers,
+        )
 
 
 # Backoff functions
@@ -2311,63 +2355,6 @@ async def debug_stream(api_key: dict = Depends(rate_limit_api_key)):  # noqa: AR
     return StreamingResponse(_gen(), media_type="text/event-stream")
 
 
-def _parse_arena_citation_sources(data: str) -> list[dict]:
-    try:
-        delta = json.loads(data)
-        if not isinstance(delta, dict) or delta.get("toolCallId") != "citation-source":
-            return []
-        args_text = delta.get("argsTextDelta")
-        if not isinstance(args_text, str):
-            return []
-        args = json.loads(args_text)
-    except json.JSONDecodeError:
-        return []
-
-    source = args.get("source") if isinstance(args, dict) else None
-    if isinstance(source, dict):
-        return [source]
-    if isinstance(source, list):
-        return [item for item in source if isinstance(item, dict)]
-    return []
-
-
-def _extract_arena_media_markdown(line: str) -> str:
-    """Parse arena.ai `a2:` (data) and `ak:` (file) media stream lines into markdown."""
-    if line.startswith("a2:"):
-        try:
-            items = json.loads(line[3:])
-        except json.JSONDecodeError:
-            return ""
-        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
-            return ""
-        media_obj = items[0]
-        mime_type = str(media_obj.get("mimeType") or "")
-        if media_obj.get("type") == "video" or mime_type.startswith("video/"):
-            video_url = media_obj.get("url") or media_obj.get("image", "")
-            return f"![Generated Video]({video_url})" if video_url else ""
-        if media_obj.get("type") == "image":
-            image_url = media_obj.get("image", "")
-            if not image_url and isinstance(media_obj.get("data"), str) and media_obj["data"]:
-                image_url = f"data:{mime_type or 'image/png'};base64,{media_obj['data']}"
-            return f"![Generated Image]({image_url})" if image_url else ""
-        return ""
-
-    if line.startswith("ak:"):
-        try:
-            file_obj = json.loads(line[3:])
-        except json.JSONDecodeError:
-            return ""
-        if not isinstance(file_obj, dict):
-            return ""
-        mime_type = str(file_obj.get("mimeType") or "")
-        data = file_obj.get("data")
-        if mime_type.startswith("image") and isinstance(data, str) and data:
-            return f"![Generated Image](data:{mime_type or 'image/png'};base64,{data})"
-        return ""
-
-    return ""
-
-
 _INLINE_IMAGE_DATA_URI_RE = re.compile(r"(data:image/[^;,\s)]+;base64,)[A-Za-z0-9+/=]+")
 
 
@@ -2861,20 +2848,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
             for attempt in range(max_retries):
                 try:
-                    import cloudscraper as _cs
-
-                    _proxies = get_requests_proxies(config)
-
-                    def _cs_request():
-                        scraper = _cs.create_scraper()
-                        if _proxies and hasattr(scraper, "proxies"):
-                            scraper.proxies.update(_proxies)
-                        if http_method == "PUT":
-                            return scraper.put(url, json=payload, headers=headers, timeout=120)
-                        else:
-                            return scraper.post(url, json=payload, headers=headers, timeout=120)
-
-                    response = await asyncio.to_thread(_cs_request)
+                    response = await asyncio.to_thread(
+                        _cloudscraper_request,
+                        url,
+                        http_method=http_method,
+                        payload=payload,
+                        headers=dict(headers),
+                        proxies=get_requests_proxies(config),
+                    )
 
                     log_http_status(response.status_code, "LMArena API")
 
@@ -2940,7 +2921,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                 except requests.exceptions.HTTPError:
                     raise
-                except _cs.exceptions.CloudflareException:
+                except cloudscraper.exceptions.CloudflareException:
                     if attempt == max_retries - 1:
                         raise
 
@@ -3084,17 +3065,13 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             payload["recaptchaV3Token"] = new_token
                         headers = get_request_headers_with_token(current_token, recaptcha_token)
 
-                recaptcha_403_failures = 0
-                no_delta_failures = 0
+                retry_budget = StreamRetryBudget()
                 attempt = 0
                 recaptcha_403_consecutive = 0
                 recaptcha_403_last_transport: str | None = None
                 strict_token_prefill_attempted = False
                 disable_userscript_for_request = False
                 force_proxy_recaptcha_mint = False
-
-                retry_429_count = 0
-                retry_403_count = 0
 
                 max_retries = 3
                 current_retry_attempt = 0
@@ -3267,6 +3244,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                                 async def _try_browser_fetch(
                                     kind: str,
+                                    auth_token: str,
+                                    max_recaptcha_attempts: int,
                                 ) -> BrowserFetchStreamResponse | None:
                                     is_chrome = kind == "chrome"
                                     label = "Chrome" if is_chrome else "Camoufox"
@@ -3274,7 +3253,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         f"{'🌐' if is_chrome else '🦊'} Using {label} fetch transport for streaming..."
                                     )
                                     try:
-                                        auth_for_browser = str(current_token or "").strip()
+                                        auth_for_browser = str(auth_token or "").strip()
                                         cand = str(EPHEMERAL_ARENA_AUTH_TOKEN or "").strip()
                                         if cand:
                                             try:
@@ -3325,7 +3304,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 else {},
                                                 auth_token=auth_for_browser,
                                                 timeout_seconds=120,
-                                                max_recaptcha_attempts=browser_fetch_attempts,
+                                                max_recaptcha_attempts=max_recaptcha_attempts,
                                             ),
                                             timeout=outer_timeout,
                                         )
@@ -3343,7 +3322,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     if prefer_chrome_transport
                                     else ("camoufox", "chrome")
                                 ):
-                                    task = asyncio.create_task(_try_browser_fetch(kind))
+                                    task = asyncio.create_task(
+                                        _try_browser_fetch(
+                                            kind, current_token, browser_fetch_attempts
+                                        )
+                                    )
                                     async for ka in wait_for_task(task):
                                         yield ka
                                     try:
@@ -3691,8 +3674,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                                 # Check for retry-able errors before processing stream
                                 if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
-                                    retry_429_count += 1
-                                    if retry_429_count > 3:
+                                    if retry_budget.note_429():
                                         yield _sse_error(
                                             "Too Many Requests (429) from upstream. Retries exhausted.",
                                             "rate_limit_error",
@@ -3801,8 +3783,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     if response.status_code != HTTPStatus.FORBIDDEN:
                                         pass
                                     else:
-                                        retry_403_count += 1
-                                        if retry_403_count > 5:
+                                        if retry_budget.note_403():
                                             error_chunk = {
                                                 "error": {
                                                     "message": "Forbidden (403) from upstream. Retries exhausted.",
@@ -3843,18 +3824,19 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             # it with a fresh in-page token mint over switching to buffered browser
                                             # fetch fallbacks (which can stall SSE).
                                             force_proxy_recaptcha_mint = True
-                                            if is_recaptcha_failure:
-                                                recaptcha_403_failures += 1
-                                                if recaptcha_403_failures >= 5:
-                                                    debug_print(
-                                                        "❌ Too many reCAPTCHA failures in userscript proxy. Failing fast."
-                                                    )
-                                                    yield _sse_error(
-                                                        "Forbidden: reCAPTCHA validation failed repeatedly in userscript proxy.",
-                                                        "recaptcha_error",
-                                                        HTTPStatus.FORBIDDEN,
-                                                    )
-                                                    return
+                                            if (
+                                                is_recaptcha_failure
+                                                and retry_budget.note_recaptcha_failure()
+                                            ):
+                                                debug_print(
+                                                    "❌ Too many reCAPTCHA failures in userscript proxy. Failing fast."
+                                                )
+                                                yield _sse_error(
+                                                    "Forbidden: reCAPTCHA validation failed repeatedly in userscript proxy.",
+                                                    "recaptcha_error",
+                                                    HTTPStatus.FORBIDDEN,
+                                                )
+                                                return
 
                                             if isinstance(payload, dict):
                                                 payload["recaptchaV3Token"] = ""
@@ -3865,7 +3847,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             continue
 
                                         if is_recaptcha_failure:
-                                            recaptcha_403_failures += 1
+                                            retry_budget.note_recaptcha_failure()
                                             if recaptcha_403_last_transport == transport_used:
                                                 recaptcha_403_consecutive += 1
                                             else:
@@ -3950,130 +3932,41 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                                 # Wrapped iterator to yield keep-alives while waiting for upstream lines.
                                 # NOTE: Avoid asyncio.wait_for() here; cancelling __anext__ can break the iterator.
-                                async def _aiter_with_keepalive(it):
-                                    pending: asyncio.Task | None = asyncio.create_task(
-                                        it.__anext__()
-                                    )
-                                    try:
-                                        while True:
-                                            done, _ = await asyncio.wait({pending}, timeout=1.0)
-                                            if pending not in done:
-                                                yield None
-                                                continue
-                                            try:
-                                                item = pending.result()
-                                            except StopAsyncIteration:
-                                                break
-                                            pending = asyncio.create_task(it.__anext__())
-                                            yield item
-                                    finally:
-                                        if pending is not None and not pending.done():
-                                            pending.cancel()
-
-                                async for maybe_line in _aiter_with_keepalive(
+                                collector = ArenaStreamCollector(
+                                    tools_active=tools_active,
+                                    tool_mode=tool_mode,
+                                    tool_names=tool_names,
+                                )
+                                async for maybe_line in aiter_with_keepalive(
                                     response.aiter_lines().__aiter__()
                                 ):
                                     if maybe_line is None:
                                         yield ": keep-alive\n\n"
                                         continue
 
-                                    line = str(maybe_line).strip()
-                                    # Normalize possible SSE framing (e.g. `data: a0:"..."`).
-                                    if line.startswith("data:"):
-                                        line = line[5:].lstrip()
-                                    if not line:
-                                        continue
-
-                                    # Parse thinking/reasoning chunks: ag:"thinking text"
-                                    if line.startswith("ag:"):
-                                        try:
-                                            reasoning_chunk = json.loads(line[3:])
-                                            reasoning_text += reasoning_chunk
-                                            yield _sse_chunk({"reasoning_content": reasoning_chunk})
-                                        except json.JSONDecodeError:
-                                            continue
-
-                                    # Parse text chunks: a0:"Hello "
-                                    elif line.startswith("a0:"):
-                                        try:
-                                            text_chunk = json.loads(line[3:])
-                                            response_text += text_chunk
-                                            if not tools_active:
-                                                yield _sse_chunk({"content": text_chunk})
-                                        except json.JSONDecodeError:
-                                            continue
-
-                                    # Parse image/video generation: a2:[{...}] or ak:{data, mimeType}
-                                    elif line.startswith(("a2:", "ak:")):
-                                        media_text = _extract_arena_media_markdown(line)
-                                        if media_text:
-                                            response_text += media_text
-                                            if not tools_active:
-                                                yield _sse_chunk({"content": media_text})
-
-                                    # Parse citation-source tool-call deltas.
-                                    elif line.startswith("ac:"):
-                                        citations.extend(_parse_arena_citation_sources(line[3:]))
-
-                                    # Parse error messages
-                                    elif line.startswith("a3:"):
-                                        with suppress(json.JSONDecodeError):
-                                            print(f"  ❌ Error in stream: {json.loads(line[3:])}")
-
-                                    # Parse metadata for finish
-                                    elif line.startswith("ad:"):
-                                        try:
-                                            finish_reason = json.loads(line[3:]).get(
-                                                "finishReason", "stop"
+                                    for event in collector.feed(maybe_line):
+                                        if event.kind == StreamEvent.CONTENT:
+                                            yield _sse_chunk({"content": event.value})
+                                        elif event.kind == StreamEvent.REASONING:
+                                            yield _sse_chunk({"reasoning_content": event.value})
+                                        elif event.kind == StreamEvent.TOOL_CALLS:
+                                            yield _sse_chunk(
+                                                {
+                                                    "tool_calls": [
+                                                        {"index": i, **tc}
+                                                        for i, tc in enumerate(event.value)
+                                                    ]
+                                                }
                                             )
-                                            if tools_active:
-                                                rem_text, parsed_calls = parse_tool_calls_from_text(
-                                                    response_text,
-                                                    mode=tool_mode,
-                                                    allowed_names=tool_names,
-                                                )
-                                                if rem_text:
-                                                    yield _sse_chunk({"content": rem_text})
-                                                if parsed_calls:
-                                                    yield _sse_chunk(
-                                                        {
-                                                            "tool_calls": [
-                                                                {"index": i, **tc}
-                                                                for i, tc in enumerate(parsed_calls)
-                                                            ]
-                                                        }
-                                                    )
-                                                    finish_reason = "tool_calls"
-                                            yield _sse_chunk({}, finish_reason=finish_reason)
-                                        except json.JSONDecodeError:
-                                            continue
+                                        elif event.kind == StreamEvent.FINISH:
+                                            yield _sse_chunk({}, finish_reason=event.value)
 
-                                    # Support for standard OpenAI-style JSON chunks (some proxies or new LMArena endpoints)
-                                    elif line.startswith("{"):
-                                        try:
-                                            chunk_obj = json.loads(line)
-                                            if (
-                                                isinstance(chunk_obj.get("choices"), list)
-                                                and chunk_obj["choices"]
-                                            ):
-                                                delta = chunk_obj["choices"][0].get("delta", {})
-                                                if "reasoning_content" in delta:
-                                                    r_chunk = str(delta["reasoning_content"] or "")
-                                                    reasoning_text += r_chunk
-                                                    yield _sse_chunk({"reasoning_content": r_chunk})
-                                                if "content" in delta:
-                                                    c_chunk = str(delta["content"] or "")
-                                                    response_text += c_chunk
-                                                    if not tools_active:
-                                                        yield _sse_chunk({"content": c_chunk})
-                                        except Exception:
-                                            pass
-
-                                    else:
-                                        # Capture a small preview of unhandled upstream lines for troubleshooting.
-                                        if len(unhandled_preview) < 5:
-                                            unhandled_preview.append(line)
-                                        continue
+                                response_text = collector.text
+                                reasoning_text = collector.reasoning
+                                citations = collector.citations
+                                unhandled_preview = collector.unhandled_preview
+                                if collector.finish_reason is not None:
+                                    finish_reason = collector.finish_reason
 
                             # If we got no usable deltas, treat it as an upstream failure and retry.
                             if (
@@ -4125,25 +4018,25 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 )
                                 if upstream_hint:
                                     debug_print(f"   Upstream hint: {upstream_hint[:200]}")
-                                    if "recaptcha" in upstream_hint.lower():
-                                        recaptcha_403_failures += 1
-                                        if recaptcha_403_failures >= 5:
-                                            debug_print(
-                                                "❌ Too many reCAPTCHA failures (detected in body). Failing fast."
-                                            )
-                                            yield _sse_error(
-                                                f"Forbidden: reCAPTCHA validation failed. Upstream hint: {upstream_hint[:200]}",
-                                                "recaptcha_error",
-                                                HTTPStatus.FORBIDDEN,
-                                            )
-                                            return
+                                    if (
+                                        "recaptcha" in upstream_hint.lower()
+                                        and retry_budget.note_recaptcha_failure()
+                                    ):
+                                        debug_print(
+                                            "❌ Too many reCAPTCHA failures (detected in body). Failing fast."
+                                        )
+                                        yield _sse_error(
+                                            f"Forbidden: reCAPTCHA validation failed. Upstream hint: {upstream_hint[:200]}",
+                                            "recaptcha_error",
+                                            HTTPStatus.FORBIDDEN,
+                                        )
+                                        return
                                 elif unhandled_preview:
                                     debug_print(
                                         f"   Upstream preview: {unhandled_preview[0][:200]}"
                                     )
 
-                                no_delta_failures += 1
-                                if no_delta_failures >= 10:
+                                if retry_budget.note_no_delta():
                                     debug_print(
                                         "❌ Too many attempts with no content produced. Failing fast."
                                     )
@@ -4185,8 +4078,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             return
 
                                     if proxy_status == HTTPStatus.FORBIDDEN:
-                                        recaptcha_403_failures += 1
-                                        if recaptcha_403_failures >= 5:
+                                        if retry_budget.note_recaptcha_failure():
                                             debug_print(
                                                 "❌ Too many reCAPTCHA failures in userscript proxy. Failing fast."
                                             )
@@ -4345,20 +4237,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 _stop_headers["x-arena-web-deployment"] = _dep
                                 _stop_headers["x-deployment-id"] = _dep
                             if _stop_session and model_msg_id:
-
-                                async def _post_stop():
-                                    async with httpx.AsyncClient(
-                                        timeout=10.0, **get_httpx_proxy_kwargs(config)
-                                    ) as _stop_client:
-                                        await _stop_client.post(
-                                            f"https://arena.ai/nextjs-api/stream/stop/{_stop_session}/messages/{model_msg_id}",
-                                            headers=_stop_headers,
-                                        )
-
                                 # Detached: the stream's AnyIO scope is already being
                                 # cancelled, so an awaited (even shielded) request may
                                 # never leave the box.
-                                _stop_task = asyncio.ensure_future(_post_stop())
+                                _stop_task = asyncio.ensure_future(
+                                    _post_stream_stop(
+                                        _stop_session,
+                                        model_msg_id,
+                                        dict(_stop_headers),
+                                        config,
+                                    )
+                                )
                                 _stop_task.add_done_callback(lambda t: t.exception())
                         except Exception:
                             pass
@@ -4577,102 +4466,23 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
             # Process response in lmarena format
             # Format: ag:"thinking" for reasoning, a0:"text chunk" for content, ac:{...} for citations, ad:{...} for metadata
-            response_text = ""
-            reasoning_text = ""
-            citations = []
-            finish_reason = None
-            line_count = 0
-            text_chunks_found = 0
-            reasoning_chunks_found = 0
-            citation_chunks_found = 0
-            metadata_found = 0
-
-            debug_print("📊 Parsing response lines...")
-
+            collector = ArenaStreamCollector(tools_active=False)
             error_message = None
+            debug_print("📊 Parsing response lines...")
             for line in response_text_body.splitlines():
-                line_count += 1
-                line = line.strip()
-                if line.startswith("data: "):
-                    line = line[6:].strip()
-                if not line:
-                    continue
+                collector.feed(line)
 
-                # Parse thinking/reasoning chunks: ag:"thinking text"
-                if line.startswith("ag:"):
-                    chunk_data = line[3:]  # Remove "ag:" prefix
-                    reasoning_chunks_found += 1
-                    try:
-                        # Parse as JSON string (includes quotes)
-                        reasoning_chunk = json.loads(chunk_data)
-                        reasoning_text += reasoning_chunk
-                        if reasoning_chunks_found <= 3:  # Log first 3 reasoning chunks
-                            debug_print(
-                                f"  🧠 Reasoning chunk {reasoning_chunks_found}: {repr(reasoning_chunk[:50])}"
-                            )
-                    except json.JSONDecodeError as e:
-                        debug_print(
-                            f"  ⚠️ Failed to parse reasoning chunk on line {line_count}: {chunk_data[:100]} - {e}"
-                        )
-                        continue
-
-                # Parse text chunks: a0:"Hello "
-                elif line.startswith("a0:"):
-                    chunk_data = line[3:]  # Remove "a0:" prefix
-                    text_chunks_found += 1
-                    try:
-                        # Parse as JSON string (includes quotes)
-                        text_chunk = json.loads(chunk_data)
-                        response_text += text_chunk
-                        if text_chunks_found <= 3:  # Log first 3 chunks
-                            debug_print(f"  ✅ Chunk {text_chunks_found}: {repr(text_chunk[:50])}")
-                    except json.JSONDecodeError as e:
-                        debug_print(
-                            f"  ⚠️ Failed to parse text chunk on line {line_count}: {chunk_data[:100]} - {e}"
-                        )
-                        continue
-
-                # Parse image/video generation: a2:[{...}] or ak:{data, mimeType}
-                elif line.startswith(("a2:", "ak:")):
-                    media_text = _extract_arena_media_markdown(line)
-                    if media_text:
-                        response_text += media_text
-
-                # Parse citation-source tool-call deltas.
-                elif line.startswith("ac:"):
-                    sources = _parse_arena_citation_sources(line[3:])
-                    if sources:
-                        citation_chunks_found += 1
-                        citations.extend(sources)
-
-                # Parse error messages: a3:"An error occurred"
-                elif line.startswith("a3:"):
-                    error_data = line[3:]  # Remove "a3:" prefix
-                    try:
-                        error_message = json.loads(error_data)
-                        debug_print(f"  ❌ Error message received: {error_message}")
-                    except json.JSONDecodeError as e:
-                        debug_print(
-                            f"  ⚠️ Failed to parse error message on line {line_count}: {error_data[:100]} - {e}"
-                        )
-                        error_message = error_data
-
-                # Parse metadata: ad:{"finishReason":"stop"}
-                elif line.startswith("ad:"):
-                    metadata_data = line[3:]  # Remove "ad:" prefix
-                    metadata_found += 1
-                    try:
-                        metadata = json.loads(metadata_data)
-                        finish_reason = metadata.get("finishReason")
-                        debug_print(f"  📋 Metadata found: finishReason={finish_reason}")
-                    except json.JSONDecodeError as e:
-                        debug_print(
-                            f"  ⚠️ Failed to parse metadata on line {line_count}: {metadata_data[:100]} - {e}"
-                        )
-                        continue
-                # Log the first few lines that don't match the expected format.
-                elif line.strip() and line_count <= 5:
-                    debug_print(f"  ❓ Unexpected line format {line_count}: {line[:100]}")
+            response_text = collector.text
+            reasoning_text = collector.reasoning
+            citations = collector.citations
+            finish_reason = collector.finish_reason
+            if collector.errors:
+                error_message = collector.errors[-1]
+            line_count = collector.lines_seen
+            text_chunks_found = collector.text_chunks
+            reasoning_chunks_found = collector.reasoning_chunks
+            citation_chunks_found = collector.citation_chunks
+            metadata_found = collector.metadata_entries
 
             debug_print("\n📊 Parsing Summary:")
             debug_print(f"  - Total lines: {line_count}")

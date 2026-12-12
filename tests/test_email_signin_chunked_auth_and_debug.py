@@ -105,8 +105,8 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
             fake_resp = _make_response_with_set_cookies(status_code, body, [])
 
             class FakeScraper:
-                def post(self, *args, **kwargs):
-                    return fake_resp
+                def post(self, *args, _resp=fake_resp, **kwargs):
+                    return _resp
 
             with patch.object(cloudscraper, "create_scraper", return_value=FakeScraper()):
                 got = await self.main.sign_in_arena_email_via_http("u@example.com", "pw", {})

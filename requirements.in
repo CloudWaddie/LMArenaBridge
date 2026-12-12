@@ -1,0 +1,10 @@
+# Direct runtime dependencies. Regenerate the pinned lock with:
+#   uv pip compile requirements.in --universal -o requirements.txt
+fastapi
+uvicorn[standard]
+camoufox
+playwright
+httpx[socks]
+cloudscraper
+requests[socks]
+python-multipart

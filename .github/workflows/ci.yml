@@ -38,8 +38,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest pytest-asyncio pytest-cov socksio
+          pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Run tests
         run: python -m pytest tests/ --cov=src --cov-report=term-missing --cov-report=xml
@@ -65,7 +64,7 @@ jobs:
           cache: pip
 
       - name: Install linters
-        run: pip install ruff
+        run: pip install -r requirements-dev.txt
 
       - name: Ruff
         run: ruff check src/ tests/
@@ -85,8 +84,8 @@ jobs:
           python-version: '3.12'
           cache: pip
 
-      - name: Install bandit
-        run: pip install bandit
+      - name: Install linters
+        run: pip install -r requirements-dev.txt
 
       - name: Bandit
         run: bandit -r src/ -ll

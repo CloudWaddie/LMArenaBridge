@@ -1,0 +1,7 @@
+# Test and lint tooling. Regenerate with:
+#   uv pip compile requirements-dev.in --universal -o requirements-dev.txt
+pytest
+pytest-asyncio
+pytest-cov
+ruff
+bandit

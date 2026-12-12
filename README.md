@@ -44,8 +44,15 @@ Manage Arena credentials, chunked auth cookies, API keys, proxy routing, battle-
 ### Install & Run
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt   # pinned, hashed lockfile
 python -m src.main
+```
+
+Runtime dependencies are declared in `requirements.in` and pinned into `requirements.txt`; test and lint tooling lives in `requirements-dev.in` / `requirements-dev.txt`. The locks are resolved in universal mode so the platform and Python-version markers (`uvloop` off Windows, `pyobjc` only on macOS, and so on) survive and the same file installs on Windows, macOS and Linux across Python 3.10–3.12. After changing either `.in` file, regenerate its lock:
+
+```bash
+uv pip compile requirements.in --universal -o requirements.txt
+uv pip compile requirements-dev.in --universal -o requirements-dev.txt
 ```
 
 The server listens on **`http://localhost:5102`** by default (configurable in `src/constants.py`).

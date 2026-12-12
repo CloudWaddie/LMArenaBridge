@@ -102,6 +102,17 @@ from .recaptcha import (
     get_recaptcha_v3_token_with_chrome,
     refresh_recaptcha_token,
 )
+from .stream_parse import (
+    ArenaStreamCollector,
+    StreamEvent,
+    aiter_with_keepalive,
+)
+from .stream_parse import (
+    extract_media_markdown as _extract_arena_media_markdown,
+)
+from .stream_parse import (
+    parse_citation_sources as _parse_arena_citation_sources,
+)
 from .tool_calling import (
     anthropic_to_openai_request,
     build_prompt_from_messages,
@@ -2343,63 +2354,6 @@ async def debug_stream(api_key: dict = Depends(rate_limit_api_key)):  # noqa: AR
     return StreamingResponse(_gen(), media_type="text/event-stream")
 
 
-def _parse_arena_citation_sources(data: str) -> list[dict]:
-    try:
-        delta = json.loads(data)
-        if not isinstance(delta, dict) or delta.get("toolCallId") != "citation-source":
-            return []
-        args_text = delta.get("argsTextDelta")
-        if not isinstance(args_text, str):
-            return []
-        args = json.loads(args_text)
-    except json.JSONDecodeError:
-        return []
-
-    source = args.get("source") if isinstance(args, dict) else None
-    if isinstance(source, dict):
-        return [source]
-    if isinstance(source, list):
-        return [item for item in source if isinstance(item, dict)]
-    return []
-
-
-def _extract_arena_media_markdown(line: str) -> str:
-    """Parse arena.ai `a2:` (data) and `ak:` (file) media stream lines into markdown."""
-    if line.startswith("a2:"):
-        try:
-            items = json.loads(line[3:])
-        except json.JSONDecodeError:
-            return ""
-        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
-            return ""
-        media_obj = items[0]
-        mime_type = str(media_obj.get("mimeType") or "")
-        if media_obj.get("type") == "video" or mime_type.startswith("video/"):
-            video_url = media_obj.get("url") or media_obj.get("image", "")
-            return f"![Generated Video]({video_url})" if video_url else ""
-        if media_obj.get("type") == "image":
-            image_url = media_obj.get("image", "")
-            if not image_url and isinstance(media_obj.get("data"), str) and media_obj["data"]:
-                image_url = f"data:{mime_type or 'image/png'};base64,{media_obj['data']}"
-            return f"![Generated Image]({image_url})" if image_url else ""
-        return ""
-
-    if line.startswith("ak:"):
-        try:
-            file_obj = json.loads(line[3:])
-        except json.JSONDecodeError:
-            return ""
-        if not isinstance(file_obj, dict):
-            return ""
-        mime_type = str(file_obj.get("mimeType") or "")
-        data = file_obj.get("data")
-        if mime_type.startswith("image") and isinstance(data, str) and data:
-            return f"![Generated Image](data:{mime_type or 'image/png'};base64,{data})"
-        return ""
-
-    return ""
-
-
 _INLINE_IMAGE_DATA_URI_RE = re.compile(r"(data:image/[^;,\s)]+;base64,)[A-Za-z0-9+/=]+")
 
 
@@ -3982,130 +3936,41 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                                 # Wrapped iterator to yield keep-alives while waiting for upstream lines.
                                 # NOTE: Avoid asyncio.wait_for() here; cancelling __anext__ can break the iterator.
-                                async def _aiter_with_keepalive(it):
-                                    pending: asyncio.Task | None = asyncio.create_task(
-                                        it.__anext__()
-                                    )
-                                    try:
-                                        while True:
-                                            done, _ = await asyncio.wait({pending}, timeout=1.0)
-                                            if pending not in done:
-                                                yield None
-                                                continue
-                                            try:
-                                                item = pending.result()
-                                            except StopAsyncIteration:
-                                                break
-                                            pending = asyncio.create_task(it.__anext__())
-                                            yield item
-                                    finally:
-                                        if pending is not None and not pending.done():
-                                            pending.cancel()
-
-                                async for maybe_line in _aiter_with_keepalive(
+                                collector = ArenaStreamCollector(
+                                    tools_active=tools_active,
+                                    tool_mode=tool_mode,
+                                    tool_names=tool_names,
+                                )
+                                async for maybe_line in aiter_with_keepalive(
                                     response.aiter_lines().__aiter__()
                                 ):
                                     if maybe_line is None:
                                         yield ": keep-alive\n\n"
                                         continue
 
-                                    line = str(maybe_line).strip()
-                                    # Normalize possible SSE framing (e.g. `data: a0:"..."`).
-                                    if line.startswith("data:"):
-                                        line = line[5:].lstrip()
-                                    if not line:
-                                        continue
-
-                                    # Parse thinking/reasoning chunks: ag:"thinking text"
-                                    if line.startswith("ag:"):
-                                        try:
-                                            reasoning_chunk = json.loads(line[3:])
-                                            reasoning_text += reasoning_chunk
-                                            yield _sse_chunk({"reasoning_content": reasoning_chunk})
-                                        except json.JSONDecodeError:
-                                            continue
-
-                                    # Parse text chunks: a0:"Hello "
-                                    elif line.startswith("a0:"):
-                                        try:
-                                            text_chunk = json.loads(line[3:])
-                                            response_text += text_chunk
-                                            if not tools_active:
-                                                yield _sse_chunk({"content": text_chunk})
-                                        except json.JSONDecodeError:
-                                            continue
-
-                                    # Parse image/video generation: a2:[{...}] or ak:{data, mimeType}
-                                    elif line.startswith(("a2:", "ak:")):
-                                        media_text = _extract_arena_media_markdown(line)
-                                        if media_text:
-                                            response_text += media_text
-                                            if not tools_active:
-                                                yield _sse_chunk({"content": media_text})
-
-                                    # Parse citation-source tool-call deltas.
-                                    elif line.startswith("ac:"):
-                                        citations.extend(_parse_arena_citation_sources(line[3:]))
-
-                                    # Parse error messages
-                                    elif line.startswith("a3:"):
-                                        with suppress(json.JSONDecodeError):
-                                            print(f"  ❌ Error in stream: {json.loads(line[3:])}")
-
-                                    # Parse metadata for finish
-                                    elif line.startswith("ad:"):
-                                        try:
-                                            finish_reason = json.loads(line[3:]).get(
-                                                "finishReason", "stop"
+                                    for event in collector.feed(maybe_line):
+                                        if event.kind == StreamEvent.CONTENT:
+                                            yield _sse_chunk({"content": event.value})
+                                        elif event.kind == StreamEvent.REASONING:
+                                            yield _sse_chunk({"reasoning_content": event.value})
+                                        elif event.kind == StreamEvent.TOOL_CALLS:
+                                            yield _sse_chunk(
+                                                {
+                                                    "tool_calls": [
+                                                        {"index": i, **tc}
+                                                        for i, tc in enumerate(event.value)
+                                                    ]
+                                                }
                                             )
-                                            if tools_active:
-                                                rem_text, parsed_calls = parse_tool_calls_from_text(
-                                                    response_text,
-                                                    mode=tool_mode,
-                                                    allowed_names=tool_names,
-                                                )
-                                                if rem_text:
-                                                    yield _sse_chunk({"content": rem_text})
-                                                if parsed_calls:
-                                                    yield _sse_chunk(
-                                                        {
-                                                            "tool_calls": [
-                                                                {"index": i, **tc}
-                                                                for i, tc in enumerate(parsed_calls)
-                                                            ]
-                                                        }
-                                                    )
-                                                    finish_reason = "tool_calls"
-                                            yield _sse_chunk({}, finish_reason=finish_reason)
-                                        except json.JSONDecodeError:
-                                            continue
+                                        elif event.kind == StreamEvent.FINISH:
+                                            yield _sse_chunk({}, finish_reason=event.value)
 
-                                    # Support for standard OpenAI-style JSON chunks (some proxies or new LMArena endpoints)
-                                    elif line.startswith("{"):
-                                        try:
-                                            chunk_obj = json.loads(line)
-                                            if (
-                                                isinstance(chunk_obj.get("choices"), list)
-                                                and chunk_obj["choices"]
-                                            ):
-                                                delta = chunk_obj["choices"][0].get("delta", {})
-                                                if "reasoning_content" in delta:
-                                                    r_chunk = str(delta["reasoning_content"] or "")
-                                                    reasoning_text += r_chunk
-                                                    yield _sse_chunk({"reasoning_content": r_chunk})
-                                                if "content" in delta:
-                                                    c_chunk = str(delta["content"] or "")
-                                                    response_text += c_chunk
-                                                    if not tools_active:
-                                                        yield _sse_chunk({"content": c_chunk})
-                                        except Exception:
-                                            pass
-
-                                    else:
-                                        # Capture a small preview of unhandled upstream lines for troubleshooting.
-                                        if len(unhandled_preview) < 5:
-                                            unhandled_preview.append(line)
-                                        continue
+                                response_text = collector.text
+                                reasoning_text = collector.reasoning
+                                citations = collector.citations
+                                unhandled_preview = collector.unhandled_preview
+                                if collector.finish_reason is not None:
+                                    finish_reason = collector.finish_reason
 
                             # If we got no usable deltas, treat it as an upstream failure and retry.
                             if (

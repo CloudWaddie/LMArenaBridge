@@ -1742,6 +1742,43 @@ async def fetch_via_proxy_queue(
     return None
 
 
+async def wait_userscript_proxy_recovery(
+    response,
+    job,
+    done_event,
+    *,
+    grace_seconds: float,
+    max_wait_seconds: float,
+    keepalive_interval: float = 0.5,
+):
+    """Wait for a userscript-proxy job to finish its in-page reCAPTCHA retries.
+
+    The proxy reports 403 while it is still minting tokens in the page and can flip the
+    response to 200 without a new job, so abandoning it early and queueing another job
+    just wastes a pickup slot. Yields once per keep-alive tick so the caller can emit
+    SSE comments while it waits.
+    """
+    started = _m().time.monotonic()
+    warned_extended = False
+    while (_m().time.monotonic() - started) < float(max_wait_seconds):
+        if getattr(response, "status_code", 0) != HTTPStatus.FORBIDDEN:
+            return
+        try:
+            if done_event is not None and done_event.is_set():
+                return
+        except Exception:
+            return
+        if isinstance(job, dict) and job.get("error"):
+            return
+        if (not warned_extended) and (_m().time.monotonic() - started) >= float(grace_seconds):
+            warned_extended = True
+            _m().debug_print(
+                "\u23f3 Still 403 after grace window; waiting for proxy job completion..."
+            )
+        yield None
+        await asyncio.sleep(keepalive_interval)
+
+
 async def push_proxy_chunk(jid, d) -> None:
     _touch_userscript_poll()
 

@@ -144,6 +144,7 @@ from .transport import (
     fetch_lmarena_stream_via_userscript_proxy,
     fetch_via_proxy_queue,
     push_proxy_chunk,
+    wait_userscript_proxy_recovery,
 )
 from .upstream_status import detect_recaptcha_failure, is_redirect, redirect_location
 from .vision_solver import (
@@ -3741,35 +3742,18 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             debug_print(
                                                 f"⏳ Userscript proxy reported 403. Waiting up to {int(max_wait_seconds)}s for in-page retry..."
                                             )
-                                            started = time.monotonic()
-                                            warned_extended = False
-                                            while (time.monotonic() - started) < float(
-                                                max_wait_seconds
+                                            async for _ in wait_userscript_proxy_recovery(
+                                                response,
+                                                proxy_job,
+                                                proxy_done_event,
+                                                grace_seconds=grace_seconds,
+                                                max_wait_seconds=max_wait_seconds,
                                             ):
-                                                if response.status_code != HTTPStatus.FORBIDDEN:
-                                                    debug_print(
-                                                        f"✅ Userscript proxy recovered from 403 (status: {response.status_code})."
-                                                    )
-                                                    break
-                                                if proxy_done_event.is_set():
-                                                    break
-                                                # If the proxy job already has an error, don't wait the full window.
-                                                try:
-                                                    if isinstance(
-                                                        proxy_job, dict
-                                                    ) and proxy_job.get("error"):
-                                                        break
-                                                except Exception:
-                                                    pass
-                                                if (not warned_extended) and (
-                                                    time.monotonic() - started
-                                                ) >= float(grace_seconds):
-                                                    warned_extended = True
-                                                    debug_print(
-                                                        "⏳ Still 403 after grace window; waiting for proxy job completion..."
-                                                    )
                                                 yield ": keep-alive\n\n"
-                                                await asyncio.sleep(0.5)
+                                            if response.status_code != HTTPStatus.FORBIDDEN:
+                                                debug_print(
+                                                    f"✅ Userscript proxy recovered from 403 (status: {response.status_code})."
+                                                )
 
                                     # If the userscript proxy recovered (status changed after in-page retries),
                                     # proceed to normal stream parsing below.

@@ -64,8 +64,10 @@ curl http://localhost:5102/api/v1/chat/completions \
   }'
 ```
 
+Every API request must carry one of the configured keys, as either `Authorization: Bearer <api-key>` or `x-api-key: <api-key>` (the latter is what the Anthropic SDK sends to `/api/v1/messages`). Calls without a valid key are rejected with `401`. When `api_keys` is empty — a fresh install that has not created any yet — the bridge serves requests anonymously.
+
 > [!CAUTION]
-> Change the default dashboard `password` (`admin`) in `config.json` before exposing the bridge beyond `localhost`. `config.json` stores live credentials and is gitignored — **never commit it**.
+> Change the default dashboard `password` (`admin`) in `config.json` before exposing the bridge beyond `localhost`. `config.json` stores live credentials and is gitignored — **never commit it**. It is written with `0600` permissions, and the server logs a warning at startup if the default password is still set while bound to a non-loopback address.
 
 ---
 

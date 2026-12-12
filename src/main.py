@@ -11,6 +11,7 @@ import base64
 import mimetypes
 import ipaddress
 import hashlib
+import hmac
 import math
 from collections import defaultdict
 from contextlib import asynccontextmanager, AsyncExitStack
@@ -21,7 +22,7 @@ from urllib.parse import urlsplit, urlparse, parse_qs
 
 import uvicorn
 from camoufox.async_api import AsyncCamoufox
-from fastapi import FastAPI, HTTPException, Depends, status, Form, Request, Response
+from fastapi import FastAPI, HTTPException, Depends, status, Form, Header, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
@@ -1015,8 +1016,13 @@ def save_config(config, *, preserve_auth_tokens: bool = True):
         # Persist in-memory stats to the config dict before saving
         config["usage_stats"] = dict(model_usage_stats)
         tmp_path = f"{CONFIG_FILE}.tmp"
+        # config.json holds live Arena session cookies and the dashboard password.
         with open(tmp_path, "w") as f:
             json.dump(config, f, indent=4)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
         os.replace(tmp_path, CONFIG_FILE)
     except Exception as e:
         debug_print(f"❌ Error saving config: {e}")
@@ -1053,23 +1059,48 @@ async def get_current_session(request: Request):
 
 # --- API Key Authentication & Rate Limiting ---
 
-async def rate_limit_api_key(key: str = Depends(API_KEY_HEADER)):
+def _find_api_key(api_keys: list, presented: str) -> Optional[dict]:
+    """Return the configured key matching `presented`, comparing in constant time."""
+    presented_bytes = presented.encode("utf-8")
+    match = None
+    for candidate in api_keys:
+        if not isinstance(candidate, dict):
+            continue
+        stored = str(candidate.get("key") or "")
+        if not stored:
+            continue
+        if hmac.compare_digest(stored.encode("utf-8"), presented_bytes) and match is None:
+            match = candidate
+    return match
+
+
+async def rate_limit_api_key(
+    key: Optional[str] = Depends(API_KEY_HEADER),
+    anthropic_key: Optional[str] = Header(default=None, alias="x-api-key"),
+):
     config = get_config()
     api_keys = config.get("api_keys", [])
-
-    api_key_str = None
-    if key and key.startswith("Bearer "):
-        api_key_str = key[7:].strip()
 
     # If no API keys configured, allow anonymous access (optional auth)
     if not api_keys:
         return {"key": "anonymous", "name": "Anonymous", "rpm": 9999}
 
-    # If keys are configured but none provided, use first available key
-    if not api_key_str:
-        api_key_str = api_keys[0]["key"]
+    api_key_str = ""
+    if key and key.startswith("Bearer "):
+        api_key_str = key[7:].strip()
+    # Anthropic's SDK sends `x-api-key` instead of `Authorization: Bearer`.
+    if not api_key_str and anthropic_key:
+        api_key_str = anthropic_key.strip()
 
-    key_data = next((k for k in api_keys if k["key"] == api_key_str), None)
+    # Keys are configured, so a call without one is anonymous and unauthenticated.
+    if not api_key_str:
+        raise HTTPException(
+            status_code=401,
+            detail="Missing API Key.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    key_data = _find_api_key(api_keys, api_key_str)
     if not key_data:
         raise HTTPException(status_code=401, detail="Invalid API Key.")
 
@@ -1396,6 +1427,20 @@ async def periodic_refresh_task():
             # Continue the loop even if there's an error
             continue
 
+def _warn_on_default_dashboard_password(config: dict) -> None:
+    """Warn when the dashboard is reachable off-host with the shipped default password."""
+    password = str(config.get("password") or "")
+    if password != "admin":
+        return
+    bind_host = os.environ.get("HOST", "localhost").strip().lower()
+    if bind_host in ("localhost", "127.0.0.1", "::1"):
+        return
+    safe_print(
+        f"⚠️  Dashboard password is still the default 'admin' while bound to {bind_host}. "
+        "Set a real password in config.json or via the /dashboard before exposing this host."
+    )
+
+
 async def startup_event():
     # Prevent unit tests (TestClient/ASGITransport) from clobbering the user's real config.json
     # and running slow browser/network startup routines.
@@ -1418,6 +1463,7 @@ async def startup_event():
         save_models(get_models())
         # Load usage stats from config
         load_usage_stats()
+        _warn_on_default_dashboard_password(config)
         
         # 1. First, get initial data (cookies, models, etc.)
         # We await this so we have the cookie BEFORE trying reCAPTCHA

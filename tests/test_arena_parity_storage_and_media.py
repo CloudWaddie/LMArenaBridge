@@ -1,8 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from src import constants
-from src import main
+from src import constants, main
 from src import state as _state_module
 from tests._stream_test_utils import BaseBridgeTest, FakeStreamContext, FakeStreamResponse
 
@@ -47,7 +46,10 @@ class TestArenaParityStorageAndMedia(BaseBridgeTest):
                 if url.endswith("/api/storage/generate-upload-url"):
                     return _FakeHttpxResponse(
                         200,
-                        {"uploadUrl": "https://r2.example.invalid/upload", "key": "/uploads/abc.png"},
+                        {
+                            "uploadUrl": "https://r2.example.invalid/upload",
+                            "key": "/uploads/abc.png",
+                        },
                     )
                 if url.endswith("/api/storage/get-signed-url"):
                     return _FakeHttpxResponse(
@@ -60,11 +62,19 @@ class TestArenaParityStorageAndMedia(BaseBridgeTest):
                 calls.append(("PUT", url, headers, content))
                 return _FakeHttpxResponse(200)
 
-        with patch.object(main, "get_request_headers", return_value={"Cookie": "arena-auth-prod-v1=tok"}), \
-             patch.object(main.httpx, "AsyncClient", _FakeAsyncClient):
-            result = await main.upload_image_to_lmarena(b"\x89PNG\r\n\x1a\n", "image/png", "sample.png")
+        with (
+            patch.object(
+                main, "get_request_headers", return_value={"Cookie": "arena-auth-prod-v1=tok"}
+            ),
+            patch.object(main.httpx, "AsyncClient", _FakeAsyncClient),
+        ):
+            result = await main.upload_image_to_lmarena(
+                b"\x89PNG\r\n\x1a\n", "image/png", "sample.png"
+            )
 
-        self.assertEqual(result, ("/uploads/abc.png", "https://r2.example.invalid/download/abc.png"))
+        self.assertEqual(
+            result, ("/uploads/abc.png", "https://r2.example.invalid/download/abc.png")
+        )
         self.assertEqual(len(calls), 3)
         self.assertEqual(calls[0][0], "POST")
         self.assertEqual(calls[0][1], "https://arena.ai/api/storage/generate-upload-url")
@@ -77,15 +87,21 @@ class TestArenaParityStorageAndMedia(BaseBridgeTest):
 
     def test_extract_arena_media_markdown_variants(self):
         self.assertEqual(
-            main._extract_arena_media_markdown('a2:[{"type":"image","image":"https://img.example/a.png"}]'),
+            main._extract_arena_media_markdown(
+                'a2:[{"type":"image","image":"https://img.example/a.png"}]'
+            ),
             "![Generated Image](https://img.example/a.png)",
         )
         self.assertEqual(
-            main._extract_arena_media_markdown('a2:[{"type":"image","data":"AAAA","mimeType":"image/webp"}]'),
+            main._extract_arena_media_markdown(
+                'a2:[{"type":"image","data":"AAAA","mimeType":"image/webp"}]'
+            ),
             "![Generated Image](data:image/webp;base64,AAAA)",
         )
         self.assertEqual(
-            main._extract_arena_media_markdown('a2:[{"type":"video","url":"https://vid.example/v.mp4"}]'),
+            main._extract_arena_media_markdown(
+                'a2:[{"type":"video","url":"https://vid.example/v.mp4"}]'
+            ),
             "![Generated Video](https://vid.example/v.mp4)",
         )
         self.assertEqual(
@@ -102,20 +118,30 @@ class TestArenaParityStorageAndMedia(BaseBridgeTest):
             status_code=200,
             text='ak:{"data":"iVBORw0KGgo=","mimeType":"image/png"}\nad:{"finishReason":"stop"}\n',
         )
-        models = [{
-            "publicName": "test-image-model",
-            "id": "img-1",
-            "organization": "test-org",
-            "capabilities": {"outputCapabilities": {"image": True}},
-        }]
+        models = [
+            {
+                "publicName": "test-image-model",
+                "id": "img-1",
+                "organization": "test-org",
+                "capabilities": {"outputCapabilities": {"image": True}},
+            }
+        ]
 
-        with patch.object(self.main, "get_models", return_value=models), \
-             patch.object(self.main, "refresh_recaptcha_token", unittest.mock.AsyncMock(return_value="rc-tok")), \
-             patch.object(main.httpx.AsyncClient, "stream", return_value=FakeStreamContext(fake_resp)), \
-             patch("cloudscraper.create_scraper") as create_scraper:
+        with (
+            patch.object(self.main, "get_models", return_value=models),
+            patch.object(
+                self.main, "refresh_recaptcha_token", unittest.mock.AsyncMock(return_value="rc-tok")
+            ),
+            patch.object(
+                main.httpx.AsyncClient, "stream", return_value=FakeStreamContext(fake_resp)
+            ),
+            patch("cloudscraper.create_scraper") as create_scraper,
+        ):
             create_scraper.return_value.post.return_value = fake_resp
             transport = main.httpx.ASGITransport(app=self.main.app, raise_app_exceptions=False)
-            async with main.httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            async with main.httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
                 resp = await client.post(
                     "/api/v1/chat/completions",
                     headers={"Authorization": "Bearer test-key"},

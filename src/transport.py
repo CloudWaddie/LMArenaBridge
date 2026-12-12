@@ -10,16 +10,17 @@ on main.X remain effective.
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import re
 import uuid
 from pathlib import Path
-from typing import Optional
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import HTTPException, Request
+
 from . import constants as _constants
 
 HTTPStatus = _constants.HTTPStatus
@@ -165,10 +166,8 @@ async def _clear_arena_auth_cookies(context) -> None:
     """Remove all existing arena-auth-prod-v1 and numbered chunk cookies before replacing."""
     clear_fn = getattr(context, "clear_cookies", None)
     if callable(clear_fn):
-        try:
+        with contextlib.suppress(TypeError):
             await clear_fn(name=_ARENA_AUTH_COOKIE_RE)
-        except TypeError:
-            pass
 
 
 def _build_desired_arena_cookies(
@@ -182,10 +181,18 @@ def _build_desired_arena_cookies(
         else {}
     )
     cookie_definitions = [
-        (str(config.get("cf_clearance") or cookie_map.get("cf_clearance") or "").strip(), "cf_clearance"),
+        (
+            str(config.get("cf_clearance") or cookie_map.get("cf_clearance") or "").strip(),
+            "cf_clearance",
+        ),
         (str(config.get("cf_bm") or cookie_map.get("__cf_bm") or "").strip(), "__cf_bm"),
         (str(config.get("cfuvid") or cookie_map.get("_cfuvid") or "").strip(), "_cfuvid"),
-        (str(config.get("provisional_user_id") or cookie_map.get("provisional_user_id") or "").strip(), "provisional_user_id"),
+        (
+            str(
+                config.get("provisional_user_id") or cookie_map.get("provisional_user_id") or ""
+            ).strip(),
+            "provisional_user_id",
+        ),
     ]
     if include_grecaptcha:
         cookie_definitions.append((str(cookie_map.get("_GRECAPTCHA") or "").strip(), "_GRECAPTCHA"))
@@ -201,7 +208,9 @@ def _build_desired_arena_cookies(
             chunks = [auth_token[i : i + 3180] for i in range(0, len(auth_token), 3180)]
             for origin in _arena_origin_candidates(None):
                 for idx, chunk in enumerate(chunks):
-                    desired_cookies.append({"name": f"arena-auth-prod-v1.{idx}", "value": chunk, "url": origin})
+                    desired_cookies.append(
+                        {"name": f"arena-auth-prod-v1.{idx}", "value": chunk, "url": origin}
+                    )
         else:
             desired_cookies.extend(_arena_auth_cookie_specs(auth_token))
     return desired_cookies
@@ -220,7 +229,7 @@ async def _run_in_page_streaming_fetch(
     mint_v3,
     mint_v2,
     label: str,
-    fixed_429_sleep: Optional[float] = None,
+    fixed_429_sleep: float | None = None,
     on_recaptcha_retry=None,
 ) -> "BrowserFetchStreamResponse":
     """Execute in-page streaming fetch with meta detection, 429 backoff, and reCAPTCHA v2/vision retry."""
@@ -310,10 +319,8 @@ async def _run_in_page_streaming_fetch(
 
         status_code = int(result.get("status") or 0)
         if status_code >= 400 and not result.get("text"):
-            try:
+            with contextlib.suppress(Exception):
                 await asyncio.wait_for(asyncio.shield(fetch_task), timeout=3.0)
-            except Exception:
-                pass
             err_lines: list[str] = []
             while not lines_queue.empty():
                 err_lines.append(str(lines_queue.get_nowait()))
@@ -324,7 +331,11 @@ async def _run_in_page_streaming_fetch(
             if fixed_429_sleep is not None:
                 sleep_seconds = fixed_429_sleep
             else:
-                headers_map = result.get("headers") if isinstance(result, dict) and isinstance(result.get("headers"), dict) else {}
+                headers_map = (
+                    result.get("headers")
+                    if isinstance(result, dict) and isinstance(result.get("headers"), dict)
+                    else {}
+                )
                 retry_after = headers_map.get("retry-after") or headers_map.get("Retry-After")
                 sleep_seconds = _m().get_rate_limit_sleep_seconds(
                     str(retry_after) if retry_after is not None else None, attempt
@@ -347,15 +358,11 @@ async def _run_in_page_streaming_fetch(
 
                 def _on_fetch_task_done(task: "asyncio.Task") -> None:
                     _m()._consume_background_task_exception(task)
-                    try:
+                    with contextlib.suppress(Exception):
                         done_event.set()
-                    except Exception:
-                        pass
 
-                try:
+                with contextlib.suppress(Exception):
                     fetch_task.add_done_callback(_on_fetch_task_done)
-                except Exception:
-                    pass
 
                 return BrowserFetchStreamResponse(
                     status_code=status_code,
@@ -381,9 +388,11 @@ async def _run_in_page_streaming_fetch(
                     await asyncio.sleep(0.5)
                     continue
                 try:
-                    from .vision_solver import solve_recaptcha_v2_challenge, VisionSolverConfig
+                    from .vision_solver import VisionSolverConfig, solve_recaptcha_v2_challenge
 
-                    _m().debug_print(f"🤖 {label} fetch: invisible v2 mint failed, trying AI vision solver...")
+                    _m().debug_print(
+                        f"🤖 {label} fetch: invisible v2 mint failed, trying AI vision solver..."
+                    )
                     v2_vision_token = await solve_recaptcha_v2_challenge(
                         website_key=_m().RECAPTCHA_V2_SITEKEY,
                         website_url="https://arena.ai/",
@@ -413,6 +422,7 @@ async def _run_in_page_streaming_fetch(
 def _m():
     """Late import of main module so tests can patch main.X and it is reflected here."""
     from . import main
+
     return main
 
 
@@ -420,12 +430,12 @@ class BrowserFetchStreamResponse:
     def __init__(
         self,
         status_code: int,
-        headers: Optional[dict],
+        headers: dict | None,
         text: str = "",
         method: str = "POST",
         url: str = "",
-        lines_queue: Optional[asyncio.Queue] = None,
-        done_event: Optional[asyncio.Event] = None,
+        lines_queue: asyncio.Queue | None = None,
+        done_event: asyncio.Event | None = None,
     ):
         self.status_code = int(status_code or 0)
         self.headers = headers or {}
@@ -447,7 +457,7 @@ class BrowserFetchStreamResponse:
     @property
     def text(self) -> str:
         if self._lines_queue is not None and not self._text:
-            # This is a bit dangerous in a property because it's sync, 
+            # This is a bit dangerous in a property because it's sync,
             # but BrowserFetchStreamResponse is used in contexts where .text is expected.
             # However, in this codebase, we mostly use await aread() or aiter_lines().
             # Let's make it safe by NOT buffering here, but informing that it might be empty
@@ -464,7 +474,7 @@ class BrowserFetchStreamResponse:
                 try:
                     # Brief timeout to check done_event occasionally
                     line = await asyncio.wait_for(self._lines_queue.get(), timeout=1.0)
-                    if line is None: # Sentinel for EOF
+                    if line is None:  # Sentinel for EOF
                         break
                     yield line
                 except asyncio.TimeoutError:
@@ -488,13 +498,15 @@ class BrowserFetchStreamResponse:
     def raise_for_status(self) -> None:
         if self.status_code == 0 or self.status_code >= 400:
             request = httpx.Request(self._method, self._url or "https://arena.ai/")
-            response = httpx.Response(self.status_code or 502, request=request, content=self._text.encode("utf-8"))
-            raise httpx.HTTPStatusError(f"HTTP {self.status_code}", request=request, response=response)
+            response = httpx.Response(
+                self.status_code or 502, request=request, content=self._text.encode("utf-8")
+            )
+            raise httpx.HTTPStatusError(
+                f"HTTP {self.status_code}", request=request, response=response
+            )
 
 
-
-
-def _touch_userscript_poll(now: Optional[float] = None) -> None:
+def _touch_userscript_poll(now: float | None = None) -> None:
     """
     Update userscript-proxy "last seen" timestamps.
 
@@ -513,7 +525,7 @@ def _get_userscript_proxy_queue() -> asyncio.Queue:
     return _m()._USERSCRIPT_PROXY_QUEUE
 
 
-def _userscript_proxy_is_active(config: Optional[dict] = None) -> bool:
+def _userscript_proxy_is_active(config: dict | None = None) -> bool:
     cfg = config or _m().get_config()
     poll_timeout = 25
     try:
@@ -523,7 +535,10 @@ def _userscript_proxy_is_active(config: Optional[dict] = None) -> bool:
     active_window = max(10, min(poll_timeout + 10, 90))
     # Back-compat: some callers/tests still update the legacy `_m().last_userscript_poll` timestamp.
     try:
-        last = max(float(_m().USERSCRIPT_PROXY_LAST_POLL_AT or 0.0), float(_m().last_userscript_poll or 0.0))
+        last = max(
+            float(_m().USERSCRIPT_PROXY_LAST_POLL_AT or 0.0),
+            float(_m().last_userscript_poll or 0.0),
+        )
     except Exception:
         last = float(_m().USERSCRIPT_PROXY_LAST_POLL_AT or 0.0)
     try:
@@ -543,7 +558,7 @@ def _userscript_proxy_check_secret(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Invalid userscript proxy secret")
 
 
-def _cleanup_userscript_proxy_jobs(config: Optional[dict] = None) -> None:
+def _cleanup_userscript_proxy_jobs(config: dict | None = None) -> None:
     cfg = config or _m().get_config()
     ttl_seconds = 90
     try:
@@ -564,13 +579,16 @@ def _cleanup_userscript_proxy_jobs(config: Optional[dict] = None) -> None:
                 picked_up = bool(picked_up_event.is_set())
         except Exception:
             picked_up = False
-        if done and (now - created_at) > ttl_seconds:
-            expired.append(job_id)
-        # If a job was never picked up, expire it even if not marked done (stuck/abandoned queue entries).
-        elif (not done) and (not picked_up) and (now - created_at) > ttl_seconds:
-            expired.append(job_id)
-        # Safety: even if picked up, expire if it's been in-flight for too long (e.g. browser crash).
-        elif (not done) and picked_up and (now - created_at) > (ttl_seconds * 5):
+        if (
+            done
+            and (now - created_at) > ttl_seconds
+            or (not done)
+            and (not picked_up)
+            and (now - created_at) > ttl_seconds
+            or (not done)
+            and picked_up
+            and (now - created_at) > (ttl_seconds * 5)
+        ):
             expired.append(job_id)
     for job_id in expired:
         _m()._USERSCRIPT_PROXY_JOBS.pop(job_id, None)
@@ -587,7 +605,9 @@ def _mark_userscript_proxy_inactive() -> None:
     _m().last_userscript_poll = 0.0
 
 
-async def _finalize_userscript_proxy_job(job_id: str, *, error: Optional[str] = None, remove: bool = False) -> None:
+async def _finalize_userscript_proxy_job(
+    job_id: str, *, error: str | None = None, remove: bool = False
+) -> None:
     """
     Finalize a userscript-proxy job without touching proxy "last seen" timestamps.
 
@@ -624,10 +644,8 @@ async def _finalize_userscript_proxy_job(job_id: str, *, error: Optional[str] = 
         try:
             q.put_nowait(None)
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 await q.put(None)
-            except Exception:
-                pass
 
     if remove:
         _m()._USERSCRIPT_PROXY_JOBS.pop(jid, None)
@@ -696,13 +714,11 @@ class UserscriptProxyStreamResponse:
                 should_wait_status = False
 
         if should_wait_status:
-            try:
+            with contextlib.suppress(Exception):
                 await asyncio.wait_for(
                     status_event.wait(),
                     timeout=min(15.0, float(max(1, self._timeout_seconds))),
                 )
-            except Exception:
-                pass
         self._method = str(job.get("method") or "POST")
         self._url = str(job.get("url") or self._url)
         status = job.get("status_code")
@@ -774,8 +790,12 @@ class UserscriptProxyStreamResponse:
         job = _m()._USERSCRIPT_PROXY_JOBS.get(self.job_id)
         if isinstance(job, dict) and job.get("error"):
             request = httpx.Request(self._method, self._url)
-            response = httpx.Response(503, request=request, content=str(job.get("error")).encode("utf-8"))
-            raise httpx.HTTPStatusError("Userscript proxy error", request=request, response=response)
+            response = httpx.Response(
+                503, request=request, content=str(job.get("error")).encode("utf-8")
+            )
+            raise httpx.HTTPStatusError(
+                "Userscript proxy error", request=request, response=response
+            )
         status = int(self.status_code or 0)
         if status == 0 or status >= 400:
             request = httpx.Request(self._method, self._url)
@@ -793,7 +813,7 @@ _ARENA_HOST_TO_ORIGIN = {
 }
 
 
-def _detect_arena_origin(url: Optional[str] = None) -> str:
+def _detect_arena_origin(url: str | None = None) -> str:
     """
     Return the canonical origin (https://lmarena.ai or https://arena.ai) for a URL-like string.
 
@@ -816,14 +836,14 @@ def _detect_arena_origin(url: Optional[str] = None) -> str:
     return _ARENA_HOST_TO_ORIGIN.get(host, _ARENA_ORIGIN)
 
 
-def _arena_origin_candidates(url: Optional[str] = None) -> list[str]:
+def _arena_origin_candidates(url: str | None = None) -> list[str]:
     """Return `[primary, secondary]` origins, preferring the detected origin but always including both."""
     primary = _detect_arena_origin(url)
     secondary = _LMARENA_ORIGIN if primary == _ARENA_ORIGIN else _ARENA_ORIGIN
     return [primary, secondary]
 
 
-def _arena_auth_cookie_specs(token: str, *, page_url: Optional[str] = None) -> list[dict]:
+def _arena_auth_cookie_specs(token: str, *, page_url: str | None = None) -> list[dict]:
     """
     Build host-only `arena-auth-prod-v1` cookie specs for both arena.ai and lmarena.ai.
 
@@ -838,7 +858,9 @@ def _arena_auth_cookie_specs(token: str, *, page_url: Optional[str] = None) -> l
     return specs
 
 
-def _provisional_user_id_cookie_specs(provisional_user_id: str, *, page_url: Optional[str] = None) -> list[dict]:
+def _provisional_user_id_cookie_specs(
+    provisional_user_id: str, *, page_url: str | None = None
+) -> list[dict]:
     """
     Build `provisional_user_id` cookie specs for both origins.
 
@@ -857,7 +879,7 @@ def _provisional_user_id_cookie_specs(provisional_user_id: str, *, page_url: Opt
     return specs
 
 
-async def _get_arena_context_cookies(context, *, page_url: Optional[str] = None) -> list[dict]:
+async def _get_arena_context_cookies(context, *, page_url: str | None = None) -> list[dict]:
     """
     Fetch cookies for both arena.ai and lmarena.ai from a Playwright/Camoufox browser context.
     """
@@ -870,7 +892,7 @@ async def _get_arena_context_cookies(context, *, page_url: Optional[str] = None)
                 all_raw.extend(chunk)
         except Exception:
             pass
-    
+
     seen: set[tuple[str, str, str]] = set()
     merged: list[dict] = []
     for c in all_raw:
@@ -915,7 +937,7 @@ async def fetch_lmarena_stream_via_userscript_proxy(
     payload: dict,
     timeout_seconds: int = 120,
     auth_token: str = "",
-) -> Optional[UserscriptProxyStreamResponse]:
+) -> UserscriptProxyStreamResponse | None:
     config = _m().get_config()
     _cleanup_userscript_proxy_jobs(config)
 
@@ -980,9 +1002,9 @@ async def fetch_lmarena_stream_via_chrome(
     payload: dict,
     auth_token: str,
     timeout_seconds: int = 120,
-    headless: bool = False, # Default to Headful for better reliability
+    headless: bool = False,  # Default to Headful for better reliability
     max_recaptcha_attempts: int = 3,
-) -> Optional[BrowserFetchStreamResponse]:
+) -> BrowserFetchStreamResponse | None:
     """
     Fallback transport: perform the stream request via in-browser fetch (Chrome/Edge via Playwright).
     This tends to align cookies/UA/TLS with what LMArena expects and can reduce reCAPTCHA flakiness.
@@ -1037,12 +1059,10 @@ async def fetch_lmarena_stream_via_chrome(
         )
         try:
             # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.
-            try:
+            with contextlib.suppress(Exception):
                 await context.add_init_script(
                     "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                 )
-            except Exception:
-                pass
 
             if desired_cookies:
                 try:
@@ -1093,21 +1113,23 @@ async def fetch_lmarena_stream_via_chrome(
                 marker="LMArenaBridge Chrome Fetch",
                 headless=bool(headless),
             )
-            await page.goto("https://arena.ai/?mode=direct", wait_until="domcontentloaded", timeout=120000)
+            await page.goto(
+                "https://arena.ai/?mode=direct", wait_until="domcontentloaded", timeout=120000
+            )
 
             # Best-effort: if we land on a Cloudflare challenge page, try clicking Turnstile before minting tokens.
             try:
-                for i in range(10): # Up to 30 seconds
+                for i in range(10):  # Up to 30 seconds
                     title = await page.title()
                     if "Just a moment" not in title:
                         break
-                    _m().debug_print(f"  ⏳ Waiting for Cloudflare challenge in Chrome... (attempt {i+1}/10)")
+                    _m().debug_print(
+                        f"  ⏳ Waiting for Cloudflare challenge in Chrome... (attempt {i + 1}/10)"
+                    )
                     await _m().click_turnstile(page)
                     await asyncio.sleep(3)
-                try:
+                with contextlib.suppress(Exception):
                     await page.wait_for_load_state("domcontentloaded", timeout=15000)
-                except Exception:
-                    pass
             except Exception:
                 pass
 
@@ -1120,13 +1142,15 @@ async def fetch_lmarena_stream_via_chrome(
                 await page.mouse.move(200, 300)
                 await asyncio.sleep(0.5)
                 await page.mouse.wheel(0, 300)
-                await asyncio.sleep(2) # Reduced "Human" pause for faster response
+                await asyncio.sleep(2)  # Reduced "Human" pause for faster response
             except Exception:
                 pass
 
             # Persist updated cookies/UA from this browser context (helps keep auth + cf cookies fresh).
             try:
-                fresh_cookies = await _get_arena_context_cookies(context, page_url=str(getattr(page, "url", "") or ""))
+                fresh_cookies = await _get_arena_context_cookies(
+                    context, page_url=str(getattr(page, "url", "") or "")
+                )
                 _m()._capture_ephemeral_arena_auth_token_from_cookies(fresh_cookies)
                 try:
                     ua_now = await page.evaluate("() => navigator.userAgent")
@@ -1136,12 +1160,14 @@ async def fetch_lmarena_stream_via_chrome(
                 # Apply to the current on-disk config: `config` was loaded before browser I/O and
                 # may predate dashboard edits (credentials, proxy) made while we awaited.
                 disk_cfg = _m().get_config()
-                if _m()._upsert_browser_session_into_config(disk_cfg, fresh_cookies, user_agent=ua_now):
+                if _m()._upsert_browser_session_into_config(
+                    disk_cfg, fresh_cookies, user_agent=ua_now
+                ):
                     _m().save_config(disk_cfg)
             except Exception:
                 pass
 
-            async def _mint_recaptcha_v3_token() -> Optional[str]:
+            async def _mint_recaptcha_v3_token() -> str | None:
                 await page.wait_for_function(
                     "window.grecaptcha && ("
                     "(window.grecaptcha.enterprise && typeof window.grecaptcha.enterprise.execute === 'function') || "
@@ -1165,7 +1191,7 @@ async def fetch_lmarena_stream_via_chrome(
                     return token
                 return None
 
-            async def _mint_recaptcha_v2_token() -> Optional[str]:
+            async def _mint_recaptcha_v2_token() -> str | None:
                 """
                 Best-effort: try to obtain a reCAPTCHA Enterprise v2 token (checkbox/invisible).
                 LMArena falls back to v2 when v3 scoring is rejected.
@@ -1213,10 +1239,8 @@ async def fetch_lmarena_stream_via_chrome(
                 return None
 
             async def _chrome_recaptcha_retry(attempt: int) -> None:
-                try:
+                with contextlib.suppress(Exception):
                     await _m().click_turnstile(page)
-                except Exception:
-                    pass
                 try:
                     await page.mouse.move(120 + (attempt * 10), 120 + (attempt * 10))
                     await page.mouse.wheel(0, 250)
@@ -1252,18 +1276,22 @@ async def fetch_lmarena_stream_via_camoufox(
     auth_token: str,
     timeout_seconds: int = 120,
     max_recaptcha_attempts: int = 3,
-) -> Optional[BrowserFetchStreamResponse]:
+) -> BrowserFetchStreamResponse | None:
     """
     Fallback transport: fetch via Camoufox (Firefox) in-page fetch.
     Uses 'window.wrappedJSObject' for reCAPTCHA access when Chrome is blocked.
     """
     _m().debug_print("🦊 Attempting Camoufox fetch transport...")
-    
+
     config = _m().get_config()
     recaptcha_sitekey, recaptcha_action = _m().get_recaptcha_settings(config)
-    
+
     if not auth_token:
-        auth_token = config.get("browser_cookies", {}).get("arena-auth-prod-v1") or _m().EPHEMERAL_ARENA_AUTH_TOKEN or ""
+        auth_token = (
+            config.get("browser_cookies", {}).get("arena-auth-prod-v1")
+            or _m().EPHEMERAL_ARENA_AUTH_TOKEN
+            or ""
+        )
     desired_cookies = _build_desired_arena_cookies(config, auth_token)
     user_agent = _m().normalize_user_agent_value(config.get("user_agent"))
 
@@ -1293,17 +1321,13 @@ async def fetch_lmarena_stream_via_camoufox(
         ) as browser:
             context = await browser.new_context(user_agent=user_agent or None)
             # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.
-            try:
+            with contextlib.suppress(Exception):
                 await context.add_init_script(
                     "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                 )
-            except Exception:
-                pass
             if desired_cookies:
-                try:
+                with contextlib.suppress(Exception):
                     await context.add_cookies(desired_cookies)
-                except Exception:
-                    pass
 
             page = await context.new_page()
             await _m()._maybe_apply_camoufox_window_mode(
@@ -1313,15 +1337,17 @@ async def fetch_lmarena_stream_via_camoufox(
                 marker="LMArenaBridge Camoufox Fetch",
                 headless=headless,
             )
-              
-            _m().debug_print(f" 🦊 Navigating to arena.ai...")
-            try:
+
+            _m().debug_print(" 🦊 Navigating to arena.ai...")
+            with contextlib.suppress(Exception):
                 await asyncio.wait_for(
-                    page.goto("https://arena.ai/?mode=direct", wait_until="domcontentloaded", timeout=60000),
+                    page.goto(
+                        "https://arena.ai/?mode=direct",
+                        wait_until="domcontentloaded",
+                        timeout=60000,
+                    ),
                     timeout=70.0,
                 )
-            except Exception:
-                pass
 
             # Try to handle Cloudflare Turnstile if present
             try:
@@ -1333,31 +1359,33 @@ async def fetch_lmarena_stream_via_camoufox(
                     await asyncio.sleep(2)
             except Exception:
                 pass
-            
+
             # Check for existing auth cookie
             current_cookie = ""
             try:
-                existing = await _get_arena_context_cookies(context, page_url=str(getattr(page, "url", "") or ""))
+                existing = await _get_arena_context_cookies(
+                    context, page_url=str(getattr(page, "url", "") or "")
+                )
                 for c in existing or []:
                     if str(c.get("name") or "") == "arena-auth-prod-v1":
                         current_cookie = str(c.get("value") or "").strip()
                         break
             except Exception as e:
                 _m().debug_print(f"⚠️ Error checking for existing auth cookie: {e}")
-            
+
             needs_signup = not current_cookie
-            
+
             if not auth_token and needs_signup:
                 _m().debug_print(" 🦊 No auth cookie, attempting anonymous signup...")
                 provisional_user_id = str(config.get("provisional_user_id") or "").strip()
                 if not provisional_user_id:
                     provisional_user_id = str(uuid.uuid4())
-                
+
                 turnstile_token = ""
                 widget_id = None
                 _m().debug_print(" 🦊 Rendering Turnstile widget...")
                 render_turnstile_js = _RENDER_TURNSTILE_JS
-                
+
                 poll_turnstile_js = """({ widgetId }) => {
                   const w = (window.wrappedJSObject || window);
                   try {
@@ -1369,7 +1397,7 @@ async def fetch_lmarena_stream_via_camoufox(
                     return '';
                   }
                 }"""
-                
+
                 try:
                     mint_info = await asyncio.wait_for(
                         page.evaluate(render_turnstile_js, {"sitekey": _m().TURNSTILE_SITEKEY}),
@@ -1377,12 +1405,14 @@ async def fetch_lmarena_stream_via_camoufox(
                     )
                 except Exception as e:
                     mint_info = {"ok": False, "stage": "evaluate_error", "error": str(e)}
-                
-                _m().debug_print(f" 🦊 Turnstile render result: ok={mint_info.get('ok')}, stage={mint_info.get('stage')}")
-                
+
+                _m().debug_print(
+                    f" 🦊 Turnstile render result: ok={mint_info.get('ok')}, stage={mint_info.get('stage')}"
+                )
+
                 if mint_info and mint_info.get("widgetId"):
                     widget_id = mint_info.get("widgetId")
-                    _m().debug_print(f" 🦊 Clicking Turnstile widget to trigger challenge...")
+                    _m().debug_print(" 🦊 Clicking Turnstile widget to trigger challenge...")
                     try:
                         await _m().click_turnstile(page)
                         await asyncio.sleep(2)
@@ -1402,9 +1432,9 @@ async def fetch_lmarena_stream_via_camoufox(
                         if turnstile_token:
                             break
                         await asyncio.sleep(1.0)
-                
+
                 if turnstile_token:
-                    _m().debug_print(f" 🦊 Got Turnstile token, calling signup...")
+                    _m().debug_print(" 🦊 Got Turnstile token, calling signup...")
                     try:
                         resp = await _m()._camoufox_proxy_signup_anonymous_user(
                             page,
@@ -1417,19 +1447,27 @@ async def fetch_lmarena_stream_via_camoufox(
                             _m().debug_print(f" 🦊 Signup response status: {resp.get('status')}")
                             body_text = str(resp.get("body", ""))
                             if body_text:
-                                derived = _m().maybe_build_arena_auth_cookie_from_signup_response_body(body_text)
-                                if derived and not _m().is_arena_auth_token_expired(derived, skew_seconds=0):
+                                derived = (
+                                    _m().maybe_build_arena_auth_cookie_from_signup_response_body(
+                                        body_text
+                                    )
+                                )
+                                if derived and not _m().is_arena_auth_token_expired(
+                                    derived, skew_seconds=0
+                                ):
                                     auth_token = derived
                                     desired_cookies.extend(_arena_auth_cookie_specs(auth_token))
-                                    _m().debug_print(f" 🦊 Got auth token from signup!")
+                                    _m().debug_print(" 🦊 Got auth token from signup!")
                     except Exception as e:
                         _m().debug_print(f" ⚠️ Signup failed: {e}")
                 else:
                     _m().debug_print(" ⚠️ Turnstile token mint failed")
-            
+
             # Persist cookies
             try:
-                fresh_cookies = await _get_arena_context_cookies(context, page_url=str(getattr(page, "url", "") or ""))
+                fresh_cookies = await _get_arena_context_cookies(
+                    context, page_url=str(getattr(page, "url", "") or "")
+                )
                 _m()._capture_ephemeral_arena_auth_token_from_cookies(fresh_cookies)
                 try:
                     ua_now = await page.evaluate("() => navigator.userAgent")
@@ -1439,12 +1477,14 @@ async def fetch_lmarena_stream_via_camoufox(
                 # Apply to the current on-disk config: `config` was loaded before browser I/O and
                 # may predate dashboard edits (credentials, proxy) made while we awaited.
                 disk_cfg = _m().get_config()
-                if _m()._upsert_browser_session_into_config(disk_cfg, fresh_cookies, user_agent=ua_now):
+                if _m()._upsert_browser_session_into_config(
+                    disk_cfg, fresh_cookies, user_agent=ua_now
+                ):
                     _m().save_config(disk_cfg)
             except Exception:
                 pass
 
-            async def _mint_recaptcha_v3_token() -> Optional[str]:
+            async def _mint_recaptcha_v3_token() -> str | None:
                 # Wait for grecaptcha using wrappedJSObject
                 await page.wait_for_function(
                     "() => { const w = window.wrappedJSObject || window; return !!(w.grecaptcha && ((w.grecaptcha.enterprise && typeof w.grecaptcha.enterprise.execute === 'function') || typeof w.grecaptcha.execute === 'function')); }",
@@ -1453,7 +1493,9 @@ async def fetch_lmarena_stream_via_camoufox(
 
                 # SIDE-CHANNEL MINTING:
                 # 1. Setup result variable
-                await _m().safe_page_evaluate(page, "() => { (window.wrappedJSObject || window).__token_result = 'PENDING'; }")
+                await _m().safe_page_evaluate(
+                    page, "() => { (window.wrappedJSObject || window).__token_result = 'PENDING'; }"
+                )
 
                 # 2. Trigger execution (fire and forget from Python's perspective)
                 trigger_script = f"""() => {{
@@ -1496,19 +1538,23 @@ async def fetch_lmarena_stream_via_camoufox(
                 await _m().safe_page_evaluate(page, trigger_script)
 
                 # 3. Poll for result
-                for _ in range(40): # 20 seconds max (0.5s interval)
-                    val = await _m().safe_page_evaluate(page, "() => (window.wrappedJSObject || window).__token_result")
-                    if val != 'PENDING':
-                        if isinstance(val, str) and (val.startswith('ERROR') or val.startswith('SYNC_ERROR')):
+                for _ in range(40):  # 20 seconds max (0.5s interval)
+                    val = await _m().safe_page_evaluate(
+                        page, "() => (window.wrappedJSObject || window).__token_result"
+                    )
+                    if val != "PENDING":
+                        if isinstance(val, str) and (
+                            val.startswith("ERROR") or val.startswith("SYNC_ERROR")
+                        ):
                             _m().debug_print(f"  ⚠️ Camoufox token mint error: {val}")
                             return None
                         return val
                     await asyncio.sleep(0.5)
-                
+
                 _m().debug_print("  ⚠️ Camoufox token mint timed out.")
                 return None
 
-            async def _mint_recaptcha_v2_token() -> Optional[str]:
+            async def _mint_recaptcha_v2_token() -> str | None:
                 """
                 Best-effort: try to obtain a reCAPTCHA Enterprise v2 token (checkbox/invisible).
                 """
@@ -1577,7 +1623,7 @@ async def fetch_via_proxy_queue(
     timeout_seconds: int = 120,
     streaming: bool = False,
     auth_token: str = "",
-) -> Optional[object]:
+) -> object | None:
     """
     Fallback transport: delegates the request to a connected Userscript via the Task Queue.
     """
@@ -1614,13 +1660,15 @@ async def fetch_via_proxy_queue(
     pending_tasks[task_id] = future
 
     # Add to queue
-    task_queue.append({
-        "id": task_id,
-        "url": url,
-        "method": http_method,
-        "body": json.dumps(payload) if payload else ""
-    })
-    
+    task_queue.append(
+        {
+            "id": task_id,
+            "url": url,
+            "method": http_method,
+            "body": json.dumps(payload) if payload else "",
+        }
+    )
+
     _m().debug_print(f"📫 Added task {task_id} to Proxy Queue. Waiting for Userscript...")
 
     try:
@@ -1630,28 +1678,28 @@ async def fetch_via_proxy_queue(
         # But wait, the userscript sends chunks via POST.
         # We need a way to feed those chunks into a generator.
         # For this MVP, let's assume the userscript sends the FULL response or we handle it via a shared buffer.
-        
+
         # ACTUALLY: The `BrowserFetchStreamResponse` expects a full text or an iterator.
         # If we want true streaming via proxy, we need a Queue, not a Future.
-        
+
         # Let's upgrade `proxy_pending_tasks` to hold an asyncio.Queue for this task_id
-        # But `proxy_pending_tasks` type definition above was Future. 
+        # But `proxy_pending_tasks` type definition above was Future.
         # For this step, let's implement a simple non-streaming wait (or buffered stream) to keep it KISS as requested.
-        # If the userscript sends chunks, we can accumulate them? 
+        # If the userscript sends chunks, we can accumulate them?
         # No, "stream: True" needs real-time chunks.
-        
+
         # Revised approach for `fetch_via_proxy_queue`:
         # We will wait for the userscript to signal "start" or provide content.
         # Since `BrowserFetchStreamResponse` is designed to wrap a completed text OR an async iterator,
         # let's make it wrap an async iterator that pulls from a Queue.
-        
+
         # We'll need to change `proxy_pending_tasks` value type to `asyncio.Queue` dynamically.
         # But the endpoint `post_proxy_result` expects to set_result on a Future.
-        
+
         # Let's stick to the Future for the *initial connection* / *first byte*.
         result = await asyncio.wait_for(future, timeout=timeout_seconds)
-        
-        # If result contains "chunk", it's a stream part. 
+
+        # If result contains "chunk", it's a stream part.
         # This simple implementation assumes the userscript might send the full text for now OR we accept that
         # we only support non-streaming or buffered-streaming via this simple Future mechanism for the MVP.
         #
@@ -1659,39 +1707,40 @@ async def fetch_via_proxy_queue(
         # We would need a dedicated WebSocket or a polling mechanism for the *response* too.
         # Given "minimal code changes", let's assume the Userscript gathers the response and sends it back.
         # This might delay the "first token" but ensures reliability.
-        
+
         if isinstance(result, dict):
             if "error" in result:
                 _m().debug_print(f"❌ Proxy Task Error: {result['error']}")
                 return None
-            
+
             text = result.get("text", "")
             # If the userscript sent "chunk", we might have missed subsequent chunks if we only waited for one Future.
-            # So for this MVP, the userscript should buffer and send the full text, 
+            # So for this MVP, the userscript should buffer and send the full text,
             # OR we need a more complex "Queue" based mechanism.
-            
+
             # Let's return a response with the text we got.
             return BrowserFetchStreamResponse(
                 status_code=result.get("status", 200),
                 headers=result.get("headers", {}),
                 text=text,
                 method=http_method,
-                url=url
+                url=url,
             )
-            
+
     except asyncio.TimeoutError:
         _m().debug_print(f"❌ Proxy Task {task_id} timed out. Is the Userscript running?")
         if task_id in pending_tasks:
             del pending_tasks[task_id]
-        if task_id in [t['id'] for t in task_queue]:
+        if task_id in [t["id"] for t in task_queue]:
             # Remove from queue if not picked up
-            task_queue[:] = [t for t in task_queue if t['id'] != task_id]
+            task_queue[:] = [t for t in task_queue if t["id"] != task_id]
         return None
     except Exception as e:
         _m().debug_print(f"❌ Proxy Task Exception: {e}")
         return None
 
     return None
+
 
 async def push_proxy_chunk(jid, d) -> None:
     _touch_userscript_poll()
@@ -1720,7 +1769,9 @@ async def push_proxy_chunk(jid, d) -> None:
                 status_event.set()
             if not job.get("_proxy_status_logged"):
                 job["_proxy_status_logged"] = True
-                _m().debug_print(f"🦊 Camoufox proxy job {job_id[:8]} upstream status: {int(status)}")
+                _m().debug_print(
+                    f"🦊 Camoufox proxy job {job_id[:8]} upstream status: {int(status)}"
+                )
         headers = d.get("headers")
         if isinstance(headers, dict):
             job["headers"] = headers
@@ -1794,13 +1845,13 @@ async def camoufox_proxy_worker():
     proxy_recaptcha_action = _m().RECAPTCHA_ACTION
     last_signup_attempt_at: float = 0.0
     launched_proxy_url = ""
-    
+
     queue = _get_userscript_proxy_queue()
 
     while True:
         try:
             _touch_userscript_poll()
-            
+
             # --- 1. HEALTH CHECK & LAUNCH ---
             needs_launch = False
             if browser is None or context is None or page is None:
@@ -1815,7 +1866,9 @@ async def camoufox_proxy_worker():
                         needs_launch = True
                     elif _m().get_proxy_url(_m().get_config()) != launched_proxy_url:
                         # The proxy is a launch option, so a changed setting needs a new browser.
-                        _m().debug_print("🔁 Proxy setting changed. Relaunching Camoufox proxy browser...")
+                        _m().debug_print(
+                            "🔁 Proxy setting changed. Relaunching Camoufox proxy browser..."
+                        )
                         needs_launch = True
                 except Exception:
                     needs_launch = True
@@ -1823,10 +1876,8 @@ async def camoufox_proxy_worker():
             if needs_launch:
                 # Cleanup existing if any
                 if browser_cm:
-                    try:
+                    with contextlib.suppress(Exception):
                         await browser_cm.__aexit__(None, None, None)
-                    except Exception:
-                        pass
                 browser_cm = None
                 browser = None
                 context = None
@@ -1838,7 +1889,7 @@ async def camoufox_proxy_worker():
                 proxy_recaptcha_sitekey = recaptcha_sitekey
                 proxy_recaptcha_action = recaptcha_action
                 user_agent = _m().normalize_user_agent_value(cfg.get("user_agent"))
-                
+
                 headless_value = cfg.get("camoufox_proxy_headless", None)
                 headless = bool(headless_value) if headless_value is not None else True
                 launch_timeout = float(cfg.get("camoufox_proxy_launch_timeout_seconds", 90))
@@ -1854,14 +1905,12 @@ async def camoufox_proxy_worker():
                 except Exception:
                     pass
                 if profile_dir is None:
-                    try:
+                    with contextlib.suppress(Exception):
                         profile_dir = Path(_m().CONFIG_FILE).with_name("grecaptcha")
-                    except Exception:
-                        pass
 
                 persistent_pref = cfg.get("camoufox_proxy_persistent_context", None)
                 want_persistent = bool(persistent_pref) if persistent_pref is not None else False
-                
+
                 persistent_context_enabled = False
                 if want_persistent and isinstance(profile_dir, Path) and profile_dir.exists():
                     persistent_context_enabled = True
@@ -1874,24 +1923,30 @@ async def camoufox_proxy_worker():
                     )
                 else:
                     browser_cm = _m().AsyncCamoufox(
-                        headless=headless, main_world_eval=True, **(await _m().browser_proxy_kwargs(cfg))
+                        headless=headless,
+                        main_world_eval=True,
+                        **(await _m().browser_proxy_kwargs(cfg)),
                     )
 
                 try:
-                    browser = await asyncio.wait_for(browser_cm.__aenter__(), timeout=launch_timeout)
+                    browser = await asyncio.wait_for(
+                        browser_cm.__aenter__(), timeout=launch_timeout
+                    )
                 except Exception as e:
                     _m().debug_print(f"⚠️ Camoufox launch failed ({type(e).__name__}): {e}")
                     if persistent_context_enabled:
                         _m().debug_print("⚠️ Retrying without persistence...")
-                        try:
+                        with contextlib.suppress(Exception):
                             await browser_cm.__aexit__(None, None, None)
-                        except Exception:
-                            pass
                         persistent_context_enabled = False
                         browser_cm = _m().AsyncCamoufox(
-                            headless=headless, main_world_eval=True, **(await _m().browser_proxy_kwargs(cfg))
+                            headless=headless,
+                            main_world_eval=True,
+                            **(await _m().browser_proxy_kwargs(cfg)),
                         )
-                        browser = await asyncio.wait_for(browser_cm.__aenter__(), timeout=launch_timeout)
+                        browser = await asyncio.wait_for(
+                            browser_cm.__aenter__(), timeout=launch_timeout
+                        )
                     else:
                         raise
 
@@ -1899,11 +1954,11 @@ async def camoufox_proxy_worker():
                     context = browser
                 else:
                     context = await browser.new_context(user_agent=user_agent or None)
-                
-                try:
-                    await context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
-                except Exception:
-                    pass
+
+                with contextlib.suppress(Exception):
+                    await context.add_init_script(
+                        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                    )
 
                 # Inject only a minimal set of cookies (do not overwrite browser-managed state).
                 desired_cookies = _build_desired_arena_cookies(cfg, include_grecaptcha=False)
@@ -1931,7 +1986,7 @@ async def camoufox_proxy_worker():
                             await context.add_cookies(cookies_to_add)
                     except Exception:
                         pass
-                
+
                 # Best-effort: seed the browser context with a usable `arena-auth-prod-v1` session cookie.
                 # Prefer a non-expired base64 session from config, and avoid clobbering a fresh browser-managed cookie.
                 try:
@@ -1950,20 +2005,25 @@ async def camoufox_proxy_worker():
                     has_fresh_existing = False
                     if existing_auth:
                         try:
-                            has_fresh_existing = not _m().is_arena_auth_token_expired(existing_auth, skew_seconds=0)
+                            has_fresh_existing = not _m().is_arena_auth_token_expired(
+                                existing_auth, skew_seconds=0
+                            )
                         except Exception:
                             has_fresh_existing = True
-                    
+
                     if not has_fresh_existing:
                         candidate = ""
                         try:
-                            if _m().EPHEMERAL_ARENA_AUTH_TOKEN and not _m().is_arena_auth_token_expired(
-                                _m().EPHEMERAL_ARENA_AUTH_TOKEN, skew_seconds=0
+                            if (
+                                _m().EPHEMERAL_ARENA_AUTH_TOKEN
+                                and not _m().is_arena_auth_token_expired(
+                                    _m().EPHEMERAL_ARENA_AUTH_TOKEN, skew_seconds=0
+                                )
                             ):
                                 candidate = str(_m().EPHEMERAL_ARENA_AUTH_TOKEN).strip()
                         except Exception:
                             candidate = ""
-                        
+
                         if not candidate:
                             cfg_tokens = cfg.get("auth_tokens", [])
                             if not isinstance(cfg_tokens, list):
@@ -1974,9 +2034,9 @@ async def camoufox_proxy_worker():
                                 if not t:
                                     continue
                                 try:
-                                    if _m().is_probably_valid_arena_auth_token(t) and not _m().is_arena_auth_token_expired(
-                                        t, skew_seconds=0
-                                    ):
+                                    if _m().is_probably_valid_arena_auth_token(
+                                        t
+                                    ) and not _m().is_arena_auth_token_expired(t, skew_seconds=0):
                                         candidate = t
                                         break
                                 except Exception:
@@ -1988,7 +2048,7 @@ async def camoufox_proxy_worker():
                                     if t.startswith("base64-"):
                                         candidate = t
                                         break
-                        
+
                         if candidate:
                             await context.add_cookies(_arena_auth_cookie_specs(candidate))
                 except Exception:
@@ -2004,8 +2064,14 @@ async def camoufox_proxy_worker():
                 )
 
                 try:
-                    _m().debug_print("🦊 Camoufox proxy: navigating to https://arena.ai/?mode=direct ...")
-                    await page.goto("https://arena.ai/?mode=direct", wait_until="domcontentloaded", timeout=120000)
+                    _m().debug_print(
+                        "🦊 Camoufox proxy: navigating to https://arena.ai/?mode=direct ..."
+                    )
+                    await page.goto(
+                        "https://arena.ai/?mode=direct",
+                        wait_until="domcontentloaded",
+                        timeout=120000,
+                    )
                     _m().debug_print("🦊 Camoufox proxy: navigation complete.")
                 except Exception as e:
                     _m().debug_print(f"⚠️ Navigation warning: {e}")
@@ -2033,12 +2099,10 @@ async def camoufox_proxy_worker():
                         asyncio.create_task(push_proxy_chunk(str(jid), payload))
                     except Exception:
                         return
-                
-                try:
+
+                with contextlib.suppress(Exception):
                     page.on("console", _on_console)
-                except Exception:
-                    pass
-                
+
                 # Check for "Just a moment" (Cloudflare) and click if needed
                 try:
                     title = await page.title()
@@ -2050,14 +2114,14 @@ async def camoufox_proxy_worker():
                     pass
 
                 # Pre-warm
-                try:
+                with contextlib.suppress(Exception):
                     await page.mouse.move(100, 100)
-                except Exception:
-                    pass
 
                 # Capture initial cookies and persist to config.json
                 try:
-                    fresh_cookies = await _get_arena_context_cookies(context, page_url=str(getattr(page, "url", "") or ""))
+                    fresh_cookies = await _get_arena_context_cookies(
+                        context, page_url=str(getattr(page, "url", "") or "")
+                    )
                     _m()._capture_ephemeral_arena_auth_token_from_cookies(fresh_cookies)
                     _cfg = _m().get_config()
                     if _m()._upsert_browser_session_into_config(_cfg, fresh_cookies):
@@ -2071,7 +2135,9 @@ async def camoufox_proxy_worker():
                 if context is None:
                     return ""
                 try:
-                    cookies = await _get_arena_context_cookies(context, page_url=str(getattr(page, "url", "") or ""))
+                    cookies = await _get_arena_context_cookies(
+                        context, page_url=str(getattr(page, "url", "") or "")
+                    )
                 except Exception:
                     return ""
                 try:
@@ -2124,18 +2190,20 @@ async def camoufox_proxy_worker():
                         cur = await _get_auth_cookie_value()
                         if cur and not _m().is_arena_auth_token_expired(cur, skew_seconds=0):
                             return
-                        try:
+                        with contextlib.suppress(Exception):
                             await _m().click_turnstile(page)
-                        except Exception:
-                            pass
                         await asyncio.sleep(0.5)
                 except Exception:
                     pass
 
                 # If the cookie is missing but an auth session is still present in localStorage, recover it now.
                 try:
-                    recovered = await _m()._maybe_inject_arena_auth_cookie_from_localstorage(page, context)
-                    if recovered and not _m().is_arena_auth_token_expired(recovered, skew_seconds=0):
+                    recovered = await _m()._maybe_inject_arena_auth_cookie_from_localstorage(
+                        page, context
+                    )
+                    if recovered and not _m().is_arena_auth_token_expired(
+                        recovered, skew_seconds=0
+                    ):
                         return
                 except Exception:
                     pass
@@ -2184,19 +2252,19 @@ async def camoufox_proxy_worker():
                         await context.add_cookies(clear_specs)
                 except Exception:
                     pass
-                try:
-                    await page.goto("https://arena.ai/?mode=direct", wait_until="domcontentloaded", timeout=120000)
-                except Exception:
-                    pass
+                with contextlib.suppress(Exception):
+                    await page.goto(
+                        "https://arena.ai/?mode=direct",
+                        wait_until="domcontentloaded",
+                        timeout=120000,
+                    )
                 try:
                     for _ in range(30):
                         cur = await _get_auth_cookie_value()
                         if cur and not _m().is_arena_auth_token_expired(cur, skew_seconds=0):
                             return
-                        try:
+                        with contextlib.suppress(Exception):
                             await _m().click_turnstile(page)
-                        except Exception:
-                            pass
                         await asyncio.sleep(0.5)
                 except Exception:
                     pass
@@ -2255,7 +2323,9 @@ async def camoufox_proxy_worker():
                     except Exception:
                         err = ""
                 if widget_id is None:
-                    _m().debug_print(f"⚠️ Camoufox proxy: Turnstile render failed (stage={stage} err={err[:120]})")
+                    _m().debug_print(
+                        f"⚠️ Camoufox proxy: Turnstile render failed (stage={stage} err={err[:120]})"
+                    )
                     return
 
                 started = _m().time.monotonic()
@@ -2271,16 +2341,12 @@ async def camoufox_proxy_worker():
                         token_value = str(cur or "").strip()
                         if token_value:
                             break
-                        try:
+                        with contextlib.suppress(Exception):
                             await _m().click_turnstile(page)
-                        except Exception:
-                            pass
                         await asyncio.sleep(1.0)
                 finally:
-                    try:
+                    with contextlib.suppress(Exception):
                         await page.evaluate(cleanup_turnstile_js, {"widgetId": widget_id})
-                    except Exception:
-                        pass
 
                 if not token_value:
                     _m().debug_print("⚠️ Camoufox proxy: Turnstile mint failed (timeout).")
@@ -2311,18 +2377,22 @@ async def camoufox_proxy_worker():
                 # Some sign-up responses return the Supabase session JSON in the body instead of setting a cookie.
                 # When that happens, encode it into the `arena-auth-prod-v1` cookie format and inject it.
                 try:
-                    body_text = str((resp or {}).get("body") or "") if isinstance(resp, dict) else ""
+                    body_text = (
+                        str((resp or {}).get("body") or "") if isinstance(resp, dict) else ""
+                    )
                 except Exception:
                     body_text = ""
                 if status >= 400 and body_text:
-                    _m().debug_print(f"🦊 Camoufox proxy: /nextjs-api/sign-up body (trunc): {body_text[:200]}")
+                    _m().debug_print(
+                        f"🦊 Camoufox proxy: /nextjs-api/sign-up body (trunc): {body_text[:200]}"
+                    )
                 if status == 400 and "User already exists" in body_text:
-                    try:
+                    with contextlib.suppress(Exception):
                         await _m()._maybe_inject_arena_auth_cookie_from_localstorage(page, context)
-                    except Exception:
-                        pass
                 try:
-                    derived_cookie = _m().maybe_build_arena_auth_cookie_from_signup_response_body(body_text)
+                    derived_cookie = _m().maybe_build_arena_auth_cookie_from_signup_response_body(
+                        body_text
+                    )
                 except Exception:
                     derived_cookie = None
                 if derived_cookie:
@@ -2337,7 +2407,9 @@ async def camoufox_proxy_worker():
                             _m()._capture_ephemeral_arena_auth_token_from_cookies(
                                 [{"name": "arena-auth-prod-v1", "value": derived_cookie}]
                             )
-                            _m().debug_print("🦊 Camoufox proxy: injected arena-auth cookie from sign-up response body.")
+                            _m().debug_print(
+                                "🦊 Camoufox proxy: injected arena-auth cookie from sign-up response body."
+                            )
                     except Exception:
                         pass
 
@@ -2350,14 +2422,12 @@ async def camoufox_proxy_worker():
                             # surfacing the auth cookie. Reload and poll longer to give the app time to restore
                             # the session cookie.
                             wait_loops = 40
-                            try:
+                            with contextlib.suppress(Exception):
                                 await page.goto(
                                     "https://arena.ai/?mode=direct",
                                     wait_until="domcontentloaded",
                                     timeout=120000,
                                 )
-                            except Exception:
-                                pass
                     except Exception:
                         pass
                     for _ in range(int(wait_loops)):
@@ -2365,15 +2435,23 @@ async def camoufox_proxy_worker():
                         if not cur or _m().is_arena_auth_token_expired(cur, skew_seconds=0):
                             await asyncio.sleep(1.0)
                             continue
-                        _m().debug_print("🦊 Camoufox proxy: acquired arena-auth-prod-v1 cookie (anonymous user).")
+                        _m().debug_print(
+                            "🦊 Camoufox proxy: acquired arena-auth-prod-v1 cookie (anonymous user)."
+                        )
                         # Save to browser_cookies so plain HTTP requests can use it without browser transport
                         try:
                             cfg = _m().get_config()
-                            if _m()._upsert_browser_session_into_config(cfg, [{"name": "arena-auth-prod-v1", "value": cur}]):
+                            if _m()._upsert_browser_session_into_config(
+                                cfg, [{"name": "arena-auth-prod-v1", "value": cur}]
+                            ):
                                 _m().save_config(cfg)
-                                _m().debug_print("🦊 Camoufox proxy: saved arena-auth to browser_cookies for HTTP fallback.")
-                        except (IOError, json.JSONDecodeError) as e:
-                            _m().debug_print(f"🦊 Camoufox proxy: failed to save arena-auth to config: {e}")
+                                _m().debug_print(
+                                    "🦊 Camoufox proxy: saved arena-auth to browser_cookies for HTTP fallback."
+                                )
+                        except (OSError, json.JSONDecodeError) as e:
+                            _m().debug_print(
+                                f"🦊 Camoufox proxy: failed to save arena-auth to config: {e}"
+                            )
                         except Exception:
                             pass
                         break
@@ -2385,12 +2463,12 @@ async def camoufox_proxy_worker():
                 job_id = await asyncio.wait_for(queue.get(), timeout=1.0)
             except asyncio.TimeoutError:
                 continue
-            
+
             job_id = str(job_id or "").strip()
             job = _m()._USERSCRIPT_PROXY_JOBS.get(job_id)
             if not isinstance(job, dict):
                 continue
-            
+
             # Signal that a proxy worker picked up this job (used to avoid long hangs when no worker is running).
             try:
                 picked = job.get("picked_up_event")
@@ -2402,7 +2480,7 @@ async def camoufox_proxy_worker():
                     job["phase"] = "picked_up"
             except Exception:
                 pass
-             
+
             # In-page fetch script (streams newline-delimited chunks back through console.log).
             # Mints reCAPTCHA v3 tokens on demand when the request body includes `recaptchaV3Token`.
             fetch_script = """async ({ jid, payload, sitekey, action, sitekeyV2, grecaptchaTimeoutMs, grecaptchaPollMs, timeoutMs, debug }) => {
@@ -2474,7 +2552,7 @@ async def camoufox_proxy_worker():
                 ]);
                 return (typeof tok === 'string') ? tok : '';
               };
-              
+
               const waitForV2 = async () => {
                 const start = Date.now();
                 while ((Date.now() - start) < 60000) {
@@ -2484,7 +2562,7 @@ async def camoufox_proxy_worker():
                 }
                 throw new Error('grecaptcha v2 not ready');
               };
-              
+
               const mintV2 = async () => {
                 const ent = await waitForV2();
                 const key2 = String(sitekeyV2 || '');
@@ -2642,17 +2720,15 @@ async def camoufox_proxy_worker():
             }"""
 
             _m().debug_print(f"🦊 Camoufox proxy: running job {job_id[:8]}...")
-            
+
             try:
                 # Use existing browser cookie if valid, to avoid clobbering fresh anonymous sessions
                 browser_auth_cookie = ""
-                try:
+                with contextlib.suppress(Exception):
                     browser_auth_cookie = await _get_auth_cookie_value()
-                except Exception:
-                    pass
-                
+
                 auth_token = str(job.get("arena_auth_token") or "").strip()
-                
+
                 use_job_token = False
                 if auth_token:
                     # Only use the job's token if we don't have a valid one, or if the job's token is explicitly fresher (hard to tell, so prefer browser's if valid).
@@ -2665,14 +2741,16 @@ async def camoufox_proxy_worker():
                                 is_signed_in_arena_auth_token,
                             )
 
-                            if _m().is_arena_auth_token_expired(browser_auth_cookie, skew_seconds=60) or (
+                            if _m().is_arena_auth_token_expired(
+                                browser_auth_cookie, skew_seconds=60
+                            ) or (
                                 is_anonymous_arena_auth_token(browser_auth_cookie)
                                 and is_signed_in_arena_auth_token(auth_token)
                             ):
                                 use_job_token = True
                         except Exception:
                             use_job_token = True
-                
+
                 if use_job_token:
                     await _clear_arena_auth_cookies(context)
                     # Playwright rejects cookie specs with both url and path; split >3180-char SSR tokens.
@@ -2680,7 +2758,9 @@ async def camoufox_proxy_worker():
                     origins = _arena_origin_candidates(str(getattr(page, "url", "") or ""))
                     specs = [
                         {
-                            "name": f"arena-auth-prod-v1.{idx}" if len(chunks) > 1 else "arena-auth-prod-v1",
+                            "name": f"arena-auth-prod-v1.{idx}"
+                            if len(chunks) > 1
+                            else "arena-auth-prod-v1",
                             "value": chunk,
                             "url": origin,
                         }
@@ -2689,7 +2769,9 @@ async def camoufox_proxy_worker():
                     ]
                     await context.add_cookies(specs)
                 elif browser_auth_cookie and not use_job_token:
-                    _m().debug_print("🦊 Camoufox proxy: using valid browser auth cookie (job token is empty or invalid).")
+                    _m().debug_print(
+                        "🦊 Camoufox proxy: using valid browser auth cookie (job token is empty or invalid)."
+                    )
             except Exception:
                 pass
 
@@ -2703,21 +2785,23 @@ async def camoufox_proxy_worker():
                     expired = _m().is_arena_auth_token_expired(current_cookie, skew_seconds=0)
                 except Exception:
                     expired = False
-                _m().debug_print(f"🦊 Camoufox proxy: arena-auth cookie present (len={len(current_cookie)} expired={expired})")
+                _m().debug_print(
+                    f"🦊 Camoufox proxy: arena-auth cookie present (len={len(current_cookie)} expired={expired})"
+                )
             else:
                 _m().debug_print("🦊 Camoufox proxy: arena-auth cookie missing")
             try:
-                needs_signup = (not current_cookie) or _m().is_arena_auth_token_expired(current_cookie, skew_seconds=0)
+                needs_signup = (not current_cookie) or _m().is_arena_auth_token_expired(
+                    current_cookie, skew_seconds=0
+                )
             except Exception:
                 needs_signup = not bool(current_cookie)
             # Unit tests stub out the browser; avoid slow/interactive signup flows there.
             if needs_signup and not os.environ.get("PYTEST_CURRENT_TEST"):
-                try:
+                with contextlib.suppress(Exception):
                     job["phase"] = "signup"
-                except Exception:
-                    pass
                 await _attempt_anonymous_signup(min_interval_seconds=20.0)
-             
+
             try:
                 try:
                     job["phase"] = "fetch"
@@ -2738,29 +2822,27 @@ async def camoufox_proxy_worker():
                             "grecaptchaPollMs": 250,
                             "timeoutMs": 180000,
                             "debug": bool(os.environ.get("LM_BRIDGE_PROXY_DEBUG")),
-                        }
+                        },
                     ),
-                    timeout=200.0
+                    timeout=200.0,
                 )
             except asyncio.TimeoutError:
-                await push_proxy_chunk(job_id, {"error": "camoufox proxy evaluate timeout", "done": True})
+                await push_proxy_chunk(
+                    job_id, {"error": "camoufox proxy evaluate timeout", "done": True}
+                )
             except Exception as e:
                 await push_proxy_chunk(job_id, {"error": str(e), "done": True})
 
         except asyncio.CancelledError:
             _m().debug_print("🦊 Camoufox proxy worker cancelled.")
             if browser_cm:
-                try:
+                with contextlib.suppress(Exception):
                     await browser_cm.__aexit__(None, None, None)
-                except Exception:
-                    pass
             return
         except Exception as e:
             if type(e).__name__ == "CamoufoxNotInstalled":
                 _mark_userscript_proxy_inactive()
-                _m().debug_print(
-                    f"⚠️ Camoufox proxy worker disabled ({type(e).__name__}): {e}"
-                )
+                _m().debug_print(f"⚠️ Camoufox proxy worker disabled ({type(e).__name__}): {e}")
                 return
             _m().debug_print(f"⚠️ Camoufox proxy worker exception: {e}")
             await asyncio.sleep(5.0)

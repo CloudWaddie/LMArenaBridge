@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -31,10 +32,8 @@ class TestStreamUserscriptProxyFetchPreflightTimerResetsAfterSignup(BaseBridgeTe
             return float(clock[0])
 
         async def _sleep(seconds: float) -> None:
-            try:
+            with contextlib.suppress(Exception):
                 clock[0] += float(seconds)
-            except Exception:
-                pass
             # Yield control so background tasks (proxy simulation) can run deterministically.
             await real_sleep(0)
             return None
@@ -123,7 +122,9 @@ class TestStreamUserscriptProxyFetchPreflightTimerResetsAfterSignup(BaseBridgeTe
 
         with (
             patch.object(self.main, "get_models") as get_models_mock,
-            patch.object(self.main, "refresh_recaptcha_token", AsyncMock(return_value="recaptcha-token")),
+            patch.object(
+                self.main, "refresh_recaptcha_token", AsyncMock(return_value="recaptcha-token")
+            ),
             patch.object(self.main, "fetch_lmarena_stream_via_userscript_proxy", proxy_mock),
             patch.object(self.main, "fetch_lmarena_stream_via_chrome", chrome_mock),
             patch.object(self.main, "fetch_lmarena_stream_via_camoufox", camoufox_mock),
@@ -174,4 +175,3 @@ class TestStreamUserscriptProxyFetchPreflightTimerResetsAfterSignup(BaseBridgeTe
 
 if __name__ == "__main__":
     unittest.main()
-

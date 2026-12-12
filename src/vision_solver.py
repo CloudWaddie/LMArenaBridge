@@ -10,10 +10,9 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Optional
 
 VISION_SOLVER_AVAILABLE: bool = False
-_import_error: Optional[str] = None
+_import_error: str | None = None
 
 try:
     from vision_ai_recaptcha_solver import AsyncRecaptchaSolver, SolverConfig, SolveResult
@@ -26,6 +25,7 @@ except ImportError as _exc:
 
 def _m():
     from . import main
+
     return main
 
 
@@ -40,11 +40,11 @@ class VisionSolverConfig:
     server_port: int
     conf_threshold: float
     detection_conf_threshold: float
-    browser_path: Optional[str]
-    proxy: Optional[str]
-    download_dir: Optional[str]
+    browser_path: str | None
+    proxy: str | None
+    download_dir: str | None
 
-    def __init__(self, config: Optional[dict] = None):
+    def __init__(self, config: dict | None = None):
         cfg = config or {}
         solver_cfg = cfg.get(VISION_SOLVER_CONFIG_KEY, {}) if isinstance(cfg, dict) else {}
         if not isinstance(solver_cfg, dict):
@@ -66,8 +66,8 @@ class VisionSolverConfig:
 async def solve_recaptcha_v2_challenge(
     website_key: str,
     website_url: str = "https://arena.ai/",
-    solver_config: Optional[VisionSolverConfig] = None,
-) -> Optional[str]:
+    solver_config: VisionSolverConfig | None = None,
+) -> str | None:
     """
     Solve a reCAPTCHA v2 image challenge using YOLO vision models.
     Returns the reCAPTCHA response token, or None on failure.
@@ -104,7 +104,9 @@ async def solve_recaptcha_v2_challenge(
         if browser_path.exists():
             kwargs["browser_path"] = str(browser_path)
         else:
-            _m().debug_print(f"⚠️ Vision solver configured browser_path not found: {solver_config.browser_path}")
+            _m().debug_print(
+                f"⚠️ Vision solver configured browser_path not found: {solver_config.browser_path}"
+            )
     if solver_config.proxy:
         kwargs["proxy"] = solver_config.proxy
     if solver_config.download_dir:

@@ -43,7 +43,9 @@ class TestArenaCitationSources(BaseBridgeTest):
 
         with (
             patch.object(self.main, "get_models", return_value=models),
-            patch.object(self.main, "refresh_recaptcha_token", AsyncMock(return_value="test-token")),
+            patch.object(
+                self.main, "refresh_recaptcha_token", AsyncMock(return_value="test-token")
+            ),
             patch.object(httpx.AsyncClient, "stream", return_value=FakeStreamContext(upstream)),
             patch("cloudscraper.create_scraper") as create_scraper,
         ):

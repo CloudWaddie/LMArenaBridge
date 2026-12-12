@@ -1,7 +1,7 @@
 import base64
-from contextlib import ExitStack
 import json
 import time
+from contextlib import ExitStack
 from unittest.mock import AsyncMock, patch
 
 import cloudscraper
@@ -13,10 +13,20 @@ from tests._stream_test_utils import BaseBridgeTest, FakeStreamResponse
 
 def _make_base64_session_token(expires_at: int, *, urlsafe: bool = False, tag: str = "a") -> str:
     header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
-    payload = base64.urlsafe_b64encode(
-        json.dumps({"exp": expires_at, "iss": "https://example.supabase.co/auth/v1", "sub": tag}).encode()
-    ).decode().rstrip("=")
-    session = {"access_token": f"{header}.{payload}.sig_{tag}", "refresh_token": f"rt-{tag}", "expires_at": expires_at}
+    payload = (
+        base64.urlsafe_b64encode(
+            json.dumps(
+                {"exp": expires_at, "iss": "https://example.supabase.co/auth/v1", "sub": tag}
+            ).encode()
+        )
+        .decode()
+        .rstrip("=")
+    )
+    session = {
+        "access_token": f"{header}.{payload}.sig_{tag}",
+        "refresh_token": f"rt-{tag}",
+        "expires_at": expires_at,
+    }
     if urlsafe:
         session["pad"] = ">>>???"
     raw = json.dumps(session, separators=(",", ":")).encode("utf-8")
@@ -45,16 +55,27 @@ class TestNonStream401TokenRefresh(BaseBridgeTest):
 
     async def _post_non_stream(self, token: str, *, model: str = "test-model", patches: list = ()):
         self._configure(token)
-        models = [{
-            "id": "m-1",
-            "publicName": model,
-            "organization": "test-org",
-            "capabilities": {"inputCapabilities": {"text": True}, "outputCapabilities": {"text": True}},
-        }]
+        models = [
+            {
+                "id": "m-1",
+                "publicName": model,
+                "organization": "test-org",
+                "capabilities": {
+                    "inputCapabilities": {"text": True},
+                    "outputCapabilities": {"text": True},
+                },
+            }
+        ]
         with ExitStack() as stack:
             stack.enter_context(patch.object(self.main, "get_models", return_value=models))
-            stack.enter_context(patch.object(self.main, "refresh_recaptcha_token", new=AsyncMock(return_value="rc-tok")))
-            stack.enter_context(patch.object(self.main, "get_cached_recaptcha_token", return_value="rc-tok"))
+            stack.enter_context(
+                patch.object(
+                    self.main, "refresh_recaptcha_token", new=AsyncMock(return_value="rc-tok")
+                )
+            )
+            stack.enter_context(
+                patch.object(self.main, "get_cached_recaptcha_token", return_value="rc-tok")
+            )
             for p in patches:
                 stack.enter_context(p)
             transport = httpx.ASGITransport(app=self.main.app)
@@ -62,12 +83,19 @@ class TestNonStream401TokenRefresh(BaseBridgeTest):
                 return await client.post(
                     "/api/v1/chat/completions",
                     headers={"Authorization": "Bearer test-key"},
-                    json={"model": model, "messages": [{"role": "user", "content": "hi"}], "stream": False},
+                    json={
+                        "model": model,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": False,
+                    },
                 )
 
     async def test_non_stream_401_refreshes_via_lmarena_http_and_succeeds(self) -> None:
         now = int(time.time())
-        old_tok, new_tok = _make_base64_session_token(now + 3600, tag="old"), _make_base64_session_token(now + 7200, tag="new")
+        old_tok, new_tok = (
+            _make_base64_session_token(now + 3600, tag="old"),
+            _make_base64_session_token(now + 7200, tag="new"),
+        )
         seen_cookies: list[str] = []
 
         class FakeScraper:
@@ -75,7 +103,9 @@ class TestNonStream401TokenRefresh(BaseBridgeTest):
                 cookie = (headers or {}).get("Cookie", "")
                 seen_cookies.append(cookie)
                 if new_tok in cookie:
-                    return _make_requests_response(200, 'a0:"Hello from refreshed session!"\nad:{"finishReason":"stop"}\n')
+                    return _make_requests_response(
+                        200, 'a0:"Hello from refreshed session!"\nad:{"finishReason":"stop"}\n'
+                    )
                 return _make_requests_response(401, '{"error":"Unauthorized"}')
 
         m_refresh = AsyncMock(return_value=new_tok)
@@ -100,19 +130,28 @@ class TestNonStream401TokenRefresh(BaseBridgeTest):
 
     async def test_non_stream_401_falls_back_to_supabase_refresh(self) -> None:
         now = int(time.time())
-        old_tok, new_tok = _make_base64_session_token(now + 3600, tag="old2"), _make_base64_session_token(now + 7200, tag="supa")
+        old_tok, new_tok = (
+            _make_base64_session_token(now + 3600, tag="old2"),
+            _make_base64_session_token(now + 7200, tag="supa"),
+        )
 
         class FakeScraper:
             def post(self, url, json=None, headers=None, timeout=None):  # noqa: A002
                 if new_tok in (headers or {}).get("Cookie", ""):
-                    return _make_requests_response(200, 'a0:"Supabase refresh worked"\nad:{"finishReason":"stop"}\n')
+                    return _make_requests_response(
+                        200, 'a0:"Supabase refresh worked"\nad:{"finishReason":"stop"}\n'
+                    )
                 return _make_requests_response(401, '{"error":"Unauthorized"}')
 
         m_supa = AsyncMock(return_value=new_tok)
         res = await self._post_non_stream(
             old_tok,
             patches=[
-                patch.object(self.main, "refresh_arena_auth_token_via_lmarena_http", new=AsyncMock(return_value=None)),
+                patch.object(
+                    self.main,
+                    "refresh_arena_auth_token_via_lmarena_http",
+                    new=AsyncMock(return_value=None),
+                ),
                 patch.object(self.main, "refresh_arena_auth_token_via_supabase", new=m_supa),
                 patch.object(cloudscraper, "create_scraper", return_value=FakeScraper()),
             ],
@@ -126,13 +165,23 @@ class TestNonStream401TokenRefresh(BaseBridgeTest):
 
         class FakeScraper:
             def post(self, url, json=None, headers=None, timeout=None):  # noqa: A002
-                return _make_requests_response(401, '{"error":"Login required","code":"LOGIN_GATE"}')
+                return _make_requests_response(
+                    401, '{"error":"Login required","code":"LOGIN_GATE"}'
+                )
 
         res = await self._post_non_stream(
             old_tok,
             patches=[
-                patch.object(self.main, "refresh_arena_auth_token_via_lmarena_http", new=AsyncMock(return_value=None)),
-                patch.object(self.main, "refresh_arena_auth_token_via_supabase", new=AsyncMock(return_value=None)),
+                patch.object(
+                    self.main,
+                    "refresh_arena_auth_token_via_lmarena_http",
+                    new=AsyncMock(return_value=None),
+                ),
+                patch.object(
+                    self.main,
+                    "refresh_arena_auth_token_via_supabase",
+                    new=AsyncMock(return_value=None),
+                ),
                 patch.object(cloudscraper, "create_scraper", return_value=FakeScraper()),
             ],
         )
@@ -146,20 +195,31 @@ class TestNonStream401TokenRefresh(BaseBridgeTest):
 
     async def test_non_stream_chrome_fetch_401_refreshes_and_retries(self) -> None:
         now = int(time.time())
-        old_tok, new_tok = _make_base64_session_token(now + 3600, tag="strict_old"), _make_base64_session_token(now + 7200, tag="strict_new")
+        old_tok, new_tok = (
+            _make_base64_session_token(now + 3600, tag="strict_old"),
+            _make_base64_session_token(now + 7200, tag="strict_new"),
+        )
         strict_model = next(iter(self.main.STRICT_CHROME_FETCH_MODELS))
 
         async def fake_chrome_fetch(*, http_method, url, payload, auth_token, timeout_seconds):
             if auth_token == new_tok:
-                return FakeStreamResponse(200, text='a0:"Strict refreshed OK"\nad:{"finishReason":"stop"}\n')
+                return FakeStreamResponse(
+                    200, text='a0:"Strict refreshed OK"\nad:{"finishReason":"stop"}\n'
+                )
             return FakeStreamResponse(401, text='{"error":"Unauthorized"}')
 
         res = await self._post_non_stream(
             old_tok,
             model=strict_model,
             patches=[
-                patch.object(self.main, "fetch_lmarena_stream_via_chrome", side_effect=fake_chrome_fetch),
-                patch.object(self.main, "refresh_arena_auth_token_via_lmarena_http", new=AsyncMock(return_value=new_tok)),
+                patch.object(
+                    self.main, "fetch_lmarena_stream_via_chrome", side_effect=fake_chrome_fetch
+                ),
+                patch.object(
+                    self.main,
+                    "refresh_arena_auth_token_via_lmarena_http",
+                    new=AsyncMock(return_value=new_tok),
+                ),
             ],
         )
         self.assertEqual(res.status_code, 200)
@@ -177,7 +237,9 @@ class TestNonStream401TokenRefresh(BaseBridgeTest):
         refreshed_tok = _make_base64_session_token(now + 3600, tag="fresh")
         self._configure(urlsafe_tok)
         with patch.object(
-            self.main, "refresh_arena_auth_token_via_lmarena_http", new=AsyncMock(return_value=refreshed_tok)
+            self.main,
+            "refresh_arena_auth_token_via_lmarena_http",
+            new=AsyncMock(return_value=refreshed_tok),
         ) as m_ref:
             got = await self.main.maybe_refresh_expired_auth_tokens()
         self.assertEqual(got, refreshed_tok)

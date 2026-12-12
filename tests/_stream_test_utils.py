@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import tempfile
@@ -105,10 +106,8 @@ class BaseBridgeTest(unittest.IsolatedAsyncioTestCase):
         """Helper to write or update the mock config.json."""
         current_config = {}
         if self._config_path.exists():
-            try:
+            with contextlib.suppress(Exception):
                 current_config = json.loads(self._config_path.read_text(encoding="utf-8"))
-            except Exception:
-                pass
 
         current_config.update(config_data)
         self._config_path.write_text(json.dumps(current_config), encoding="utf-8")

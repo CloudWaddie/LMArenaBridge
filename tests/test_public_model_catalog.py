@@ -60,9 +60,7 @@ class TestPublicModelCatalog(unittest.IsolatedAsyncioTestCase):
         ]
         for response in responses:
             with self.subTest(status=response.status_code, body=response.text):
-                client = httpx.AsyncClient(
-                    transport=httpx.MockTransport(lambda request: response)
-                )
+                client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response))
                 with (
                     patch.object(main.httpx, "AsyncClient", return_value=client),
                     patch.object(main, "save_models") as save_models,

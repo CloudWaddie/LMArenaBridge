@@ -1,4 +1,4 @@
-﻿from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, patch
 
 from tests._stream_test_utils import BaseBridgeTest
 
@@ -41,7 +41,9 @@ class TestChromeFetchWindowMode(BaseBridgeTest):
         self.assertIsNotNone(resp)
         self.assertEqual(resp.status_code, 200)
         window_mode_mock.assert_awaited()
-        self.assertEqual(window_mode_mock.await_args.kwargs.get("mode_key"), "chrome_fetch_window_mode")
+        self.assertEqual(
+            window_mode_mock.await_args.kwargs.get("mode_key"), "chrome_fetch_window_mode"
+        )
 
 
 if __name__ == "__main__":

@@ -30,15 +30,21 @@ class TestStream429RespectsRetryAfter(BaseBridgeTest):
 
         sleep_mock = AsyncMock()
 
-        with patch.object(self.main, "get_models") as get_models_mock, patch.object(
-            self.main,
-            "refresh_recaptcha_token",
-            AsyncMock(return_value="recaptcha-token"),
-        ), patch.object(
-            httpx.AsyncClient,
-            "stream",
-            new=fake_stream,
-        ), patch("src.main.asyncio.sleep", sleep_mock), patch("src.main.time.time") as time_mock:
+        with (
+            patch.object(self.main, "get_models") as get_models_mock,
+            patch.object(
+                self.main,
+                "refresh_recaptcha_token",
+                AsyncMock(return_value="recaptcha-token"),
+            ),
+            patch.object(
+                httpx.AsyncClient,
+                "stream",
+                new=fake_stream,
+            ),
+            patch("src.main.asyncio.sleep", sleep_mock),
+            patch("src.main.time.time") as time_mock,
+        ):
             # Make keepalive/backoff deterministic and fast by advancing a mocked clock when sleep() is awaited.
             now = [1000.0]
 
@@ -85,8 +91,14 @@ class TestStream429RespectsRetryAfter(BaseBridgeTest):
         self.assertIn("[DONE]", body_text)
         self.assertGreaterEqual(stream_calls["count"], 2)
         sleep_args = [call.args[0] for call in sleep_mock.await_args_list if call.args]
-        total_slept = sum(float(arg) for arg in sleep_args if isinstance(arg, (int, float)) and float(arg) > 0)
-        self.assertGreaterEqual(total_slept, 7.0, msg=f"Expected ~7s of backoff. Got: {total_slept!r} from {sleep_args!r}")
+        total_slept = sum(
+            float(arg) for arg in sleep_args if isinstance(arg, (int, float)) and float(arg) > 0
+        )
+        self.assertGreaterEqual(
+            total_slept,
+            7.0,
+            msg=f"Expected ~7s of backoff. Got: {total_slept!r} from {sleep_args!r}",
+        )
 
 
 if __name__ == "__main__":

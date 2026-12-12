@@ -43,4 +43,3 @@ class TestTurnstileClickFallback(BaseBridgeTest):
         self.assertTrue(ok)
         self.assertEqual(el.clicked, 1)
         self.assertEqual(page.mouse.clicks, [])
-

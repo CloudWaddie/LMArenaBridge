@@ -21,8 +21,6 @@ import json
 import os
 import re
 import time
-from typing import Optional
-
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
@@ -33,7 +31,9 @@ from fastapi import HTTPException
 def _m():
     """Late import of main module so tests can patch main.X and it is reflected here."""
     from . import main
+
     return main
+
 
 ARENA_AUTH_COOKIE_CHUNK_SIZE = 3180
 _ARENA_AUTH_COOKIE_PAIR_RE = re.compile(r"(?:^|[;\s])(arena-auth-prod-v1(?:\.(\d+))?)=([^;\s]+)")
@@ -159,11 +159,13 @@ def canonicalize_auth_tokens(tokens: object) -> list[str]:
     """Normalize configured auth token entries and merge separately stored `.0`/`.1` chunks."""
     if not isinstance(tokens, list):
         return []
-    normalized = [normalize_arena_auth_token_input(str(t or "")) for t in tokens if str(t or "").strip()]
+    normalized = [
+        normalize_arena_auth_token_input(str(t or "")) for t in tokens if str(t or "").strip()
+    ]
     return _combine_split_token_entries([t for t in normalized if t])
 
 
-def _combine_split_arena_auth_cookies(cookies: list[dict]) -> Optional[str]:
+def _combine_split_arena_auth_cookies(cookies: list[dict]) -> str | None:
     """
     Combine split arena-auth-prod-v1.<n> cookies into a single value.
     Signed-in Supabase SSR sessions exceed 3180 bytes and are split across numbered chunks.
@@ -190,8 +192,8 @@ def _capture_ephemeral_arena_auth_token_from_cookies(cookies: list[dict]) -> Non
     while still honoring `persist_arena_auth_cookie` for persistence.
     """
     try:
-        best: Optional[str] = None
-        fallback: Optional[str] = None
+        best: str | None = None
+        fallback: str | None = None
 
         # First try to combine split cookies (.0 and .1)
         combined = _combine_split_arena_auth_cookies(cookies)
@@ -205,7 +207,6 @@ def _capture_ephemeral_arena_auth_token_from_cookies(cookies: list[dict]) -> Non
                 # If expiry check fails, treat it as a valid token and return.
                 _m().EPHEMERAL_ARENA_AUTH_TOKEN = combined
                 return
-
 
         for cookie in cookies or []:
             if str(cookie.get("name") or "") != "arena-auth-prod-v1":
@@ -231,7 +232,9 @@ def _capture_ephemeral_arena_auth_token_from_cookies(cookies: list[dict]) -> Non
         return None
 
 
-def _upsert_browser_session_into_config(config: dict, cookies: list[dict], user_agent: str | None = None) -> bool:
+def _upsert_browser_session_into_config(
+    config: dict, cookies: list[dict], user_agent: str | None = None
+) -> bool:
     """
     Persist useful browser session identity (cookies + UA) into config.json.
     This helps keep Cloudflare + LMArena auth aligned with reCAPTCHA/browser fetch flows.
@@ -318,7 +321,7 @@ def normalize_user_agent_value(user_agent: object) -> str:
     return ua
 
 
-def get_request_headers_with_token(token: str, recaptcha_v3_token: Optional[str] = None):
+def get_request_headers_with_token(token: str, recaptcha_v3_token: str | None = None):
     """Get request headers with a specific auth token and optional reCAPTCHA v3 token"""
     config = _m().get_config()
     cf_clearance = str(config.get("cf_clearance") or "").strip()
@@ -366,13 +369,13 @@ def get_request_headers_with_token(token: str, recaptcha_v3_token: Optional[str]
     user_agent = normalize_user_agent_value(config.get("user_agent"))
     if user_agent:
         headers["User-Agent"] = user_agent
-    
+
     # NOTE: the current arena.ai API rejects requests carrying X-Recaptcha-* headers
     # (responds 429 {"error":"prompt failed"}); the token goes in the payload instead.
     return headers
 
 
-def _decode_arena_auth_session_token(token: str) -> Optional[dict]:
+def _decode_arena_auth_session_token(token: str) -> dict | None:
     """
     Decode the `arena-auth-prod-v1` cookie value when it is stored as `base64-<json>`.
 
@@ -400,8 +403,8 @@ def _decode_arena_auth_session_token(token: str) -> Optional[dict]:
 
 
 def maybe_build_arena_auth_cookie_from_signup_response_body(
-    body_text: str, *, now: Optional[float] = None
-) -> Optional[str]:
+    body_text: str, *, now: float | None = None
+) -> str | None:
     """
     Best-effort: derive an `arena-auth-prod-v1` cookie value from the /nextjs-api/sign-up response body.
 
@@ -427,7 +430,7 @@ def maybe_build_arena_auth_cookie_from_signup_response_body(
         refresh = str(val.get("refresh_token") or "").strip()
         return bool(access and refresh)
 
-    session: Optional[dict] = None
+    session: dict | None = None
     if isinstance(obj, dict):
         if _looks_like_session(obj):
             session = obj
@@ -465,7 +468,7 @@ def maybe_build_arena_auth_cookie_from_signup_response_body(
         return None
 
 
-def _decode_jwt_payload(token: str) -> Optional[dict]:
+def _decode_jwt_payload(token: str) -> dict | None:
     token = str(token or "").strip()
     if token.count(".") < 2:
         return None
@@ -489,7 +492,7 @@ def _decode_jwt_payload(token: str) -> Optional[dict]:
 _SUPABASE_JWT_RE = re.compile(r"eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+")
 
 
-def extract_supabase_anon_key_from_text(text: str) -> Optional[str]:
+def extract_supabase_anon_key_from_text(text: str) -> str | None:
     """
     Best-effort extraction of Supabase anon key from minified HTML/JS.
 
@@ -518,7 +521,7 @@ def extract_supabase_anon_key_from_text(text: str) -> Optional[str]:
     return None
 
 
-def _derive_supabase_auth_base_url_from_arena_auth_token(token: str) -> Optional[str]:
+def _derive_supabase_auth_base_url_from_arena_auth_token(token: str) -> str | None:
     """
     Derive the Supabase Auth base URL (e.g. https://<ref>.supabase.co/auth/v1) from an arena-auth session cookie.
     """
@@ -540,7 +543,7 @@ def _derive_supabase_auth_base_url_from_arena_auth_token(token: str) -> Optional
     return iss
 
 
-def get_arena_auth_token_expiry_epoch(token: str) -> Optional[int]:
+def get_arena_auth_token_expiry_epoch(token: str) -> int | None:
     """
     Best-effort expiry detection for arena-auth tokens.
 
@@ -692,7 +695,7 @@ SUPPORTED_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
 _DEFAULT_PROXY_PORTS = {"http": 80, "https": 443}
 
 
-def validate_proxy_url(url: str) -> Optional[str]:
+def validate_proxy_url(url: str) -> str | None:
     """Return an error message when `url` is not a usable proxy URL, otherwise None."""
     text = str(url or "").strip()
     if not text:
@@ -738,24 +741,24 @@ def mask_proxy_url(raw: str) -> str:
         return "Configured"
 
 
-def get_proxy_url(config: Optional[dict] = None) -> str:
+def get_proxy_url(config: dict | None = None) -> str:
     cfg = config if isinstance(config, dict) else {}
     raw = str(cfg.get("proxy_url") or os.environ.get("LM_PROXY_URL") or "").strip()
     return normalize_proxy_url(raw)
 
 
-def get_requests_proxies(config: Optional[dict] = None) -> Optional[dict[str, str]]:
+def get_requests_proxies(config: dict | None = None) -> dict[str, str] | None:
     url = get_proxy_url(config)
     return {"http": url, "https": url} if url else None
 
 
-def get_httpx_proxy_kwargs(config: Optional[dict] = None) -> dict[str, str]:
+def get_httpx_proxy_kwargs(config: dict | None = None) -> dict[str, str]:
     """Keyword arguments for `httpx.AsyncClient` that route through the configured proxy."""
     url = get_proxy_url(config)
     return {"proxy": url} if url else {}
 
 
-async def get_playwright_proxy(config: Optional[dict] = None) -> Optional[dict[str, str]]:
+async def get_playwright_proxy(config: dict | None = None) -> dict[str, str] | None:
     """
     Return a Playwright/Camoufox `proxy` setting for the configured proxy, or None when unset.
 
@@ -789,13 +792,13 @@ async def get_playwright_proxy(config: Optional[dict] = None) -> Optional[dict[s
     return proxy
 
 
-async def browser_proxy_kwargs(config: Optional[dict] = None) -> dict[str, dict[str, str]]:
+async def browser_proxy_kwargs(config: dict | None = None) -> dict[str, dict[str, str]]:
     """Keyword arguments for Playwright/Camoufox launches that route through the configured proxy."""
     proxy = await get_playwright_proxy(config)
     return {"proxy": proxy} if proxy else {}
 
 
-def get_arena_email_credentials(config: Optional[dict] = None) -> tuple[str, str]:
+def get_arena_email_credentials(config: dict | None = None) -> tuple[str, str]:
     """
     Resolve Arena email/password credentials from config or environment variables.
     Checks config['arena_email']/['arena_password'], config['managed_account'],
@@ -820,8 +823,8 @@ def get_arena_email_credentials(config: Optional[dict] = None) -> tuple[str, str
 async def sign_in_arena_email_via_http(
     email: str,
     password: str,
-    config: Optional[dict] = None,
-) -> Optional[str]:
+    config: dict | None = None,
+) -> str | None:
     """
     Sign into arena.ai via POST /nextjs-api/sign-in/email and capture all Set-Cookie headers.
 
@@ -840,7 +843,9 @@ async def sign_in_arena_email_via_http(
     )
 
     cookies: dict[str, str] = {}
-    cookie_store = cfg.get("browser_cookies") if isinstance(cfg.get("browser_cookies"), dict) else {}
+    cookie_store = (
+        cfg.get("browser_cookies") if isinstance(cfg.get("browser_cookies"), dict) else {}
+    )
     for cfg_key, cookie_name in (
         ("cf_clearance", "cf_clearance"),
         ("cf_bm", "__cf_bm"),
@@ -930,13 +935,17 @@ async def sign_in_arena_email_via_http(
             candidates.append(c["value"])
 
     for new_value in candidates:
-        if is_probably_valid_arena_auth_token(new_value) and not is_arena_auth_token_expired(new_value, skew_seconds=0):
+        if is_probably_valid_arena_auth_token(new_value) and not is_arena_auth_token_expired(
+            new_value, skew_seconds=0
+        ):
             return new_value
 
     return None
 
 
-async def refresh_arena_auth_token_via_lmarena_http(old_token: str, config: Optional[dict] = None) -> Optional[str]:
+async def refresh_arena_auth_token_via_lmarena_http(
+    old_token: str, config: dict | None = None
+) -> str | None:
     """
     Best-effort refresh for `arena-auth-prod-v1` using LMArena itself.
 
@@ -986,14 +995,20 @@ async def refresh_arena_auth_token_via_lmarena_http(old_token: str, config: Opti
 
     try:
         import cloudscraper as _cs
+
         proxies = get_requests_proxies(cfg)
+
         def _cs_get():
             scraper = _cs.create_scraper()
             if proxies and hasattr(scraper, "proxies"):
                 scraper.proxies.update(proxies)
             scraper.headers.update({"User-Agent": ua})
-            return scraper.get("https://arena.ai/", cookies=cookies, timeout=30, allow_redirects=True)
+            return scraper.get(
+                "https://arena.ai/", cookies=cookies, timeout=30, allow_redirects=True
+            )
+
         import asyncio as _aio
+
         resp = await _aio.to_thread(_cs_get)
     except (_cs.exceptions.CloudflareException, requests.exceptions.RequestException):
         return None
@@ -1014,13 +1029,17 @@ async def refresh_arena_auth_token_via_lmarena_http(old_token: str, config: Opti
     for new_value in candidates:
         # Accept even if identical (some servers still refresh internal tokens while keeping value stable),
         # but prefer a clearly-valid, non-expired cookie.
-        if is_probably_valid_arena_auth_token(new_value) and not is_arena_auth_token_expired(new_value, skew_seconds=0):
+        if is_probably_valid_arena_auth_token(new_value) and not is_arena_auth_token_expired(
+            new_value, skew_seconds=0
+        ):
             return new_value
 
     return None
 
 
-async def refresh_arena_auth_token_via_supabase(old_token: str, *, anon_key: Optional[str] = None) -> Optional[str]:
+async def refresh_arena_auth_token_via_supabase(
+    old_token: str, *, anon_key: str | None = None
+) -> str | None:
     """
     Refresh an expired `arena-auth-prod-v1` base64 session directly via Supabase using the embedded refresh_token.
 
@@ -1086,9 +1105,7 @@ async def refresh_arena_auth_token_via_supabase(old_token: str, *, anon_key: Opt
     # Ensure expires_at is populated if possible.
     try:
         exp = updated.get("expires_at")
-        if exp is None:
-            exp = None
-        else:
+        if exp is not None:
             exp = int(exp)
     except Exception:
         exp = None
@@ -1121,7 +1138,9 @@ async def refresh_arena_auth_token_via_supabase(old_token: str, *, anon_key: Opt
         return None
 
 
-async def maybe_refresh_expired_auth_tokens_via_lmarena_http(exclude_tokens: Optional[set] = None) -> Optional[str]:
+async def maybe_refresh_expired_auth_tokens_via_lmarena_http(
+    exclude_tokens: set | None = None,
+) -> str | None:
     """
     If the on-disk auth token list only contains expired base64 sessions, try to refresh one via LMArena and return it.
 
@@ -1173,7 +1192,7 @@ async def maybe_refresh_expired_auth_tokens_via_lmarena_http(exclude_tokens: Opt
 
 
 def _persist_refreshed_auth_token(
-    cfg: dict, old_token: str, new_token: str, *, managed_account: Optional[dict] = None
+    cfg: dict, old_token: str, new_token: str, *, managed_account: dict | None = None
 ) -> None:
     """Save a refreshed session token and any newly created managed account."""
     try:
@@ -1216,7 +1235,13 @@ def _persist_refreshed_auth_token(
         if previous_browser_token and previous_browser_token == old_token:
             cookies["arena-auth-prod-v1"] = new_token
         if isinstance(cfg, dict):
-            for top_key in ("cf_clearance", "cf_bm", "cfuvid", "provisional_user_id", "arena_web_deployment"):
+            for top_key in (
+                "cf_clearance",
+                "cf_bm",
+                "cfuvid",
+                "provisional_user_id",
+                "arena_web_deployment",
+            ):
                 val = str(cfg.get(top_key) or "").strip()
                 if val:
                     disk_cfg[top_key] = val
@@ -1227,7 +1252,7 @@ def _persist_refreshed_auth_token(
         pass
 
 
-def has_usable_signed_in_auth_token(cfg: Optional[dict], exclude_tokens: Optional[set] = None) -> bool:
+def has_usable_signed_in_auth_token(cfg: dict | None, exclude_tokens: set | None = None) -> bool:
     """True when config already holds a non-expired, non-excluded signed-in Arena session."""
     excluded = exclude_tokens or set()
     cfg = cfg if isinstance(cfg, dict) else {}
@@ -1245,7 +1270,7 @@ def has_usable_signed_in_auth_token(cfg: Optional[dict], exclude_tokens: Optiona
     return False
 
 
-async def maybe_refresh_expired_auth_tokens(exclude_tokens: Optional[set] = None) -> Optional[str]:
+async def maybe_refresh_expired_auth_tokens(exclude_tokens: set | None = None) -> str | None:
     """
     Refresh an expired `arena-auth-prod-v1` base64 session without mutating user settings.
 
@@ -1315,8 +1340,8 @@ async def maybe_refresh_expired_auth_tokens(exclude_tokens: Optional[set] = None
 
 
 async def try_refresh_arena_auth_token(
-    current_token: str, config: Optional[dict] = None
-) -> Optional[str]:
+    current_token: str, config: dict | None = None
+) -> str | None:
     """Refresh an `arena-auth-prod-v1` token after 401 (LMArena HTTP -> Supabase -> email HTTP sign-in -> account recovery)."""
     token = str(current_token or "").strip()
 
@@ -1367,14 +1392,14 @@ async def try_refresh_arena_auth_token(
 
 def get_next_auth_token(exclude_tokens: set = None, *, allow_ephemeral_fallback: bool = True):
     """Get next auth token using round-robin selection
-     
+
     Args:
         exclude_tokens: Set of tokens to exclude from selection (e.g., already tried tokens)
         allow_ephemeral_fallback: If True, may fall back to an in-memory `_m().EPHEMERAL_ARENA_AUTH_TOKEN` when all
             configured tokens are excluded.
     """
     config = _m().get_config()
-    
+
     # Get all available tokens
     auth_tokens = config.get("auth_tokens", [])
     if not isinstance(auth_tokens, list):
@@ -1456,7 +1481,11 @@ def get_next_auth_token(exclude_tokens: set = None, *, allow_ephemeral_fallback:
         single_token = str(config.get("auth_token") or "").strip()
         if single_token and not is_arena_auth_token_expired(single_token):
             auth_tokens = [single_token]
-    if not auth_tokens and _m().EPHEMERAL_ARENA_AUTH_TOKEN and not is_arena_auth_token_expired(_m().EPHEMERAL_ARENA_AUTH_TOKEN):
+    if (
+        not auth_tokens
+        and _m().EPHEMERAL_ARENA_AUTH_TOKEN
+        and not is_arena_auth_token_expired(_m().EPHEMERAL_ARENA_AUTH_TOKEN)
+    ):
         auth_tokens = [_m().EPHEMERAL_ARENA_AUTH_TOKEN]
     if not auth_tokens:
         cookie_store = config.get("browser_cookies")
@@ -1475,10 +1504,12 @@ def get_next_auth_token(exclude_tokens: set = None, *, allow_ephemeral_fallback:
                         tokens.append(token)
                         config["auth_tokens"] = tokens
                         _m().save_config(config, preserve_auth_tokens=False)
-                _m().debug_print("🔑 Using arena-auth cookie from browser session (browser_cookies).")
+                _m().debug_print(
+                    "🔑 Using arena-auth cookie from browser session (browser_cookies)."
+                )
     if not auth_tokens:
         raise HTTPException(status_code=500, detail="No auth tokens configured")
-    
+
     # Filter out excluded tokens
     if exclude_tokens:
         available_tokens = [t for t in auth_tokens if t not in exclude_tokens]
@@ -1500,7 +1531,7 @@ def get_next_auth_token(exclude_tokens: set = None, *, allow_ephemeral_fallback:
             raise HTTPException(status_code=500, detail="No more auth tokens available to try")
     else:
         available_tokens = auth_tokens
-    
+
     # Round-robin selection from available tokens
     token = available_tokens[_m().current_token_index % len(available_tokens)]
     _m().current_token_index = (_m().current_token_index + 1) % len(auth_tokens)
@@ -1526,9 +1557,11 @@ def remove_auth_token(token: str, force: bool = False):
     try:
         config = _m().get_config()
         prune_enabled = config.get("prune_invalid_tokens", False)
-        
+
         if not prune_enabled and not force:
-            _m().debug_print(f"🔒 Token failed but pruning is disabled. Keep in config: {token[:20]}...")
+            _m().debug_print(
+                f"🔒 Token failed but pruning is disabled. Keep in config: {token[:20]}..."
+            )
             return
 
         auth_tokens = config.get("auth_tokens", [])

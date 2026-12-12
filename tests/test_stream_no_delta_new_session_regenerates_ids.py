@@ -62,18 +62,22 @@ class TestStreamNoDeltaNewSessionRegeneratesIds(BaseBridgeTest):
                 )
             )
 
-        with patch.object(self.main, "pick_direct_battle_safe_session_id", side_effect=fake_pick), patch.object(
-            self.main, "get_models"
-        ) as get_models_mock, patch.object(
-            self.main,
-            "refresh_recaptcha_token",
-            AsyncMock(return_value="recaptcha-token"),
-        ), patch.object(
-            httpx.AsyncClient,
-            "stream",
-            new=fake_stream,
-        ), patch(
-            "src.main.print",
+        with (
+            patch.object(self.main, "pick_direct_battle_safe_session_id", side_effect=fake_pick),
+            patch.object(self.main, "get_models") as get_models_mock,
+            patch.object(
+                self.main,
+                "refresh_recaptcha_token",
+                AsyncMock(return_value="recaptcha-token"),
+            ),
+            patch.object(
+                httpx.AsyncClient,
+                "stream",
+                new=fake_stream,
+            ),
+            patch(
+                "src.main.print",
+            ),
         ):
             get_models_mock.return_value = [
                 {

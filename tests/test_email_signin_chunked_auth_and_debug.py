@@ -12,11 +12,17 @@ from urllib3.response import HTTPHeaderDict
 from tests._stream_test_utils import BaseBridgeTest
 
 
-def _make_long_session_token(expires_at: int, *, pad_len: int = 3400, is_anonymous: bool = False) -> str:
+def _make_long_session_token(
+    expires_at: int, *, pad_len: int = 3400, is_anonymous: bool = False
+) -> str:
     header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
-    payload = base64.urlsafe_b64encode(
-        json.dumps({"exp": expires_at, "iss": "https://example.supabase.co/auth/v1"}).encode()
-    ).decode().rstrip("=")
+    payload = (
+        base64.urlsafe_b64encode(
+            json.dumps({"exp": expires_at, "iss": "https://example.supabase.co/auth/v1"}).encode()
+        )
+        .decode()
+        .rstrip("=")
+    )
     session = {
         "access_token": f"{header}.{payload}.sig",
         "refresh_token": "rt-super-secret-value",
@@ -31,7 +37,9 @@ def _make_long_session_token(expires_at: int, *, pad_len: int = 3400, is_anonymo
     return "base64-" + base64.b64encode(raw).decode("utf-8").rstrip("=")
 
 
-def _make_response_with_set_cookies(status_code: int, body: dict, set_cookies: list[str]) -> requests.Response:
+def _make_response_with_set_cookies(
+    status_code: int, body: dict, set_cookies: list[str]
+) -> requests.Response:
     resp = requests.Response()
     resp.status_code = status_code
     resp._content = json.dumps(body).encode("utf-8")
@@ -65,9 +73,15 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
         )
 
         class FakeScraper:
-            def post(self, url, json=None, headers=None, cookies=None, timeout=None, allow_redirects=True):  # noqa: A002
+            def post(
+                self, url, json=None, headers=None, cookies=None, timeout=None, allow_redirects=True
+            ):  # noqa: A002
                 assert url == "https://arena.ai/nextjs-api/sign-in/email"
-                assert json == {"email": "u@example.com", "password": "pw", "shouldLinkHistory": True}
+                assert json == {
+                    "email": "u@example.com",
+                    "password": "pw",
+                    "shouldLinkHistory": True,
+                }
                 return fake_resp
 
         cfg: dict = {}
@@ -80,7 +94,9 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
         self.assertEqual(cfg["browser_cookies"]["_vcrr_test"], "dpl_12345")
         self.assertEqual(cfg["cf_bm"], "fresh-cf-bm-val")
 
-    async def test_sign_in_arena_email_via_http_returns_none_on_failure_or_unconfirmed(self) -> None:
+    async def test_sign_in_arena_email_via_http_returns_none_on_failure_or_unconfirmed(
+        self,
+    ) -> None:
         for status_code, body in (
             (401, {"success": False, "error": "Invalid credentials"}),
             (200, {"success": True, "user": {"emailConfirmed": False}}),
@@ -96,7 +112,9 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
                 got = await self.main.sign_in_arena_email_via_http("u@example.com", "pw", {})
             self.assertIsNone(got)
 
-    async def test_try_refresh_and_maybe_refresh_use_email_http_signin_and_persist_cookies(self) -> None:
+    async def test_try_refresh_and_maybe_refresh_use_email_http_signin_and_persist_cookies(
+        self,
+    ) -> None:
         fresh_tok = _make_long_session_token(int(time.time()) + 3600)
         self.setup_config(
             {
@@ -149,7 +167,12 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
         )
         self.assertEqual(
             self.main.normalize_arena_auth_token_input(
-                json.dumps([{"name": "arena-auth-prod-v1.1", "value": c1}, {"name": "arena-auth-prod-v1.0", "value": c0}])
+                json.dumps(
+                    [
+                        {"name": "arena-auth-prod-v1.1", "value": c1},
+                        {"name": "arena-auth-prod-v1.0", "value": c0},
+                    ]
+                )
             ),
             tok,
         )
@@ -169,12 +192,17 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
                 "api_keys": [{"name": "Test", "key": "test-key", "rpm": 999}],
             }
         )
-        models = [{
-            "id": "m-1",
-            "publicName": "test-model",
-            "organization": "test-org",
-            "capabilities": {"inputCapabilities": {"text": True}, "outputCapabilities": {"text": True}},
-        }]
+        models = [
+            {
+                "id": "m-1",
+                "publicName": "test-model",
+                "organization": "test-org",
+                "capabilities": {
+                    "inputCapabilities": {"text": True},
+                    "outputCapabilities": {"text": True},
+                },
+            }
+        ]
 
         class FakeScraper:
             def post(self, *args, **kwargs):
@@ -186,7 +214,9 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
 
         with (
             patch.object(self.main, "get_models", return_value=models),
-            patch.object(self.main, "refresh_recaptcha_token", new=AsyncMock(return_value="rc-tok")),
+            patch.object(
+                self.main, "refresh_recaptcha_token", new=AsyncMock(return_value="rc-tok")
+            ),
             patch.object(self.main, "get_cached_recaptcha_token", return_value="rc-tok"),
             patch.object(cloudscraper, "create_scraper", return_value=FakeScraper()),
         ):
@@ -195,7 +225,11 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
                 res = await client.post(
                     "/api/v1/chat/completions",
                     headers={"Authorization": "Bearer test-key"},
-                    json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+                    json={
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": False,
+                    },
                 )
 
         self.assertEqual(res.status_code, 200)
@@ -214,7 +248,10 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
                 "arena_email": "private-account@example.com",
                 "arena_password": "super-secret-arena-pw",
                 "cf_clearance": "super-secret-cf-clearance",
-                "browser_cookies": {"cf_clearance": "super-secret-cf-clearance", "__cf_bm": "secret-bm"},
+                "browser_cookies": {
+                    "cf_clearance": "super-secret-cf-clearance",
+                    "__cf_bm": "secret-bm",
+                },
                 "api_keys": [{"name": "Prod", "key": "sk-lmab-super-secret-key", "rpm": 60}],
             }
         )
@@ -256,12 +293,20 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
             {
                 "password": fixture_pw,
                 "auth_tokens": [],
-                "api_keys": [{"name": "<script>alert(1)</script>", "key": "sk-lmab-1234567890abcdef", "rpm": 60}],
+                "api_keys": [
+                    {
+                        "name": "<script>alert(1)</script>",
+                        "key": "sk-lmab-1234567890abcdef",
+                        "rpm": 60,
+                    }
+                ],
             }
         )
         self.main.dashboard_sessions.clear()
         transport = httpx.ASGITransport(app=self.main.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test", follow_redirects=False) as client:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test", follow_redirects=False
+        ) as client:
             # Login
             r_login = await client.post("/login", data={"password": fixture_pw})
             self.assertEqual(r_login.status_code, 303)
@@ -296,7 +341,11 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
             # Proxy settings save + masked rendering + no leak in /debug
             r_proxy = await client.post(
                 "/save-proxy",
-                data={"proxy_url": "proxy.example.com:1080:myuser:mysecretpass", "action": "save", "csrf_token": csrf},
+                data={
+                    "proxy_url": "proxy.example.com:1080:myuser:mysecretpass",
+                    "action": "save",
+                    "csrf_token": csrf,
+                },
             )
             self.assertEqual(r_proxy.status_code, 303)
             self.assertIn("notice=proxy_saved", r_proxy.headers["location"])

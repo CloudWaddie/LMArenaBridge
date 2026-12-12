@@ -1,10 +1,10 @@
 import base64
 import json
 import os
-from pathlib import Path
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from src.account_recovery import (
@@ -18,7 +18,9 @@ from src.auth import _combine_split_arena_auth_cookies, _upsert_browser_session_
 
 def _make_session_token(expires_at: int, *, is_anonymous: bool) -> str:
     header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
-    payload = base64.urlsafe_b64encode(json.dumps({"exp": expires_at}).encode()).decode().rstrip("=")
+    payload = (
+        base64.urlsafe_b64encode(json.dumps({"exp": expires_at}).encode()).decode().rstrip("=")
+    )
     jwt_tok = f"{header}.{payload}.sig"
     session = {
         "access_token": jwt_tok,
@@ -66,7 +68,7 @@ class TestAccountRecoveryHelpers(unittest.TestCase):
 
     def test_extract_arena_verification_url(self) -> None:
         html_body = (
-            '<p>Welcome!</p>'
+            "<p>Welcome!</p>"
             '<a href="https://arena.ai/nextjs-api/callback/email?token=pkce_abc&amp;type=email&amp;signup_intent_id=2">Verify</a>'
         )
         url = extract_arena_verification_url("", html_body)
@@ -116,6 +118,7 @@ class TestAccountRecoveryPersistence(unittest.IsolatedAsyncioTestCase):
 class TestCamoufoxNotInstalledWorkerExit(unittest.IsolatedAsyncioTestCase):
     async def test_camoufox_proxy_worker_exits_and_marks_inactive_when_not_installed(self) -> None:
         from unittest.mock import patch
+
         from src import main, transport
 
         class CamoufoxNotInstalled(Exception):
@@ -166,6 +169,7 @@ class TestAuthCookieReplacementHelpers(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_background_task_swallows_child_cancelled_error(self) -> None:
         import asyncio
+
         from src.browser_utils import _cancel_background_task
 
         task = asyncio.create_task(asyncio.sleep(10))

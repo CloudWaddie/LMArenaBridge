@@ -34,7 +34,10 @@ class TestToolCallingAndHistory(BaseBridgeTest):
                 "id": "m-1",
                 "publicName": "test-model",
                 "organization": "test",
-                "capabilities": {"inputCapabilities": {"text": True}, "outputCapabilities": {"text": True}},
+                "capabilities": {
+                    "inputCapabilities": {"text": True},
+                    "outputCapabilities": {"text": True},
+                },
             }
         ]
 
@@ -45,7 +48,9 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         class FakeScraper:
             def post(self, url, json=None, headers=None, timeout=None):  # noqa: A002
                 captured["payload"] = json
-                return _resp('a0:"```json\\n{\\"tool_calls\\": [{\\"name\\": \\"probe_tool\\", \\"arguments\\": {\\"x\\": \\"42\\"}}]}\\n```"\nad:{"finishReason":"stop"}\n')
+                return _resp(
+                    'a0:"```json\\n{\\"tool_calls\\": [{\\"name\\": \\"probe_tool\\", \\"arguments\\": {\\"x\\": \\"42\\"}}]}\\n```"\nad:{"finishReason":"stop"}\n'
+                )
 
         with (
             patch.object(self.main, "get_models", return_value=self._models()),
@@ -53,7 +58,9 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             patch.object(self.main, "get_cached_recaptcha_token", return_value="rc"),
             patch.object(cloudscraper, "create_scraper", return_value=FakeScraper()),
         ):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.main.app), base_url="http://test") as client:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.main.app), base_url="http://test"
+            ) as client:
                 res = await client.post(
                     "/api/v1/chat/completions",
                     headers={"Authorization": "Bearer test-key"},
@@ -71,7 +78,10 @@ class TestToolCallingAndHistory(BaseBridgeTest):
                                 "function": {
                                     "name": "probe_tool",
                                     "description": "probe",
-                                    "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {"x": {"type": "string"}},
+                                    },
                                 },
                             }
                         ],
@@ -94,10 +104,14 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         choice = data["choices"][0]
         self.assertEqual(choice["finish_reason"], "tool_calls")
         self.assertEqual(choice["message"]["tool_calls"][0]["function"]["name"], "probe_tool")
-        self.assertEqual(json.loads(choice["message"]["tool_calls"][0]["function"]["arguments"]), {"x": "42"})
+        self.assertEqual(
+            json.loads(choice["message"]["tool_calls"][0]["function"]["arguments"]), {"x": "42"}
+        )
 
     async def test_xml_off_and_error_tool_modes(self) -> None:
-        tools = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]
+        tools = [
+            {"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}
+        ]
 
         self._cfg("xml")
         captured: dict = {}
@@ -105,7 +119,9 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         class FakeXmlScraper:
             def post(self, url, json=None, headers=None, timeout=None):  # noqa: A002
                 captured["content"] = json["userMessage"]["content"]
-                return _resp('a0:"<tool_call>{\\"name\\": \\"ping\\", \\"arguments\\": {\\"v\\": 1}}</tool_call>"\nad:{"finishReason":"stop"}\n')
+                return _resp(
+                    'a0:"<tool_call>{\\"name\\": \\"ping\\", \\"arguments\\": {\\"v\\": 1}}</tool_call>"\nad:{"finishReason":"stop"}\n'
+                )
 
         with (
             patch.object(self.main, "get_models", return_value=self._models()),
@@ -113,15 +129,24 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             patch.object(self.main, "get_cached_recaptcha_token", return_value="rc"),
             patch.object(cloudscraper, "create_scraper", return_value=FakeXmlScraper()),
         ):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.main.app), base_url="http://test") as client:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.main.app), base_url="http://test"
+            ) as client:
                 res = await client.post(
                     "/api/v1/chat/completions",
                     headers={"Authorization": "Bearer test-key"},
-                    json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "tools": tools, "stream": False},
+                    json={
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": tools,
+                        "stream": False,
+                    },
                 )
         self.assertIn("<tool_call>", captured["content"])
         self.assertEqual(res.json()["choices"][0]["finish_reason"], "tool_calls")
-        self.assertEqual(res.json()["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "ping")
+        self.assertEqual(
+            res.json()["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "ping"
+        )
 
         self._cfg("off")
         with (
@@ -130,22 +155,36 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             patch.object(self.main, "get_cached_recaptcha_token", return_value="rc"),
             patch.object(cloudscraper, "create_scraper", return_value=FakeXmlScraper()),
         ):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.main.app), base_url="http://test") as client:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.main.app), base_url="http://test"
+            ) as client:
                 res = await client.post(
                     "/api/v1/chat/completions",
                     headers={"Authorization": "Bearer test-key"},
-                    json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "tools": tools, "stream": False},
+                    json={
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": tools,
+                        "stream": False,
+                    },
                 )
         self.assertNotIn("ping", captured["content"])
         self.assertNotIn("tool_calls", res.json()["choices"][0]["message"])
 
         self._cfg("error")
         with patch.object(self.main, "get_models", return_value=self._models()):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.main.app), base_url="http://test") as client:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.main.app), base_url="http://test"
+            ) as client:
                 res = await client.post(
                     "/api/v1/chat/completions",
                     headers={"Authorization": "Bearer test-key"},
-                    json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "tools": tools, "stream": False},
+                    json={
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": tools,
+                        "stream": False,
+                    },
                 )
         self.assertEqual(res.status_code, 400)
 
@@ -157,7 +196,9 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             def post(self, url, json=None, headers=None, timeout=None):  # noqa: A002
                 seen_prompts.append(json["userMessage"]["content"])
                 if len(seen_prompts) == 1:
-                    return _resp('a0:"```json\\n{\\"tool_calls\\": [{\\"name\\": \\"get_weather\\", \\"arguments\\": {\\"city\\": \\"HK\\"}}]}\\n```"\nad:{"finishReason":"stop"}\n')
+                    return _resp(
+                        'a0:"```json\\n{\\"tool_calls\\": [{\\"name\\": \\"get_weather\\", \\"arguments\\": {\\"city\\": \\"HK\\"}}]}\\n```"\nad:{"finishReason":"stop"}\n'
+                    )
                 return _resp('a0:"It is 24C in HK."\nad:{"finishReason":"stop"}\n')
 
         with (
@@ -166,7 +207,9 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             patch.object(self.main, "get_cached_recaptcha_token", return_value="rc"),
             patch.object(cloudscraper, "create_scraper", return_value=FakeScraper()),
         ):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.main.app), base_url="http://test") as client:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.main.app), base_url="http://test"
+            ) as client:
                 r1 = await client.post(
                     "/api/v1/messages",
                     headers={"x-api-key": "test-key"},
@@ -174,7 +217,16 @@ class TestToolCallingAndHistory(BaseBridgeTest):
                         "model": "test-model",
                         "max_tokens": 64,
                         "system": [{"type": "text", "text": "SYS_BLOCK"}],
-                        "tools": [{"name": "get_weather", "description": "weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}],
+                        "tools": [
+                            {
+                                "name": "get_weather",
+                                "description": "weather",
+                                "input_schema": {
+                                    "type": "object",
+                                    "properties": {"city": {"type": "string"}},
+                                },
+                            }
+                        ],
                         "messages": [{"role": "user", "content": "Weather in HK?"}],
                     },
                 )
@@ -192,11 +244,26 @@ class TestToolCallingAndHistory(BaseBridgeTest):
                         "model": "test-model",
                         "max_tokens": 64,
                         "system": [{"type": "text", "text": "SYS_BLOCK"}],
-                        "tools": [{"name": "get_weather", "description": "weather", "input_schema": {"type": "object"}}],
+                        "tools": [
+                            {
+                                "name": "get_weather",
+                                "description": "weather",
+                                "input_schema": {"type": "object"},
+                            }
+                        ],
                         "messages": [
                             {"role": "user", "content": "Weather in HK?"},
                             {"role": "assistant", "content": [tool_block]},
-                            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_block["id"], "content": "24C sunny"}]},
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "tool_result",
+                                        "tool_use_id": tool_block["id"],
+                                        "content": "24C sunny",
+                                    }
+                                ],
+                            },
                         ],
                     },
                 )
@@ -208,7 +275,9 @@ class TestToolCallingAndHistory(BaseBridgeTest):
     async def test_streaming_tool_calls_emitted_as_delta_tool_calls(self) -> None:
         self._cfg("json")
 
-        payload_str = json.dumps('```json\n{"tool_calls": [{"name": "probe_tool", "arguments": {"x": "ok"}}]}\n```')
+        payload_str = json.dumps(
+            '```json\n{"tool_calls": [{"name": "probe_tool", "arguments": {"x": "ok"}}]}\n```'
+        )
 
         def fake_stream(self_client, method, url, *args, **kwargs):
             return FakeStreamContext(
@@ -219,17 +288,29 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             patch.object(self.main, "get_models", return_value=self._models()),
             patch.object(self.main, "refresh_recaptcha_token", new=AsyncMock(return_value="rc")),
             patch.object(self.main, "get_cached_recaptcha_token", return_value="rc"),
-            patch.object(self.main, "maybe_refresh_expired_auth_tokens", new=AsyncMock(return_value=None)),
+            patch.object(
+                self.main, "maybe_refresh_expired_auth_tokens", new=AsyncMock(return_value=None)
+            ),
             patch.object(httpx.AsyncClient, "stream", fake_stream),
         ):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.main.app), base_url="http://test") as client:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.main.app), base_url="http://test"
+            ) as client:
                 res = await client.post(
                     "/api/v1/chat/completions",
                     headers={"Authorization": "Bearer test-key"},
                     json={
                         "model": "test-model",
                         "messages": [{"role": "user", "content": "call probe"}],
-                        "tools": [{"type": "function", "function": {"name": "probe_tool", "parameters": {"type": "object"}}}],
+                        "tools": [
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": "probe_tool",
+                                    "parameters": {"type": "object"},
+                                },
+                            }
+                        ],
                         "stream": True,
                     },
                 )
@@ -240,7 +321,11 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             for line in res.text.splitlines()
             if line.startswith("data: ") and line != "data: [DONE]"
         ]
-        tool_deltas = [e["choices"][0]["delta"]["tool_calls"] for e in events if e.get("choices") and e["choices"][0].get("delta", {}).get("tool_calls")]
+        tool_deltas = [
+            e["choices"][0]["delta"]["tool_calls"]
+            for e in events
+            if e.get("choices") and e["choices"][0].get("delta", {}).get("tool_calls")
+        ]
         self.assertTrue(tool_deltas)
         self.assertEqual(tool_deltas[0][0]["function"]["name"], "probe_tool")
         self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")

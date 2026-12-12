@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse, urlsplit
 
+import cloudscraper
 import httpx
 import requests
 import uvicorn
@@ -198,6 +199,37 @@ ARENA_ORIGIN_HEADER = constants.ARENA_ORIGIN_HEADER
 ARENA_REFERER_HEADER = constants.ARENA_REFERER_HEADER
 SUPABASE_JWT_PATTERN = constants.SUPABASE_JWT_PATTERN
 CLOUDFLARE_CHALLENGE_TITLE = constants.CLOUDFLARE_CHALLENGE_TITLE
+
+
+def _cloudscraper_request(
+    url: str,
+    *,
+    http_method: str,
+    payload,
+    headers: dict,
+    proxies,
+):
+    """Perform one LMArena request through cloudscraper (runs in a worker thread)."""
+    scraper = cloudscraper.create_scraper()
+    if proxies and hasattr(scraper, "proxies"):
+        scraper.proxies.update(proxies)
+    if http_method == "PUT":
+        return scraper.put(url, json=payload, headers=headers, timeout=120)
+    return scraper.post(url, json=payload, headers=headers, timeout=120)
+
+
+async def _post_stream_stop(
+    session_id: str,
+    message_id: str,
+    headers: dict,
+    config: dict,
+) -> None:
+    """Ask Arena to stop an in-flight message. Scheduled detached once a stream is cancelled."""
+    async with httpx.AsyncClient(timeout=10.0, **get_httpx_proxy_kwargs(config)) as client:
+        await client.post(
+            f"https://arena.ai/nextjs-api/stream/stop/{session_id}/messages/{message_id}",
+            headers=headers,
+        )
 
 
 # Backoff functions
@@ -2861,20 +2893,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
             for attempt in range(max_retries):
                 try:
-                    import cloudscraper as _cs
-
-                    _proxies = get_requests_proxies(config)
-
-                    def _cs_request():
-                        scraper = _cs.create_scraper()
-                        if _proxies and hasattr(scraper, "proxies"):
-                            scraper.proxies.update(_proxies)
-                        if http_method == "PUT":
-                            return scraper.put(url, json=payload, headers=headers, timeout=120)
-                        else:
-                            return scraper.post(url, json=payload, headers=headers, timeout=120)
-
-                    response = await asyncio.to_thread(_cs_request)
+                    response = await asyncio.to_thread(
+                        _cloudscraper_request,
+                        url,
+                        http_method=http_method,
+                        payload=payload,
+                        headers=dict(headers),
+                        proxies=get_requests_proxies(config),
+                    )
 
                     log_http_status(response.status_code, "LMArena API")
 
@@ -2940,7 +2966,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                 except requests.exceptions.HTTPError:
                     raise
-                except _cs.exceptions.CloudflareException:
+                except cloudscraper.exceptions.CloudflareException:
                     if attempt == max_retries - 1:
                         raise
 
@@ -3267,6 +3293,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                                 async def _try_browser_fetch(
                                     kind: str,
+                                    auth_token: str,
+                                    max_recaptcha_attempts: int,
                                 ) -> BrowserFetchStreamResponse | None:
                                     is_chrome = kind == "chrome"
                                     label = "Chrome" if is_chrome else "Camoufox"
@@ -3274,7 +3302,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         f"{'🌐' if is_chrome else '🦊'} Using {label} fetch transport for streaming..."
                                     )
                                     try:
-                                        auth_for_browser = str(current_token or "").strip()
+                                        auth_for_browser = str(auth_token or "").strip()
                                         cand = str(EPHEMERAL_ARENA_AUTH_TOKEN or "").strip()
                                         if cand:
                                             try:
@@ -3325,7 +3353,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 else {},
                                                 auth_token=auth_for_browser,
                                                 timeout_seconds=120,
-                                                max_recaptcha_attempts=browser_fetch_attempts,
+                                                max_recaptcha_attempts=max_recaptcha_attempts,
                                             ),
                                             timeout=outer_timeout,
                                         )
@@ -3343,7 +3371,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     if prefer_chrome_transport
                                     else ("camoufox", "chrome")
                                 ):
-                                    task = asyncio.create_task(_try_browser_fetch(kind))
+                                    task = asyncio.create_task(
+                                        _try_browser_fetch(
+                                            kind, current_token, browser_fetch_attempts
+                                        )
+                                    )
                                     async for ka in wait_for_task(task):
                                         yield ka
                                     try:
@@ -4345,20 +4377,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 _stop_headers["x-arena-web-deployment"] = _dep
                                 _stop_headers["x-deployment-id"] = _dep
                             if _stop_session and model_msg_id:
-
-                                async def _post_stop():
-                                    async with httpx.AsyncClient(
-                                        timeout=10.0, **get_httpx_proxy_kwargs(config)
-                                    ) as _stop_client:
-                                        await _stop_client.post(
-                                            f"https://arena.ai/nextjs-api/stream/stop/{_stop_session}/messages/{model_msg_id}",
-                                            headers=_stop_headers,
-                                        )
-
                                 # Detached: the stream's AnyIO scope is already being
                                 # cancelled, so an awaited (even shielded) request may
                                 # never leave the box.
-                                _stop_task = asyncio.ensure_future(_post_stop())
+                                _stop_task = asyncio.ensure_future(
+                                    _post_stream_stop(
+                                        _stop_session,
+                                        model_msg_id,
+                                        dict(_stop_headers),
+                                        config,
+                                    )
+                                )
                                 _stop_task.add_done_callback(lambda t: t.exception())
                         except Exception:
                             pass

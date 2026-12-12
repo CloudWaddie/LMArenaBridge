@@ -89,9 +89,6 @@ ignore = [
     "ARG002",
     "ARG005",
     "N806",  # Non-lowercase names in functions: Arena model ids and HTTP constants copied into locals
-    # Deferred, not accepted: closures that capture a loop variable. These are worth
-    # reviewing one by one; see the follow-up issue before flipping this back on.
-    "B023",
 ]
 
 [tool.ruff.lint.pydocstyle]

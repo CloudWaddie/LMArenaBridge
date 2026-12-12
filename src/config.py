@@ -103,8 +103,13 @@ def save_config(config: dict, *, preserve_auth_tokens: bool = True) -> None:
         # usage_stats will be set by the caller
         
         tmp_path = f"{_current_config_file}.tmp"
+        # config.json holds live Arena session cookies and the dashboard password.
         with open(tmp_path, "w") as f:
             json.dump(config, f, indent=4)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
         os.replace(tmp_path, _current_config_file)
     except Exception as e:
         print(f"Error saving config: {e}")

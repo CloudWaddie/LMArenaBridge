@@ -1,0 +1,7 @@
+# Test and lint tooling. Regenerate with:
+#   uv pip compile requirements-dev.in --python-version 3.12 --generate-hashes -o requirements-dev.txt
+pytest
+pytest-asyncio
+pytest-cov
+ruff
+bandit

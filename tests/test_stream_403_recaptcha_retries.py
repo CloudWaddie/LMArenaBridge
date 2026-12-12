@@ -34,19 +34,25 @@ class TestStream403RecaptchaRetries(BaseBridgeTest):
         refresh_mock = AsyncMock(side_effect=["recaptcha-1", "recaptcha-2"])
         sleep_mock = AsyncMock()
 
-        with patch.object(self.main, "get_models") as get_models_mock, patch.object(
-            self.main,
-            "refresh_recaptcha_token",
-            refresh_mock,
-        ), patch.object(
-            httpx.AsyncClient,
-            "stream",
-            new=fake_stream,
-        ), patch(
-            "src.main.print",
-        ), patch(
-            "src.main.asyncio.sleep",
-            sleep_mock,
+        with (
+            patch.object(self.main, "get_models") as get_models_mock,
+            patch.object(
+                self.main,
+                "refresh_recaptcha_token",
+                refresh_mock,
+            ),
+            patch.object(
+                httpx.AsyncClient,
+                "stream",
+                new=fake_stream,
+            ),
+            patch(
+                "src.main.print",
+            ),
+            patch(
+                "src.main.asyncio.sleep",
+                sleep_mock,
+            ),
         ):
             get_models_mock.return_value = [
                 {

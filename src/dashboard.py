@@ -13,24 +13,23 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from . import constants
 from .auth import (
     ARENA_AUTH_COOKIE_CHUNK_SIZE,
     _decode_arena_auth_session_token,
-    get_arena_email_credentials,
     get_arena_auth_token_expiry_epoch,
+    get_arena_email_credentials,
     get_proxy_scheme,
     get_proxy_url,
     is_arena_auth_token_expired,
-    is_probably_valid_arena_auth_token,
     is_truncated_arena_auth_token,
     mask_proxy_url,
 )
 
 SERVER_STARTED_AT: float = time.time()
-_GIT_INFO_CACHE: Optional[dict[str, str]] = None
+_GIT_INFO_CACHE: dict[str, str] | None = None
 
 
 def _get_git_info() -> dict[str, str]:
@@ -87,9 +86,20 @@ def classify_auth_token(token: str) -> dict[str, Any]:
     """Return non-sensitive diagnostic metadata for a single auth token."""
     tok = str(token or "").strip()
     length = len(tok)
-    chunks = max(1, (length + ARENA_AUTH_COOKIE_CHUNK_SIZE - 1) // ARENA_AUTH_COOKIE_CHUNK_SIZE) if length else 0
+    chunks = (
+        max(1, (length + ARENA_AUTH_COOKIE_CHUNK_SIZE - 1) // ARENA_AUTH_COOKIE_CHUNK_SIZE)
+        if length
+        else 0
+    )
     if not tok:
-        return {"status": "empty", "label": "Empty", "kind": "none", "length": 0, "chunks": 0, "expires_in": None}
+        return {
+            "status": "empty",
+            "label": "Empty",
+            "kind": "none",
+            "length": 0,
+            "chunks": 0,
+            "expires_in": None,
+        }
     if is_truncated_arena_auth_token(tok):
         return {
             "status": "truncated",
@@ -162,10 +172,7 @@ def _mask_email(email: str) -> str:
     if "@" not in s:
         return _mask_secret(s, prefix=2, suffix=2)
     local, domain = s.split("@", 1)
-    if len(local) <= 2:
-        masked_local = local[:1] + "***"
-    else:
-        masked_local = local[:2] + "***"
+    masked_local = local[:1] + "***" if len(local) <= 2 else local[:2] + "***"
     return f"{masked_local}@{domain}"
 
 
@@ -185,7 +192,11 @@ def build_debug_report(main_module: Any) -> str:
     bid_dodge_turns = max(0, min(bid_dodge_turns, constants.MAX_BID_DODGE_TURNS))
 
     raw_tokens = config.get("auth_tokens")
-    tokens = [str(t or "").strip() for t in raw_tokens if str(t or "").strip()] if isinstance(raw_tokens, list) else []
+    tokens = (
+        [str(t or "").strip() for t in raw_tokens if str(t or "").strip()]
+        if isinstance(raw_tokens, list)
+        else []
+    )
     classifications = [classify_auth_token(t) for t in tokens]
     counts = {"valid": 0, "expired": 0, "truncated": 0, "anonymous": 0, "opaque": 0}
     for c in classifications:
@@ -196,11 +207,19 @@ def build_debug_report(main_module: Any) -> str:
     ephemeral = str(getattr(main_module, "EPHEMERAL_ARENA_AUTH_TOKEN", "") or "").strip()
     ephemeral_info = classify_auth_token(ephemeral) if ephemeral else None
 
-    email_cfg = bool(str(config.get("arena_email") or "").strip() and str(config.get("arena_password") or "").strip())
-    managed = config.get("managed_account") if isinstance(config.get("managed_account"), dict) else {}
-    managed_cfg = bool(str(managed.get("address") or "").strip() and str(managed.get("password") or "").strip())
+    email_cfg = bool(
+        str(config.get("arena_email") or "").strip()
+        and str(config.get("arena_password") or "").strip()
+    )
+    managed = (
+        config.get("managed_account") if isinstance(config.get("managed_account"), dict) else {}
+    )
+    managed_cfg = bool(
+        str(managed.get("address") or "").strip() and str(managed.get("password") or "").strip()
+    )
     env_email_cfg = bool(
-        str(os.environ.get("LM_ARENA_EMAIL") or "").strip() and str(os.environ.get("LM_ARENA_PASSWORD") or "").strip()
+        str(os.environ.get("LM_ARENA_EMAIL") or "").strip()
+        and str(os.environ.get("LM_ARENA_PASSWORD") or "").strip()
     )
     has_any_email_creds = bool(get_arena_email_credentials(config)[0])
     imap_cfg = bool(
@@ -209,12 +228,26 @@ def build_debug_report(main_module: Any) -> str:
         and (os.environ.get("LM_IMAP_PASSWORD") or config.get("imap_password"))
     )
 
-    cookie_store = config.get("browser_cookies") if isinstance(config.get("browser_cookies"), dict) else {}
-    non_empty_cookie_names = sorted(str(k) for k, v in cookie_store.items() if k and str(v or "").strip())
+    cookie_store = (
+        config.get("browser_cookies") if isinstance(config.get("browser_cookies"), dict) else {}
+    )
+    non_empty_cookie_names = sorted(
+        str(k) for k, v in cookie_store.items() if k and str(v or "").strip()
+    )
 
-    text_models = sum(1 for m in models if (m.get("capabilities") or {}).get("outputCapabilities", {}).get("text"))
-    image_models = sum(1 for m in models if (m.get("capabilities") or {}).get("outputCapabilities", {}).get("image"))
-    video_models = sum(1 for m in models if (m.get("capabilities") or {}).get("outputCapabilities", {}).get("video"))
+    text_models = sum(
+        1 for m in models if (m.get("capabilities") or {}).get("outputCapabilities", {}).get("text")
+    )
+    image_models = sum(
+        1
+        for m in models
+        if (m.get("capabilities") or {}).get("outputCapabilities", {}).get("image")
+    )
+    video_models = sum(
+        1
+        for m in models
+        if (m.get("capabilities") or {}).get("outputCapabilities", {}).get("video")
+    )
 
     rc_token = getattr(main_module, "RECAPTCHA_TOKEN", None)
     rc_expiry = getattr(main_module, "RECAPTCHA_EXPIRY", None)
@@ -232,7 +265,9 @@ def build_debug_report(main_module: Any) -> str:
         userscript_active = False
 
     api_key_usage = getattr(main_module, "api_key_usage", {}) or {}
-    requests_24h = sum(1 for ts_list in api_key_usage.values() for ts in ts_list if now - ts < 86400)
+    requests_24h = sum(
+        1 for ts_list in api_key_usage.values() for ts in ts_list if now - ts < 86400
+    )
     chat_sessions = getattr(main_module, "chat_sessions", {}) or {}
     active_sessions = sum(len(v) for v in chat_sessions.values() if isinstance(v, dict))
     bid_dodge_last = getattr(main_module, "LAST_BID_DODGE_STATS", {}) or {}
@@ -283,49 +318,51 @@ def build_debug_report(main_module: Any) -> str:
     proxy_url = get_proxy_url(config)
     proxy_scheme = get_proxy_scheme(proxy_url)
 
-    lines.extend([
-        "",
-        "[cookies_and_session]",
-        f"browser_cookies_count: {len(non_empty_cookie_names)}",
-        f"browser_cookie_names: {', '.join(non_empty_cookie_names) if non_empty_cookie_names else 'none'}",
-        f"cf_clearance_set: {bool(str(config.get('cf_clearance') or '').strip())}",
-        f"cf_bm_set: {bool(str(config.get('cf_bm') or '').strip())}",
-        f"provisional_user_id_set: {bool(str(config.get('provisional_user_id') or '').strip())}",
-        f"user_agent_set: {bool(str(config.get('user_agent') or '').strip())}",
-        f"arena_web_deployment_set: {bool(str(config.get('arena_web_deployment') or '').strip())}",
-        "",
-        "[challenges_and_transports]",
-        f"recaptcha_cached: {bool(rc_token)}",
-        f"recaptcha_valid: {rc_valid}",
-        f"recaptcha_action: {str(config.get('recaptcha_action') or getattr(main_module, 'RECAPTCHA_ACTION', 'unknown'))}",
-        f"supabase_anon_key_discovered: {bool(getattr(main_module, 'SUPABASE_ANON_KEY', None))}",
-        f"userscript_proxy_active: {userscript_active}",
-        f"chrome_executable_found: {chrome_found}",
-        f"camoufox_installed: {camoufox_installed}",
-        "",
-        "[models_and_usage]",
-        f"models_loaded: {len(models)} (text={text_models}, image={image_models}, video={video_models})",
-        f"api_keys_count: {len(config.get('api_keys') or [])}",
-        f"active_chat_sessions: {active_sessions}",
-        f"requests_last_24h: {requests_24h}",
-        "",
-        "[config_flags]",
-        f"proxy_configured: {bool(proxy_url)}",
-        f"proxy_scheme: {proxy_scheme}",
-        f"persist_arena_auth_cookie: {bool(config.get('persist_arena_auth_cookie'))}",
-        f"prune_invalid_tokens: {bool(config.get('prune_invalid_tokens'))}",
-        f"tool_calling_mode: {str(config.get('tool_calling_mode') or 'json')}",
-        f"bid_dodge_turns: {bid_dodge_turns}",
-        f"camoufox_proxy_window_mode: {str(config.get('camoufox_proxy_window_mode') or '')}",
-        f"camoufox_fetch_window_mode: {str(config.get('camoufox_fetch_window_mode') or '')}",
-        f"chrome_fetch_window_mode: {str(config.get('chrome_fetch_window_mode') or '')}",
-        *([bid_dodge_last_line] if bid_dodge_last_line else []),
-        "==================================",
-    ])
+    lines.extend(
+        [
+            "",
+            "[cookies_and_session]",
+            f"browser_cookies_count: {len(non_empty_cookie_names)}",
+            f"browser_cookie_names: {', '.join(non_empty_cookie_names) if non_empty_cookie_names else 'none'}",
+            f"cf_clearance_set: {bool(str(config.get('cf_clearance') or '').strip())}",
+            f"cf_bm_set: {bool(str(config.get('cf_bm') or '').strip())}",
+            f"provisional_user_id_set: {bool(str(config.get('provisional_user_id') or '').strip())}",
+            f"user_agent_set: {bool(str(config.get('user_agent') or '').strip())}",
+            f"arena_web_deployment_set: {bool(str(config.get('arena_web_deployment') or '').strip())}",
+            "",
+            "[challenges_and_transports]",
+            f"recaptcha_cached: {bool(rc_token)}",
+            f"recaptcha_valid: {rc_valid}",
+            f"recaptcha_action: {str(config.get('recaptcha_action') or getattr(main_module, 'RECAPTCHA_ACTION', 'unknown'))}",
+            f"supabase_anon_key_discovered: {bool(getattr(main_module, 'SUPABASE_ANON_KEY', None))}",
+            f"userscript_proxy_active: {userscript_active}",
+            f"chrome_executable_found: {chrome_found}",
+            f"camoufox_installed: {camoufox_installed}",
+            "",
+            "[models_and_usage]",
+            f"models_loaded: {len(models)} (text={text_models}, image={image_models}, video={video_models})",
+            f"api_keys_count: {len(config.get('api_keys') or [])}",
+            f"active_chat_sessions: {active_sessions}",
+            f"requests_last_24h: {requests_24h}",
+            "",
+            "[config_flags]",
+            f"proxy_configured: {bool(proxy_url)}",
+            f"proxy_scheme: {proxy_scheme}",
+            f"persist_arena_auth_cookie: {bool(config.get('persist_arena_auth_cookie'))}",
+            f"prune_invalid_tokens: {bool(config.get('prune_invalid_tokens'))}",
+            f"tool_calling_mode: {str(config.get('tool_calling_mode') or 'json')}",
+            f"bid_dodge_turns: {bid_dodge_turns}",
+            f"camoufox_proxy_window_mode: {str(config.get('camoufox_proxy_window_mode') or '')}",
+            f"camoufox_fetch_window_mode: {str(config.get('camoufox_fetch_window_mode') or '')}",
+            f"chrome_fetch_window_mode: {str(config.get('chrome_fetch_window_mode') or '')}",
+            *([bid_dodge_last_line] if bid_dodge_last_line else []),
+            "==================================",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
-def get_session_csrf_token(dashboard_sessions: dict[str, Any], session_id: Optional[str]) -> str:
+def get_session_csrf_token(dashboard_sessions: dict[str, Any], session_id: str | None) -> str:
     """Return the CSRF token bound to a dashboard session."""
     if not session_id or session_id not in dashboard_sessions:
         return ""
@@ -335,7 +372,9 @@ def get_session_csrf_token(dashboard_sessions: dict[str, Any], session_id: Optio
     return ""
 
 
-def verify_csrf_token(dashboard_sessions: dict[str, Any], session_id: Optional[str], provided: str) -> bool:
+def verify_csrf_token(
+    dashboard_sessions: dict[str, Any], session_id: str | None, provided: str
+) -> bool:
     expected = get_session_csrf_token(dashboard_sessions, session_id)
     if not expected or not provided:
         return False
@@ -595,11 +634,7 @@ def _status(level: str, text: str) -> str:
 
 
 def render_login_html(*, error: bool = False, default_password_hint: bool = False) -> str:
-    err_html = (
-        '<div class="alert alert-err">Incorrect password.</div>'
-        if error
-        else ""
-    )
+    err_html = '<div class="alert alert-err">Incorrect password.</div>' if error else ""
     hint_html = (
         '<p class="hint">The password is still the default <code>admin</code>. Change <code>password</code> in <code>config.json</code>.</p>'
         if default_password_hint
@@ -633,7 +668,7 @@ def render_dashboard_html(
     main_module: Any,
     *,
     csrf_token: str,
-    notice: Optional[str] = None,
+    notice: str | None = None,
     notice_level: str = "ok",
 ) -> str:
     config = main_module.get_config()
@@ -646,7 +681,11 @@ def render_dashboard_html(
     debug_text = build_debug_report(main_module)
 
     raw_tokens = config.get("auth_tokens")
-    tokens = [str(t or "").strip() for t in raw_tokens if str(t or "").strip()] if isinstance(raw_tokens, list) else []
+    tokens = (
+        [str(t or "").strip() for t in raw_tokens if str(t or "").strip()]
+        if isinstance(raw_tokens, list)
+        else []
+    )
     token_infos = [classify_auth_token(t) for t in tokens]
     valid_count = sum(1 for c in token_infos if c["status"] == "valid")
     truncated_count = sum(1 for c in token_infos if c["status"] == "truncated")
@@ -659,7 +698,9 @@ def render_dashboard_html(
 
     now = time.time()
     api_key_usage = getattr(main_module, "api_key_usage", {}) or {}
-    requests_24h = sum(1 for ts_list in api_key_usage.values() for ts in ts_list if now - ts < 86400)
+    requests_24h = sum(
+        1 for ts_list in api_key_usage.values() for ts in ts_list if now - ts < 86400
+    )
     usage_stats = getattr(main_module, "model_usage_stats", {}) or {}
     top_usage = sorted(usage_stats.items(), key=lambda x: x[1], reverse=True)[:10]
     max_usage = max((cnt for _, cnt in top_usage), default=1)
@@ -669,7 +710,11 @@ def render_dashboard_html(
 
     banner_html = ""
     if notice:
-        cls = "alert-err" if notice_level == "err" else ("alert-warn" if notice_level == "warn" else "alert-ok")
+        cls = (
+            "alert-err"
+            if notice_level == "err"
+            else ("alert-warn" if notice_level == "warn" else "alert-ok")
+        )
         banner_html = f'<div class="alert {cls}">{html.escape(notice)}</div>'
     elif truncated_count > 0:
         banner_html = (
@@ -680,25 +725,25 @@ def render_dashboard_html(
         )
 
     token_rows = []
-    for idx, (tok, info) in enumerate(zip(tokens, token_infos)):
+    for idx, (tok, info) in enumerate(zip(tokens, token_infos, strict=False)):
         st = info["status"]
         level = "ok" if st == "valid" else ("err" if st in ("truncated", "expired") else "warn")
         token_rows.append(
             f"<tr>"
-            f"<td class=\"muted\">{idx + 1}</td>"
+            f'<td class="muted">{idx + 1}</td>'
             f"<td>{_status(level, html.escape(info['label']))}</td>"
             f"<td><code>{html.escape(_mask_secret(tok, prefix=14, suffix=8))}</code></td>"
-            f"<td class=\"muted\">{info['length']:,} chars · {info['chunks']} chunk{'s' if info['chunks'] != 1 else ''}</td>"
-            f"<td class=\"right\">"
-            f"<form action=\"/delete-auth-token\" method=\"post\" onsubmit=\"return confirm('Delete token #{idx + 1}?');\">"
-            f"<input type=\"hidden\" name=\"csrf_token\" value=\"{csrf_esc}\">"
-            f"<input type=\"hidden\" name=\"token_index\" value=\"{idx}\">"
-            f"<button type=\"submit\" class=\"btn btn-danger btn-sm\">Delete</button>"
+            f'<td class="muted">{info["length"]:,} chars · {info["chunks"]} chunk{"s" if info["chunks"] != 1 else ""}</td>'
+            f'<td class="right">'
+            f'<form action="/delete-auth-token" method="post" onsubmit="return confirm(\'Delete token #{idx + 1}?\');">'
+            f'<input type="hidden" name="csrf_token" value="{csrf_esc}">'
+            f'<input type="hidden" name="token_index" value="{idx}">'
+            f'<button type="submit" class="btn btn-danger btn-sm">Delete</button>'
             f"</form></td>"
             f"</tr>"
         )
     tokens_table_html = (
-        "<div class=\"table-wrap\"><table><thead><tr><th>#</th><th>Status</th><th>Token</th><th>Size</th><th></th></tr></thead><tbody>"
+        '<div class="table-wrap"><table><thead><tr><th>#</th><th>Status</th><th>Token</th><th>Size</th><th></th></tr></thead><tbody>'
         + "\n".join(token_rows)
         + "</tbody></table></div>"
         if token_rows
@@ -719,19 +764,19 @@ def render_dashboard_html(
             f"<tr>"
             f"<td>{k_name}</td>"
             f"<td><code>{k_masked}</code></td>"
-            f"<td class=\"muted\">{k_rpm} rpm</td>"
-            f"<td class=\"muted\">{html.escape(k_created)}</td>"
-            f"<td class=\"right\"><div class=\"actions\" style=\"justify-content:flex-end\">"
-            f"<button type=\"button\" class=\"btn btn-sm\" data-copy=\"{k_val_esc}\" onclick=\"copyFromAttr(this)\">Copy</button>"
-            f"<form action=\"/delete-key\" method=\"post\" onsubmit=\"return confirm('Delete API key {k_name}?');\">"
-            f"<input type=\"hidden\" name=\"csrf_token\" value=\"{csrf_esc}\">"
-            f"<input type=\"hidden\" name=\"key_id\" value=\"{k_val_esc}\">"
-            f"<button type=\"submit\" class=\"btn btn-danger btn-sm\">Delete</button>"
+            f'<td class="muted">{k_rpm} rpm</td>'
+            f'<td class="muted">{html.escape(k_created)}</td>'
+            f'<td class="right"><div class="actions" style="justify-content:flex-end">'
+            f'<button type="button" class="btn btn-sm" data-copy="{k_val_esc}" onclick="copyFromAttr(this)">Copy</button>'
+            f'<form action="/delete-key" method="post" onsubmit="return confirm(\'Delete API key {k_name}?\');">'
+            f'<input type="hidden" name="csrf_token" value="{csrf_esc}">'
+            f'<input type="hidden" name="key_id" value="{k_val_esc}">'
+            f'<button type="submit" class="btn btn-danger btn-sm">Delete</button>'
             f"</form></div></td>"
             f"</tr>"
         )
     keys_table_html = (
-        "<div class=\"table-wrap\"><table><thead><tr><th>Name</th><th>Key</th><th>Limit</th><th>Created</th><th></th></tr></thead><tbody>"
+        '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Key</th><th>Limit</th><th>Created</th><th></th></tr></thead><tbody>'
         + "\n".join(key_rows)
         + "</tbody></table></div>"
         if key_rows
@@ -742,10 +787,10 @@ def render_dashboard_html(
     for model_name, cnt in top_usage:
         pct = max(2, int((cnt / max_usage) * 100))
         usage_rows.append(
-            f"<div class=\"usage-row\">"
-            f"<span class=\"name\">{html.escape(str(model_name))}</span>"
-            f"<div class=\"bar-track\"><div class=\"bar-fill\" style=\"width:{pct}%\"></div></div>"
-            f"<span class=\"count\">{int(cnt):,}</span>"
+            f'<div class="usage-row">'
+            f'<span class="name">{html.escape(str(model_name))}</span>'
+            f'<div class="bar-track"><div class="bar-fill" style="width:{pct}%"></div></div>'
+            f'<span class="count">{int(cnt):,}</span>'
             f"</div>"
         )
     usage_html = (
@@ -777,9 +822,7 @@ def render_dashboard_html(
         else _status("off", "Direct connection")
     )
     proxy_placeholder = (
-        "New proxy URL to replace the current one"
-        if proxy_url
-        else "socks5h://user:pass@host:1080"
+        "New proxy URL to replace the current one" if proxy_url else "socks5h://user:pass@host:1080"
     )
     bid_dodge_turns_esc = html.escape(str(bid_dodge_turns), quote=True)
     bid_dodge_status = (
@@ -823,7 +866,9 @@ def render_dashboard_html(
         if email_configured
         else ""
     )
-    cf_display = html.escape(_mask_secret(cf_clearance, prefix=10, suffix=6)) if cf_clearance else "Not set"
+    cf_display = (
+        html.escape(_mask_secret(cf_clearance, prefix=10, suffix=6)) if cf_clearance else "Not set"
+    )
     deployment_display = html.escape(deployment_id) if deployment_id else "Not detected"
     key_count = len([k for k in api_keys if isinstance(k, dict) and k.get("key")])
 
@@ -840,7 +885,7 @@ def render_dashboard_html(
     <div class="topbar">
       <div class="brand">
         <h1>LMArenaBridge</h1>
-        <span class="meta">{html.escape(git_info['commit'])} · up {html.escape(_format_uptime(now - SERVER_STARTED_AT))}</span>
+        <span class="meta">{html.escape(git_info["commit"])} · up {html.escape(_format_uptime(now - SERVER_STARTED_AT))}</span>
       </div>
       <div class="top-links">
         <a href="/debug" target="_blank" rel="noopener">/debug</a>
@@ -885,7 +930,7 @@ def render_dashboard_html(
             <div class="form-row">
               <div>
                 <label for="arena_email">Email</label>
-                <input type="email" id="arena_email" name="arena_email" value="{html.escape(str(config.get('arena_email') or ''), quote=True)}" autocomplete="username">
+                <input type="email" id="arena_email" name="arena_email" value="{html.escape(str(config.get("arena_email") or ""), quote=True)}" autocomplete="username">
               </div>
               <div>
                 <label for="arena_password">Password</label>

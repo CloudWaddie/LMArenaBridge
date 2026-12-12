@@ -36,4 +36,3 @@ class TestLocalStorageArenaAuthRecovery(BaseBridgeTest):
         for cookie in context.added:
             self.assertEqual(cookie.get("name"), "arena-auth-prod-v1")
             self.assertEqual(cookie.get("value"), injected)
-

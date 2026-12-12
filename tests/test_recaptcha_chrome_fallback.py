@@ -10,9 +10,11 @@ class TestRecaptchaChromeFallback(unittest.IsolatedAsyncioTestCase):
 
         chrome_mock = AsyncMock(return_value="token-123")
 
-        with patch.object(main, "get_config", return_value={}), patch.object(
-            main, "get_recaptcha_v3_token_with_chrome", chrome_mock
-        ), patch.object(main, "AsyncCamoufox") as camoufox_mock:
+        with (
+            patch.object(main, "get_config", return_value={}),
+            patch.object(main, "get_recaptcha_v3_token_with_chrome", chrome_mock),
+            patch.object(main, "AsyncCamoufox") as camoufox_mock,
+        ):
             token = await main.get_recaptcha_v3_token()
 
         self.assertEqual(token, "token-123")
@@ -22,4 +24,3 @@ class TestRecaptchaChromeFallback(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

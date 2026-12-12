@@ -30,7 +30,9 @@ class TestPr202ReviewFixes(BaseBridgeTest):
 
     def _client(self, host: str = "127.0.0.1") -> httpx.AsyncClient:
         transport = httpx.ASGITransport(app=self.main.app, client=(host, 12345))
-        return httpx.AsyncClient(transport=transport, base_url="http://test", follow_redirects=False)
+        return httpx.AsyncClient(
+            transport=transport, base_url="http://test", follow_redirects=False
+        )
 
     def test_socks_proxy_clients_construct(self) -> None:
         cfg = {"proxy_url": "socks5h://user:pass@proxy.example.com:1080"}
@@ -48,11 +50,18 @@ class TestPr202ReviewFixes(BaseBridgeTest):
             {"server": "socks5://proxy.example.com:1080"},
         )
         self.assertEqual(
-            await self.main.get_playwright_proxy({"proxy_url": "http://us%40er:" + "p%3Ass" + "@proxy.example.com"}),
-            {"server": "http://proxy.example.com:80", "username": "us@er", "password": ":".join(["p", "ss"])},
+            await self.main.get_playwright_proxy(
+                {"proxy_url": "http://us%40er:" + "p%3Ass" + "@proxy.example.com"}
+            ),
+            {
+                "server": "http://proxy.example.com:80",
+                "username": "us@er",
+                "password": ":".join(["p", "ss"]),
+            },
         )
         self.assertEqual(
-            await self.main.get_playwright_proxy({"proxy_url": "https://[::1]"}), {"server": "https://[::1]:443"}
+            await self.main.get_playwright_proxy({"proxy_url": "https://[::1]"}),
+            {"server": "https://[::1]:443"},
         )
         self.assertEqual(await self.main.browser_proxy_kwargs({"proxy_url": ""}), {})
         with self.assertRaises(ValueError):
@@ -69,7 +78,9 @@ class TestPr202ReviewFixes(BaseBridgeTest):
             self.assertNotIn(secret, str(proxy))
             self.assertEqual(await self.main.get_playwright_proxy({"proxy_url": upstream}), proxy)
 
-            bridge = proxy["server"].replace("http://", f"http://{proxy['username']}:{proxy['password']}@")
+            bridge = proxy["server"].replace(
+                "http://", f"http://{proxy['username']}:{proxy['password']}@"
+            )
             async with httpx.AsyncClient(proxy=bridge) as client:
                 r = await client.get(f"http://origin.test:{origin.port}/hello?x=1")
             self.assertEqual(r.status_code, 200)
@@ -77,7 +88,9 @@ class TestPr202ReviewFixes(BaseBridgeTest):
             self.assertEqual(socks.connections, [("origin.test", origin.port)])
 
             # CONNECT tunnel (what browsers use for https)
-            reader, writer = await asyncio.open_connection("127.0.0.1", int(proxy["server"].rsplit(":", 1)[1]))
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", int(proxy["server"].rsplit(":", 1)[1])
+            )
             auth = base64.b64encode(f"{proxy['username']}:{proxy['password']}".encode()).decode()
             writer.write(
                 f"CONNECT origin.test:{origin.port} HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n".encode()
@@ -89,16 +102,24 @@ class TestPr202ReviewFixes(BaseBridgeTest):
 
             # Bridge refuses unauthenticated local clients and reports bad upstream credentials.
             async with httpx.AsyncClient(proxy=proxy["server"]) as client:
-                self.assertEqual((await client.get(f"http://origin.test:{origin.port}/")).status_code, 407)
+                self.assertEqual(
+                    (await client.get(f"http://origin.test:{origin.port}/")).status_code, 407
+                )
             bad = await self.main.get_playwright_proxy(
                 {"proxy_url": f"socks5h://{user}:wrong@127.0.0.1:{socks.port}"}
             )
-            bad_url = bad["server"].replace("http://", f"http://{bad['username']}:{bad['password']}@")
+            bad_url = bad["server"].replace(
+                "http://", f"http://{bad['username']}:{bad['password']}@"
+            )
             async with httpx.AsyncClient(proxy=bad_url) as client:
-                self.assertEqual((await client.get(f"http://origin.test:{origin.port}/")).status_code, 502)
+                self.assertEqual(
+                    (await client.get(f"http://origin.test:{origin.port}/")).status_code, 502
+                )
             # A launch for another proxy setting must not disable a browser still using the first bridge.
             async with httpx.AsyncClient(proxy=bridge) as client:
-                self.assertEqual((await client.get(f"http://origin.test:{origin.port}/still")).text, "GET /still")
+                self.assertEqual(
+                    (await client.get(f"http://origin.test:{origin.port}/still")).text, "GET /still"
+                )
 
     def test_split_tokens_canonicalized_for_refresh_and_uploads(self) -> None:
         tok = _make_long_session_token(int(time.time()) - 60)
@@ -113,8 +134,14 @@ class TestPr202ReviewFixes(BaseBridgeTest):
         old = _make_long_session_token(int(time.time()) - 60)
         new = _make_long_session_token(int(time.time()) + 3600)
         self.setup_config({"password": FIXTURE_PW, "auth_tokens": [old[:3180], old[3180:]]})
-        with patch.object(self.main, "refresh_arena_auth_token_via_lmarena_http", AsyncMock(return_value=None)), \
-             patch.object(self.main, "refresh_arena_auth_token_via_supabase", AsyncMock(return_value=new)) as sb:
+        with (
+            patch.object(
+                self.main, "refresh_arena_auth_token_via_lmarena_http", AsyncMock(return_value=None)
+            ),
+            patch.object(
+                self.main, "refresh_arena_auth_token_via_supabase", AsyncMock(return_value=new)
+            ) as sb,
+        ):
             got = await self.main.maybe_refresh_expired_auth_tokens()
         self.assertEqual(got, new)
         sb.assert_awaited_once_with(old)
@@ -123,7 +150,9 @@ class TestPr202ReviewFixes(BaseBridgeTest):
     async def test_deleted_token_is_not_revived_from_browser_cookies(self) -> None:
         old = _make_long_session_token(int(time.time()) - 60)
         new = _make_long_session_token(int(time.time()) + 3600)
-        self.setup_config({"password": FIXTURE_PW, "auth_tokens": [old], "persist_arena_auth_cookie": True})
+        self.setup_config(
+            {"password": FIXTURE_PW, "auth_tokens": [old], "persist_arena_auth_cookie": True}
+        )
         from src import auth
 
         auth._persist_refreshed_auth_token(self.main.get_config(), old, new)
@@ -133,7 +162,9 @@ class TestPr202ReviewFixes(BaseBridgeTest):
 
         async with self._client() as client:
             csrf = await self._login(client)
-            r = await client.post("/delete-auth-token", data={"token_index": "0", "csrf_token": csrf})
+            r = await client.post(
+                "/delete-auth-token", data={"token_index": "0", "csrf_token": csrf}
+            )
             self.assertEqual(r.status_code, 303)
         cfg = self.main.get_config()
         self.assertEqual(cfg["auth_tokens"], [])
@@ -141,26 +172,40 @@ class TestPr202ReviewFixes(BaseBridgeTest):
             self.main.get_request_headers()
 
     def test_email_credentials_never_mix_sources(self) -> None:
-        with patch.dict("os.environ", {"LM_ARENA_EMAIL": "env@example.com", "LM_ARENA_PASSWORD": ARENA_PW}):
+        with patch.dict(
+            "os.environ", {"LM_ARENA_EMAIL": "env@example.com", "LM_ARENA_PASSWORD": ARENA_PW}
+        ):
             self.assertEqual(
                 self.main.get_arena_email_credentials({"arena_email": "dash@example.com"}),
                 ("env@example.com", ARENA_PW),
             )
             self.assertEqual(
                 self.main.get_arena_email_credentials(
-                    {"managed_account": {"address": "m@example.com", "password": FIXTURE_PW}, "arena_password": ARENA_PW}
+                    {
+                        "managed_account": {"address": "m@example.com", "password": FIXTURE_PW},
+                        "arena_password": ARENA_PW,
+                    }
                 ),
                 ("m@example.com", FIXTURE_PW),
             )
         with patch.dict("os.environ", {"LM_ARENA_EMAIL": "", "LM_ARENA_PASSWORD": ARENA_PW}):
-            self.assertEqual(self.main.get_arena_email_credentials({"arena_email": "dash@example.com"}), ("", ""))
+            self.assertEqual(
+                self.main.get_arena_email_credentials({"arena_email": "dash@example.com"}), ("", "")
+            )
 
     async def test_healthy_session_skips_email_sign_in(self) -> None:
         good = _make_long_session_token(int(time.time()) + 3600)
         self.setup_config(
-            {"password": FIXTURE_PW, "auth_tokens": [good], "arena_email": "a@example.com", "arena_password": ARENA_PW}
+            {
+                "password": FIXTURE_PW,
+                "auth_tokens": [good],
+                "arena_email": "a@example.com",
+                "arena_password": ARENA_PW,
+            }
         )
-        with patch.object(self.main, "sign_in_arena_email_via_http", AsyncMock(return_value="x")) as signin:
+        with patch.object(
+            self.main, "sign_in_arena_email_via_http", AsyncMock(return_value="x")
+        ) as signin:
             self.assertIsNone(await self.main.maybe_refresh_expired_auth_tokens())
         signin.assert_not_awaited()
 
@@ -232,13 +277,23 @@ class TestPr202ReviewFixes(BaseBridgeTest):
 
     async def test_stored_password_not_paired_with_new_email(self) -> None:
         self.setup_config(
-            {"password": FIXTURE_PW, "auth_tokens": [], "arena_email": "old@example.com", "arena_password": ARENA_PW}
+            {
+                "password": FIXTURE_PW,
+                "auth_tokens": [],
+                "arena_email": "old@example.com",
+                "arena_password": ARENA_PW,
+            }
         )
         async with self._client() as client:
             csrf = await self._login(client)
             r = await client.post(
                 "/save-arena-account",
-                data={"arena_email": "new@example.com", "arena_password": "", "action": "save", "csrf_token": csrf},
+                data={
+                    "arena_email": "new@example.com",
+                    "arena_password": "",
+                    "action": "save",
+                    "csrf_token": csrf,
+                },
             )
             self.assertIn("notice=account_incomplete", r.headers["location"])
         self.assertEqual(self.main.get_config()["arena_email"], "old@example.com")

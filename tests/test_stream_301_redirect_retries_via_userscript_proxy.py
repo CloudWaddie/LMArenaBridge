@@ -20,11 +20,15 @@ class TestStream301RedirectRetriesViaUserscriptProxy(BaseBridgeTest):
                 return FakeStreamContext(
                     FakeStreamResponse(
                         status_code=301,
-                        headers={"Location": "https://arena.ai/nextjs-api/stream/create-evaluation"},
+                        headers={
+                            "Location": "https://arena.ai/nextjs-api/stream/create-evaluation"
+                        },
                         text="",
                     )
                 )
-            raise AssertionError("httpx stream should not be used after redirect when userscript proxy is active")
+            raise AssertionError(
+                "httpx stream should not be used after redirect when userscript proxy is active"
+            )
 
         proxy_calls: dict[str, int] = {"count": 0}
         orig_proxy = self.main.fetch_lmarena_stream_via_userscript_proxy
@@ -68,14 +72,22 @@ class TestStream301RedirectRetriesViaUserscriptProxy(BaseBridgeTest):
         proxy_mock = AsyncMock(side_effect=_proxy_stream)
         sleep_mock = AsyncMock()
 
-        chrome_mock = AsyncMock(side_effect=AssertionError("Chrome fetch should not be used when userscript proxy is active"))
+        chrome_mock = AsyncMock(
+            side_effect=AssertionError(
+                "Chrome fetch should not be used when userscript proxy is active"
+            )
+        )
         camoufox_mock = AsyncMock(
-            side_effect=AssertionError("Camoufox fetch should not be used when userscript proxy is active")
+            side_effect=AssertionError(
+                "Camoufox fetch should not be used when userscript proxy is active"
+            )
         )
 
         with (
             patch.object(self.main, "get_models") as get_models_mock,
-            patch.object(self.main, "refresh_recaptcha_token", AsyncMock(return_value="recaptcha-token")),
+            patch.object(
+                self.main, "refresh_recaptcha_token", AsyncMock(return_value="recaptcha-token")
+            ),
             patch.object(self.main, "fetch_lmarena_stream_via_userscript_proxy", proxy_mock),
             patch.object(self.main, "fetch_lmarena_stream_via_chrome", chrome_mock),
             patch.object(self.main, "fetch_lmarena_stream_via_camoufox", camoufox_mock),
@@ -117,4 +129,3 @@ class TestStream301RedirectRetriesViaUserscriptProxy(BaseBridgeTest):
 
 if __name__ == "__main__":
     unittest.main()
-

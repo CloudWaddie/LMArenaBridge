@@ -19,7 +19,7 @@ class TestCamoufoxProxyAnonymousSignup(BaseBridgeTest):
                 self.assertEqual(payload.get("turnstileToken"), "turnstile-token-1")
                 self.assertEqual(payload.get("recaptchaToken"), "recaptcha-token-1")
                 self.assertEqual(payload.get("provisionalUserId"), "provisional-user-id-1")
-                return {"status": 200, "ok": True, "body": "{\"user\": {\"id\": \"u\"}}"}
+                return {"status": 200, "ok": True, "body": '{"user": {"id": "u"}}'}
 
             raise AssertionError(f"Unexpected evaluate script: {str(script)[:120]}")
 
@@ -34,4 +34,3 @@ class TestCamoufoxProxyAnonymousSignup(BaseBridgeTest):
 
         self.assertIsInstance(resp, dict)
         self.assertEqual(resp.get("status"), 200)
-

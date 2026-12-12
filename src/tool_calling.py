@@ -11,11 +11,12 @@ native `tools` or `messages[]` fields. This module:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import uuid
-from typing import Any, Optional
+from typing import Any
 
 VALID_TOOL_CALLING_MODES = ("json", "xml", "off", "error")
 DEFAULT_TOOL_CALLING_MODE = "json"
@@ -24,13 +25,17 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IG
 _XML_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
 
 
-def get_tool_calling_mode(config: Optional[dict] = None) -> str:
+def get_tool_calling_mode(config: dict | None = None) -> str:
     """Resolve active tool calling mode from LM_TOOL_CALLING_MODE env or config (default: 'json')."""
-    raw = str(
-        os.environ.get("LM_TOOL_CALLING_MODE")
-        or (config.get("tool_calling_mode") if isinstance(config, dict) else "")
-        or DEFAULT_TOOL_CALLING_MODE
-    ).strip().lower()
+    raw = (
+        str(
+            os.environ.get("LM_TOOL_CALLING_MODE")
+            or (config.get("tool_calling_mode") if isinstance(config, dict) else "")
+            or DEFAULT_TOOL_CALLING_MODE
+        )
+        .strip()
+        .lower()
+    )
     return raw if raw in VALID_TOOL_CALLING_MODES else DEFAULT_TOOL_CALLING_MODE
 
 
@@ -51,14 +56,19 @@ def _coerce_text(content: Any) -> str:
                 elif btype == "tool_result":
                     parts.append(_coerce_text(item.get("content")))
                 elif btype == "tool_use":
-                    parts.append(json.dumps({"name": item.get("name"), "arguments": item.get("input", {})}, ensure_ascii=False))
+                    parts.append(
+                        json.dumps(
+                            {"name": item.get("name"), "arguments": item.get("input", {})},
+                            ensure_ascii=False,
+                        )
+                    )
                 elif "text" in item:
                     parts.append(str(item.get("text") or ""))
         return "\n".join(p for p in parts if p)
     return str(content)
 
 
-def extract_tool_names(tools: Optional[list[dict]]) -> set[str]:
+def extract_tool_names(tools: list[dict] | None) -> set[str]:
     names: set[str] = set()
     for tool in tools or []:
         if not isinstance(tool, dict):
@@ -70,7 +80,7 @@ def extract_tool_names(tools: Optional[list[dict]]) -> set[str]:
 
 
 def format_tools_instructions(
-    tools: Optional[list[dict]],
+    tools: list[dict] | None,
     tool_choice: Any = None,
     *,
     mode: str = DEFAULT_TOOL_CALLING_MODE,
@@ -110,19 +120,15 @@ def format_tools_instructions(
         )
     else:
         fmt = (
-            'To call one or more tools, respond with a fenced JSON block of the exact shape:\n'
+            "To call one or more tools, respond with a fenced JSON block of the exact shape:\n"
             '```json\n{"tool_calls": [{"name": "<tool_name>", "arguments": {<json_args>}}]}\n```\n'
             "Do not fabricate tool results; wait for the tool output to be provided."
         )
 
-    return (
-        "Available tools:\n"
-        f"{json.dumps(specs, ensure_ascii=False)}\n"
-        f"{fmt}{choice_note}"
-    )
+    return f"Available tools:\n{json.dumps(specs, ensure_ascii=False)}\n{fmt}{choice_note}"
 
 
-def _format_single_message(msg: dict, *, override_text: Optional[str] = None) -> str:
+def _format_single_message(msg: dict, *, override_text: str | None = None) -> str:
     role = str(msg.get("role") or "user").lower()
     text = override_text if override_text is not None else _coerce_text(msg.get("content"))
     if role == "tool":
@@ -138,13 +144,13 @@ def _format_single_message(msg: dict, *, override_text: Optional[str] = None) ->
                 if isinstance(fn, dict) and fn.get("name"):
                     args = fn.get("arguments", "{}")
                     if isinstance(args, str):
-                        try:
+                        with contextlib.suppress(Exception):
                             args = json.loads(args)
-                        except Exception:
-                            pass
                     calls_compact.append({"name": fn["name"], "arguments": args})
             if calls_compact:
-                parts.append(f"```json\n{json.dumps({'tool_calls': calls_compact}, ensure_ascii=False)}\n```")
+                parts.append(
+                    f"```json\n{json.dumps({'tool_calls': calls_compact}, ensure_ascii=False)}\n```"
+                )
         return "Assistant:\n" + "\n".join(parts)
     return f"User:\n{text}"
 
@@ -154,7 +160,7 @@ def build_prompt_from_messages(
     last_message_text: str,
     *,
     is_followup_session: bool = False,
-    tools: Optional[list[dict]] = None,
+    tools: list[dict] | None = None,
     tool_choice: Any = None,
     tool_mode: str = DEFAULT_TOOL_CALLING_MODE,
     max_length: int = 113567,
@@ -187,8 +193,14 @@ def build_prompt_from_messages(
     header = "\n\n".join(header_parts)
 
     if len(non_system) <= 1:
-        body = last_message_text if non_system and non_system[0].get("role") == "user" else (
-            _format_single_message(non_system[0], override_text=last_message_text) if non_system else ""
+        body = (
+            last_message_text
+            if non_system and non_system[0].get("role") == "user"
+            else (
+                _format_single_message(non_system[0], override_text=last_message_text)
+                if non_system
+                else ""
+            )
         )
         return f"{header}\n\n{body}".strip() if header else body
 
@@ -211,14 +223,18 @@ def build_prompt_from_messages(
     return prompt
 
 
-def _normalize_tool_call_item(item: Any, allowed_names: Optional[set[str]]) -> Optional[dict]:
+def _normalize_tool_call_item(item: Any, allowed_names: set[str] | None) -> dict | None:
     if not isinstance(item, dict):
         return None
     name = str(item.get("name") or "").strip()
     if not name or (allowed_names and name not in allowed_names):
         return None
     args = item.get("arguments", item.get("input", {}))
-    args_str = args if isinstance(args, str) else json.dumps(args if args is not None else {}, ensure_ascii=False)
+    args_str = (
+        args
+        if isinstance(args, str)
+        else json.dumps(args if args is not None else {}, ensure_ascii=False)
+    )
     return {
         "id": f"call_{uuid.uuid4().hex[:24]}",
         "type": "function",
@@ -230,7 +246,7 @@ def parse_tool_calls_from_text(
     text: str,
     *,
     mode: str = DEFAULT_TOOL_CALLING_MODE,
-    allowed_names: Optional[set[str]] = None,
+    allowed_names: set[str] | None = None,
 ) -> tuple[str, list[dict]]:
     """Extract OpenAI-format tool_calls from model text according to `mode` ('json' or 'xml')."""
     if not text or mode not in ("json", "xml"):
@@ -245,7 +261,11 @@ def parse_tool_calls_from_text(
                 obj = json.loads(m.group(1))
             except Exception:
                 continue
-            items = obj.get("tool_calls") if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list) else [obj]
+            items = (
+                obj.get("tool_calls")
+                if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list)
+                else [obj]
+            )
             parsed = [tc for it in items if (tc := _normalize_tool_call_item(it, allowed_names))]
             if parsed:
                 found.extend(parsed)
@@ -257,7 +277,11 @@ def parse_tool_calls_from_text(
             except Exception:
                 continue
             if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
-                parsed = [tc for it in obj["tool_calls"] if (tc := _normalize_tool_call_item(it, allowed_names))]
+                parsed = [
+                    tc
+                    for it in obj["tool_calls"]
+                    if (tc := _normalize_tool_call_item(it, allowed_names))
+                ]
                 if parsed:
                     found.extend(parsed)
                     spans_to_strip.append(m.span())
@@ -275,7 +299,11 @@ def parse_tool_calls_from_text(
                 except Exception:
                     obj = None
                 if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
-                    parsed = [tc for it in obj["tool_calls"] if (tc := _normalize_tool_call_item(it, allowed_names))]
+                    parsed = [
+                        tc
+                        for it in obj["tool_calls"]
+                        if (tc := _normalize_tool_call_item(it, allowed_names))
+                    ]
                     if parsed:
                         return "", parsed
 

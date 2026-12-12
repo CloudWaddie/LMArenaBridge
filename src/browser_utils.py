@@ -10,6 +10,7 @@ Handles:
 """
 
 import asyncio
+import contextlib
 import os
 import sys
 from typing import Optional
@@ -142,10 +143,9 @@ def _windows_apply_window_mode_by_title_substring(title_substring: str, mode: st
                         SetWindowLongPtr(hwnd, GWL_EXSTYLE, long_ptr_t(desired_exstyle))
                 except Exception as ex:
                     from . import main as _main  # late import to avoid circularity
-                    try:
+
+                    with contextlib.suppress(Exception):
                         _main.debug_print(f"Windows hide mode exstyle update failed: {ex}")
-                    except Exception:
-                        pass
                 SetWindowPos(
                     hwnd,
                     0,
@@ -158,7 +158,9 @@ def _windows_apply_window_mode_by_title_substring(title_substring: str, mode: st
             elif normalized_mode == "minimize":
                 ShowWindow(hwnd, SW_MINIMIZE)
             elif normalized_mode == "offscreen":
-                SetWindowPos(hwnd, 0, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+                SetWindowPos(
+                    hwnd, 0, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+                )
         except Exception:
             return True
         return True
@@ -259,15 +261,16 @@ async def click_turnstile(page) -> bool:
     Based on gpt4free logic.
     """
     from . import main as _main  # late import to avoid circularity
+
     _main.debug_print("  🖱️  Attempting to click Cloudflare Turnstile...")
     try:
         # Common selectors used by LMArena's Turnstile implementation
         selectors = [
-            '#lm-bridge-turnstile',
-            '#lm-bridge-turnstile iframe',
-            '#cf-turnstile',
+            "#lm-bridge-turnstile",
+            "#lm-bridge-turnstile iframe",
+            "#cf-turnstile",
             'iframe[src*="challenges.cloudflare.com"]',
-            '[style*="display: grid"] iframe'  # The grid style often wraps the checkbox
+            '[style*="display: grid"] iframe',  # The grid style often wraps the checkbox
         ]
 
         for selector in selectors:
@@ -330,8 +333,8 @@ async def click_turnstile(page) -> bool:
                 except Exception:
                     box = None
                 if box:
-                    x = box['x'] + (box['width'] / 2)
-                    y = box['y'] + (box['height'] / 2)
+                    x = box["x"] + (box["width"] / 2)
+                    y = box["y"] + (box["height"] / 2)
                     _main.debug_print(f"  🎯 Found widget at {x},{y}. Clicking...")
                     await page.mouse.click(x, y)
                     await asyncio.sleep(2)
@@ -361,10 +364,8 @@ async def safe_page_evaluate(page, script: str, arg=_UNSET, retries: int = 3):
         except Exception as e:
             last_exc = e
             if is_execution_context_destroyed_error(e) and attempt < retries - 1:
-                try:
+                with contextlib.suppress(Exception):
                     await page.wait_for_load_state("domcontentloaded")
-                except Exception:
-                    pass
                 await asyncio.sleep(0.25)
                 continue
             raise
@@ -382,7 +383,9 @@ def _consume_background_task_exception(task: "asyncio.Task") -> None:
         pass
 
 
-async def _cancel_background_task(task: Optional["asyncio.Task"], *, timeout_seconds: float = 1.0) -> None:
+async def _cancel_background_task(
+    task: Optional["asyncio.Task"], *, timeout_seconds: float = 1.0
+) -> None:
     if task is None:
         return
     if task.done():
@@ -402,7 +405,5 @@ async def _cancel_background_task(task: Optional["asyncio.Task"], *, timeout_sec
     if task.done():
         _consume_background_task_exception(task)
     else:
-        try:
+        with contextlib.suppress(Exception):
             task.add_done_callback(_consume_background_task_exception)
-        except Exception:
-            pass

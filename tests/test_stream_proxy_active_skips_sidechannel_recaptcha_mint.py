@@ -55,11 +55,15 @@ class TestStreamProxyActiveSkipsSidechannelRecaptchaMint(BaseBridgeTest):
         chrome_mock = AsyncMock(return_value=None)
 
         def _fail_if_httpx_stream_called(self, method, url, json=None, headers=None, timeout=None):  # noqa: ARG001
-            raise AssertionError("httpx.AsyncClient.stream should not be called when userscript proxy is active")
+            raise AssertionError(
+                "httpx.AsyncClient.stream should not be called when userscript proxy is active"
+            )
 
         with (
             patch.object(self.main, "get_models") as get_models_mock,
-            patch.object(self.main, "refresh_recaptcha_token", AsyncMock(return_value="recaptcha-1")),
+            patch.object(
+                self.main, "refresh_recaptcha_token", AsyncMock(return_value="recaptcha-1")
+            ),
             patch.object(self.main, "fetch_lmarena_stream_via_userscript_proxy", proxy_mock),
             patch.object(self.main, "fetch_lmarena_stream_via_camoufox", camoufox_mock),
             patch.object(self.main, "fetch_lmarena_stream_via_chrome", chrome_mock),
@@ -102,4 +106,3 @@ class TestStreamProxyActiveSkipsSidechannelRecaptchaMint(BaseBridgeTest):
 
 if __name__ == "__main__":
     unittest.main()
-

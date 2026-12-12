@@ -66,7 +66,9 @@ class TestStreamNoAuthTokenPrefersUserscriptProxy(BaseBridgeTest):
         chrome_mock = AsyncMock(return_value=None)
 
         def _fail_if_httpx_stream_called(self, method, url, json=None, headers=None, timeout=None):  # noqa: ARG001
-            raise AssertionError("httpx.AsyncClient.stream should not be called when proxy is active")
+            raise AssertionError(
+                "httpx.AsyncClient.stream should not be called when proxy is active"
+            )
 
         with (
             patch.object(self.main, "get_models") as get_models_mock,
@@ -112,4 +114,3 @@ class TestStreamNoAuthTokenPrefersUserscriptProxy(BaseBridgeTest):
 
 if __name__ == "__main__":
     unittest.main()
-

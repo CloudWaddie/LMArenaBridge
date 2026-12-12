@@ -26,7 +26,9 @@ class TestCamoufoxWindowMode(BaseBridgeTest):
 
         with (
             patch.object(self.main, "_is_windows", return_value=True),
-            patch.object(self.main, "_windows_apply_window_mode_by_title_substring", return_value=True) as hide,
+            patch.object(
+                self.main, "_windows_apply_window_mode_by_title_substring", return_value=True
+            ) as hide,
         ):
             await self.main._maybe_apply_camoufox_window_mode(
                 page,
@@ -36,7 +38,9 @@ class TestCamoufoxWindowMode(BaseBridgeTest):
                 headless=False,
             )
 
-            self.assertTrue(page.evaluate_calls, "Expected page.evaluate to be called to set the title marker")
+            self.assertTrue(
+                page.evaluate_calls, "Expected page.evaluate to be called to set the title marker"
+            )
             args, _kwargs = page.evaluate_calls[0]
             self.assertIn("document.title", str(args[0]))
             self.assertEqual("TEST_TITLE", args[1])
@@ -57,7 +61,9 @@ class TestCamoufoxWindowMode(BaseBridgeTest):
 
         with (
             patch.object(self.main, "_is_windows", return_value=True),
-            patch.object(self.main, "_windows_apply_window_mode_by_title_substring", return_value=True),
+            patch.object(
+                self.main, "_windows_apply_window_mode_by_title_substring", return_value=True
+            ),
         ):
             await self.main._maybe_apply_camoufox_window_mode(
                 page1,
@@ -79,7 +85,9 @@ class TestCamoufoxWindowMode(BaseBridgeTest):
 
         with (
             patch.object(self.main, "_is_windows", return_value=True),
-            patch.object(self.main, "_windows_apply_window_mode_by_title_substring", return_value=True) as hide,
+            patch.object(
+                self.main, "_windows_apply_window_mode_by_title_substring", return_value=True
+            ) as hide,
         ):
             await self.main._maybe_apply_camoufox_window_mode(
                 page,
@@ -171,8 +179,13 @@ class TestCamoufoxWindowMode(BaseBridgeTest):
             self.assertTrue(matched, "Expected hide helper to find and process dummy window")
 
             exstyle = int(GetWindowLongPtr(hwnd, GWL_EXSTYLE) or 0) & 0xFFFFFFFF
-            self.assertTrue(exstyle & WS_EX_TOOLWINDOW, f"Expected WS_EX_TOOLWINDOW in exstyle: 0x{exstyle:08x}")
-            self.assertFalse(exstyle & WS_EX_APPWINDOW, f"Expected WS_EX_APPWINDOW cleared in exstyle: 0x{exstyle:08x}")
+            self.assertTrue(
+                exstyle & WS_EX_TOOLWINDOW, f"Expected WS_EX_TOOLWINDOW in exstyle: 0x{exstyle:08x}"
+            )
+            self.assertFalse(
+                exstyle & WS_EX_APPWINDOW,
+                f"Expected WS_EX_APPWINDOW cleared in exstyle: 0x{exstyle:08x}",
+            )
 
             rect = RECT()
             self.assertTrue(GetWindowRect(hwnd, ctypes.byref(rect)), "GetWindowRect failed")
@@ -190,7 +203,9 @@ class TestCamoufoxWindowMode(BaseBridgeTest):
 
         with (
             patch.object(self.main, "_is_windows", return_value=True),
-            patch.object(self.main, "_windows_apply_window_mode_by_title_substring", return_value=True) as hide,
+            patch.object(
+                self.main, "_windows_apply_window_mode_by_title_substring", return_value=True
+            ) as hide,
         ):
             await self.main._maybe_apply_camoufox_window_mode(
                 page,
@@ -202,4 +217,3 @@ class TestCamoufoxWindowMode(BaseBridgeTest):
 
             self.assertEqual(page.evaluate_calls, [])
             hide.assert_not_called()
-

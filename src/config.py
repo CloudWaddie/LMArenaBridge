@@ -3,12 +3,12 @@ Configuration management for LMArenaBridge.
 Handles loading, saving, and managing configuration.
 """
 
+import contextlib
 import json
 import os
-from typing import Dict, Any
+from typing import Any
 
 from . import constants
-
 
 # Global state
 _current_config_file: str = constants.CONFIG_FILE
@@ -21,15 +21,15 @@ def get_config() -> dict:
     Returns a dictionary with all configuration values.
     """
     global _current_token_index
-    
+
     # Reset token index if config file changed
     if _current_token_index != 0:
         global_state = _get_global_state()
         if global_state.get("_last_config_file") != _current_config_file:
             _current_token_index = 0
-    
+
     try:
-        with open(_current_config_file, "r") as f:
+        with open(_current_config_file) as f:
             config = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         config = {}
@@ -38,7 +38,7 @@ def get_config() -> dict:
 
     # Ensure default keys exist
     _apply_config_defaults(config)
-    
+
     return config
 
 
@@ -60,7 +60,7 @@ def _apply_config_defaults(config: dict) -> None:
     config.setdefault("camoufox_fetch_window_mode", constants.DEFAULT_CAMOUFOX_FETCH_WINDOW_MODE)
     config.setdefault("bid_dodge_turns", constants.DEFAULT_BID_DODGE_TURNS)
     config.setdefault("chrome_fetch_window_mode", constants.DEFAULT_CHROME_FETCH_WINDOW_MODE)
-    
+
     # Normalize api_keys
     if isinstance(config.get("api_keys"), list):
         normalized_keys = []
@@ -81,7 +81,7 @@ def _apply_config_defaults(config: dict) -> None:
 def save_config(config: dict, *, preserve_auth_tokens: bool = True) -> None:
     """
     Save configuration to file.
-    
+
     Args:
         config: Configuration dictionary to save
         preserve_auth_tokens: If True, don't overwrite auth tokens from disk
@@ -89,7 +89,7 @@ def save_config(config: dict, *, preserve_auth_tokens: bool = True) -> None:
     try:
         if preserve_auth_tokens:
             try:
-                with open(_current_config_file, "r") as f:
+                with open(_current_config_file) as f:
                     on_disk = json.load(f)
             except Exception:
                 on_disk = None
@@ -101,36 +101,34 @@ def save_config(config: dict, *, preserve_auth_tokens: bool = True) -> None:
                     config["auth_token"] = str(on_disk.get("auth_token") or "")
 
         # usage_stats will be set by the caller
-        
+
         tmp_path = f"{_current_config_file}.tmp"
         # config.json holds live Arena session cookies and the dashboard password.
         with open(tmp_path, "w") as f:
             json.dump(config, f, indent=4)
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
         os.replace(tmp_path, _current_config_file)
     except Exception as e:
         print(f"Error saving config: {e}")
 
 
 # Global state storage (for cross-module state)
-_global_state: Dict[str, Any] = {}
+_global_state: dict[str, Any] = {}
 
 
-def _get_global_state() -> Dict[str, Any]:
+def _get_global_state() -> dict[str, Any]:
     """Get the global state dictionary."""
     return _global_state
 
 
-
 # === Model management ===
+
 
 def get_models() -> list:
     """Load models from file."""
     try:
-        with open(constants.MODELS_FILE, "r") as f:
+        with open(constants.MODELS_FILE) as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return []

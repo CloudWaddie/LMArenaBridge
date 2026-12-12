@@ -98,11 +98,13 @@ class TestSafePageEvaluate(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self, exc_type, exc, tb):
                 return False
 
-        with patch("src.main.get_recaptcha_v3_token_with_chrome", AsyncMock(return_value=None)), \
-             patch("src.main.get_config", return_value={"recaptcha_sitekey": "6Ltest_sitekey_123"}), \
-             patch("src.main.AsyncCamoufox", return_value=_FakeCamoufoxCtx()), \
-             patch("src.recaptcha.asyncio.sleep", AsyncMock()), \
-             patch("src.main.asyncio.sleep", AsyncMock()):
+        with (
+            patch("src.main.get_recaptcha_v3_token_with_chrome", AsyncMock(return_value=None)),
+            patch("src.main.get_config", return_value={"recaptcha_sitekey": "6Ltest_sitekey_123"}),
+            patch("src.main.AsyncCamoufox", return_value=_FakeCamoufoxCtx()),
+            patch("src.recaptcha.asyncio.sleep", AsyncMock()),
+            patch("src.main.asyncio.sleep", AsyncMock()),
+        ):
             token = await main.get_recaptcha_v3_token()
 
         self.assertEqual(token, "x" * 200)
@@ -113,4 +115,3 @@ class TestSafePageEvaluate(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

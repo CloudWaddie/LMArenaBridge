@@ -67,11 +67,11 @@ jobs:
       - name: Install linters
         run: pip install ruff
 
-      # Gate on real defect classes (undefined names, broken syntax, bad
-      # noqa/type annotations). Full style enforcement lands once the
-      # formatting sweep in the follow-up PR is merged.
-      - name: Ruff (errors)
-        run: ruff check --select E9,F63,F7,F82 src/ tests/
+      - name: Ruff
+        run: ruff check src/ tests/
+
+      - name: Ruff format
+        run: ruff format --check src/ tests/
 
   security:
     name: Security

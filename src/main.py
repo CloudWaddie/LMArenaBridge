@@ -1,134 +1,105 @@
 import asyncio
-import builtins as _builtins
-import json
-import os
-import re
-import sys
-import uuid
-import time
-import secrets
 import base64
-import mimetypes
-import ipaddress
+import builtins as _builtins
 import hashlib
 import hmac
+import ipaddress
+import json
 import math
+import mimetypes
+import os
+import re
+import secrets
+import sys
+import time
+import uuid
 from collections import defaultdict
-from contextlib import asynccontextmanager, AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, Dict, List
-from datetime import datetime, timezone, timedelta
-from urllib.parse import urlsplit, urlparse, parse_qs
-
-import uvicorn
-from camoufox.async_api import AsyncCamoufox
-from fastapi import FastAPI, HTTPException, Depends, status, Form, Header, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
-from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
-from fastapi.security import APIKeyHeader
+from typing import Any, Optional
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 import httpx
 import requests
+import uvicorn
+from camoufox.async_api import AsyncCamoufox
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import APIKeyHeader
+from pydantic import BaseModel
+from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
+
+from . import config as _config_module
 
 # Import from modularized modules
 from . import constants
-from . import config as _config_module
+from . import dashboard as _dashboard_module
 from . import state as _state_module
-from .config import get_models, save_models
+from .auth import (
+    ARENA_AUTH_COOKIE_CHUNK_SIZE,
+    ARENA_AUTH_REFRESH_LOCK,
+    _capture_ephemeral_arena_auth_token_from_cookies,
+    _combine_split_arena_auth_cookies,
+    _decode_arena_auth_session_token,
+    _decode_jwt_payload,
+    _derive_supabase_auth_base_url_from_arena_auth_token,
+    _extract_set_cookie_headers,
+    _format_arena_auth_cookie_pairs,
+    _parse_set_cookie_pairs,
+    _upsert_browser_session_into_config,
+    browser_proxy_kwargs,
+    canonicalize_auth_tokens,
+    extract_supabase_anon_key_from_text,
+    get_arena_auth_token_expiry_epoch,
+    get_arena_email_credentials,
+    get_httpx_proxy_kwargs,
+    get_next_auth_token,
+    get_playwright_proxy,
+    get_proxy_url,
+    get_request_headers_with_token,
+    get_requests_proxies,
+    is_arena_auth_token_expired,
+    is_probably_valid_arena_auth_token,
+    is_truncated_arena_auth_token,
+    mask_proxy_url,
+    maybe_build_arena_auth_cookie_from_signup_response_body,
+    maybe_refresh_expired_auth_tokens,
+    maybe_refresh_expired_auth_tokens_via_lmarena_http,
+    normalize_arena_auth_token_input,
+    normalize_proxy_url,
+    normalize_user_agent_value,
+    refresh_arena_auth_token_via_lmarena_http,
+    refresh_arena_auth_token_via_supabase,
+    remove_auth_token,
+    sign_in_arena_email_via_http,
+    try_refresh_arena_auth_token,
+    validate_proxy_url,
+)
 from .browser_utils import (
+    _cancel_background_task,
+    _consume_background_task_exception,
     _is_windows,
+    _maybe_apply_camoufox_window_mode,
     _normalize_camoufox_window_mode,
     _windows_apply_window_mode_by_title_substring,
-    _maybe_apply_camoufox_window_mode,
     click_turnstile,
     is_execution_context_destroyed_error,
     safe_page_evaluate,
-    _consume_background_task_exception,
-    _cancel_background_task,
 )
+from .config import get_models, save_models
 from .recaptcha import (
-    extract_recaptcha_params_from_text,
-    get_recaptcha_settings,
-    _mint_recaptcha_v3_token_in_page,
     _camoufox_proxy_signup_anonymous_user,
-    _set_provisional_user_id_in_browser,
     _maybe_inject_arena_auth_cookie_from_localstorage,
+    _mint_recaptcha_v3_token_in_page,
+    _set_provisional_user_id_in_browser,
+    extract_recaptcha_params_from_text,
     find_chrome_executable,
-    get_recaptcha_v3_token_with_chrome,
-    get_recaptcha_v3_token,
-    refresh_recaptcha_token,
     get_cached_recaptcha_token,
-)
-from .auth import (
-    ARENA_AUTH_COOKIE_CHUNK_SIZE,
-    _format_arena_auth_cookie_pairs,
-    is_truncated_arena_auth_token,
-    normalize_arena_auth_token_input,
-    _combine_split_arena_auth_cookies,
-    _capture_ephemeral_arena_auth_token_from_cookies,
-    _upsert_browser_session_into_config,
-    normalize_user_agent_value,
-    get_request_headers_with_token,
-    _decode_arena_auth_session_token,
-    maybe_build_arena_auth_cookie_from_signup_response_body,
-    _decode_jwt_payload,
-    extract_supabase_anon_key_from_text,
-    _derive_supabase_auth_base_url_from_arena_auth_token,
-    get_arena_auth_token_expiry_epoch,
-    is_arena_auth_token_expired,
-    is_probably_valid_arena_auth_token,
-    _extract_set_cookie_headers,
-    _parse_set_cookie_pairs,
-    normalize_proxy_url,
-    validate_proxy_url,
-    mask_proxy_url,
-    get_proxy_url,
-    get_requests_proxies,
-    get_httpx_proxy_kwargs,
-    get_playwright_proxy,
-    browser_proxy_kwargs,
-    canonicalize_auth_tokens,
-    get_arena_email_credentials,
-    sign_in_arena_email_via_http,
-    refresh_arena_auth_token_via_lmarena_http,
-    refresh_arena_auth_token_via_supabase,
-    maybe_refresh_expired_auth_tokens_via_lmarena_http,
-    maybe_refresh_expired_auth_tokens,
-    try_refresh_arena_auth_token,
-    get_next_auth_token,
-    remove_auth_token,
-    ARENA_AUTH_REFRESH_LOCK,
-)
-from . import dashboard as _dashboard_module
-
-from .transport import (
-    BrowserFetchStreamResponse,
-    UserscriptProxyStreamResponse,
-    _touch_userscript_poll,
-    _get_userscript_proxy_queue,
-    _userscript_proxy_is_active,
-    _userscript_proxy_check_secret,
-    _cleanup_userscript_proxy_jobs,
-    _mark_userscript_proxy_inactive,
-    _finalize_userscript_proxy_job,
-    _detect_arena_origin,
-    _arena_origin_candidates,
-    _arena_auth_cookie_specs,
-    _provisional_user_id_cookie_specs,
-    _get_arena_context_cookies,
-    _normalize_userscript_proxy_url,
-    fetch_lmarena_stream_via_userscript_proxy,
-    fetch_lmarena_stream_via_chrome,
-    fetch_lmarena_stream_via_camoufox,
-    fetch_via_proxy_queue,
-    push_proxy_chunk,
-    camoufox_proxy_worker,
-)
-
-from .vision_solver import (
-    solve_recaptcha_v2_challenge,
-    VisionSolverConfig,
-    VISION_SOLVER_AVAILABLE,
+    get_recaptcha_settings,
+    get_recaptcha_v3_token,
+    get_recaptcha_v3_token_with_chrome,
+    refresh_recaptcha_token,
 )
 from .tool_calling import (
     anthropic_to_openai_request,
@@ -137,6 +108,34 @@ from .tool_calling import (
     get_tool_calling_mode,
     openai_response_to_anthropic,
     parse_tool_calls_from_text,
+)
+from .transport import (
+    BrowserFetchStreamResponse,
+    UserscriptProxyStreamResponse,
+    _arena_auth_cookie_specs,
+    _arena_origin_candidates,
+    _cleanup_userscript_proxy_jobs,
+    _detect_arena_origin,
+    _finalize_userscript_proxy_job,
+    _get_arena_context_cookies,
+    _get_userscript_proxy_queue,
+    _mark_userscript_proxy_inactive,
+    _normalize_userscript_proxy_url,
+    _provisional_user_id_cookie_specs,
+    _touch_userscript_poll,
+    _userscript_proxy_check_secret,
+    _userscript_proxy_is_active,
+    camoufox_proxy_worker,
+    fetch_lmarena_stream_via_camoufox,
+    fetch_lmarena_stream_via_chrome,
+    fetch_lmarena_stream_via_userscript_proxy,
+    fetch_via_proxy_queue,
+    push_proxy_chunk,
+)
+from .vision_solver import (
+    VISION_SOLVER_AVAILABLE,
+    VisionSolverConfig,
+    solve_recaptcha_v2_challenge,
 )
 
 # Aliases for backward compatibility
@@ -165,9 +164,13 @@ RATE_LIMIT_WINDOW_SECONDS = constants.RATE_LIMIT_WINDOW_SECONDS
 DEFAULT_BID_DODGE_TURNS = constants.DEFAULT_BID_DODGE_TURNS
 MAX_BID_DODGE_TURNS = constants.MAX_BID_DODGE_TURNS
 BID_DODGE_SEARCH_BUDGET_S = constants.BID_DODGE_SEARCH_BUDGET_S
-DEFAULT_USERSCRIPT_PROXY_POLL_TIMEOUT_SECONDS = constants.DEFAULT_USERSCRIPT_PROXY_POLL_TIMEOUT_SECONDS
+DEFAULT_USERSCRIPT_PROXY_POLL_TIMEOUT_SECONDS = (
+    constants.DEFAULT_USERSCRIPT_PROXY_POLL_TIMEOUT_SECONDS
+)
 DEFAULT_USERSCRIPT_PROXY_JOB_TTL_SECONDS = constants.DEFAULT_USERSCRIPT_PROXY_JOB_TTL_SECONDS
-USERSCRIPT_PROXY_ACTIVE_WINDOW_BUFFER_SECONDS = constants.USERSCRIPT_PROXY_ACTIVE_WINDOW_BUFFER_SECONDS
+USERSCRIPT_PROXY_ACTIVE_WINDOW_BUFFER_SECONDS = (
+    constants.USERSCRIPT_PROXY_ACTIVE_WINDOW_BUFFER_SECONDS
+)
 USERSCRIPT_PROXY_JOB_TTL_MAX_SECONDS = constants.USERSCRIPT_PROXY_JOB_TTL_MAX_SECONDS
 DEFAULT_CAMOUFOX_PROXY_WINDOW_MODE = constants.DEFAULT_CAMOUFOX_PROXY_WINDOW_MODE
 DEFAULT_CAMOUFOX_FETCH_WINDOW_MODE = constants.DEFAULT_CAMOUFOX_FETCH_WINDOW_MODE
@@ -196,9 +199,11 @@ ARENA_REFERER_HEADER = constants.ARENA_REFERER_HEADER
 SUPABASE_JWT_PATTERN = constants.SUPABASE_JWT_PATTERN
 CLOUDFLARE_CHALLENGE_TITLE = constants.CLOUDFLARE_CHALLENGE_TITLE
 
+
 # Backoff functions
-def get_rate_limit_sleep_seconds(retry_after: Optional[str], attempt: int) -> int:
+def get_rate_limit_sleep_seconds(retry_after: str | None, attempt: int) -> int:
     return constants.get_rate_limit_backoff_seconds(retry_after, attempt)
+
 
 def get_general_backoff_seconds(attempt: int) -> int:
     return constants.get_general_backoff_seconds(attempt)
@@ -219,14 +224,16 @@ def safe_print(*args, **kwargs) -> None:
 
         try:
             text = sep.join(str(a) for a in args) + end
-            encoding = getattr(file, "encoding", None) or getattr(sys.stdout, "encoding", None) or "utf-8"
-            safe_text = text.encode(encoding, errors="backslashreplace").decode(encoding, errors="ignore")
+            encoding = (
+                getattr(file, "encoding", None) or getattr(sys.stdout, "encoding", None) or "utf-8"
+            )
+            safe_text = text.encode(encoding, errors="backslashreplace").decode(
+                encoding, errors="ignore"
+            )
             file.write(safe_text)
             if flush:
-                try:
+                with suppress(Exception):
                     file.flush()
-                except Exception:
-                    pass
         except Exception:
             return
 
@@ -242,22 +249,22 @@ def debug_print(*args, **kwargs):
         print(*args, **kwargs)
 
 
+_STATUS_CODE_EMOJI = {
+    401: "🔒",
+    403: "🚫",
+    404: "❓",
+    429: "⏱️",
+}
+
+
 def get_status_emoji(status_code: int) -> str:
     if 200 <= status_code < 300:
         return "✅"
-    elif 300 <= status_code < 400:
+    if 300 <= status_code < 400:
         return "↪️"
-    elif 400 <= status_code < 500:
-        if status_code == 401:
-            return "🔒"
-        elif status_code == 403:
-            return "🚫"
-        elif status_code == 404:
-            return "❓"
-        elif status_code == 429:
-            return "⏱️"
-        return "⚠️"
-    elif 500 <= status_code < 600:
+    if 400 <= status_code < 500:
+        return _STATUS_CODE_EMOJI.get(status_code, "⚠️")
+    if 500 <= status_code < 600:
         return "❌"
     return "ℹ️"
 
@@ -269,7 +276,6 @@ def log_http_status(status_code: int, context: str = "") -> None:
         debug_print(f"{emoji} HTTP {status_code}: {message} ({context})")
     else:
         debug_print(f"{emoji} HTTP {status_code}: {message}")
-
 
 
 # Default reCAPTCHA Enterprise v3/v2 sitekeys (sourced from src.constants)
@@ -288,7 +294,7 @@ STREAM_CREATE_EVALUATION_PATH = "/nextjs-api/stream/create-evaluation"
 
 
 USERSCRIPT_PROXY_LAST_POLL_AT: float = 0.0
-_USERSCRIPT_PROXY_QUEUE: Optional[asyncio.Queue] = None
+_USERSCRIPT_PROXY_QUEUE: asyncio.Queue | None = None
 _USERSCRIPT_PROXY_JOBS: dict[str, dict] = {}
 
 
@@ -301,11 +307,11 @@ def uuid7():
     timestamp_ms = int(time.time() * 1000)
     rand_a = secrets.randbits(12)
     rand_b = secrets.randbits(62)
-    
+
     uuid_int = timestamp_ms << 80
     uuid_int |= (0x7000 | rand_a) << 64
-    uuid_int |= (0x8000000000000000 | rand_b)
-    
+    uuid_int |= 0x8000000000000000 | rand_b
+
     hex_str = f"{uuid_int:032x}"
     return f"{hex_str[0:8]}-{hex_str[8:12]}-{hex_str[12:16]}-{hex_str[16:20]}-{hex_str[20:32]}"
 
@@ -400,7 +406,9 @@ def count_safe_direct_battle_turns(
         threshold_value = 0.1
         use_reference = True
     else:
-        use_reference = len(key) > 256 or not math.isfinite(threshold_value) or threshold_value < 1 / 16
+        use_reference = (
+            len(key) > 256 or not math.isfinite(threshold_value) or threshold_value < 1 / 16
+        )
     if use_reference:
         rng = _seedrandom_arc4(seed)
         rng()
@@ -497,7 +505,9 @@ def pick_direct_battle_safe_session_id(
         candidates += 1
         if safe >= target_turns:
             best_id = cand
-            best_safe = count_safe_direct_battle_turns(cand, max_turns=BID_DODGE_MEASURE_CAP, threshold=threshold)
+            best_safe = count_safe_direct_battle_turns(
+                cand, max_turns=BID_DODGE_MEASURE_CAP, threshold=threshold
+            )
             break
         if safe > best_safe:
             best_safe = safe
@@ -577,7 +587,8 @@ def _log_bid_dodge(stats: dict) -> None:
             f"after {elapsed_s:.2f}s (searched {candidates:,} seeds)"
         )
 
-def _get_signed_url_expiry(url: str) -> Optional[float]:
+
+def _get_signed_url_expiry(url: str) -> float | None:
     """Extract expiry timestamp from an S3/R2 signed URL."""
     try:
         parsed = urlparse(url)
@@ -587,15 +598,16 @@ def _get_signed_url_expiry(url: str) -> Optional[float]:
         expires_str = params.get("X-Amz-Expires", [None])[0]
         if not date_str or not expires_str:
             return None
-        
+
         # Parse timestamp format: 20260425T071405Z
         dt = datetime.strptime(date_str, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
         return dt.timestamp() + int(expires_str)
     except (ValueError, TypeError, IndexError, AttributeError):
         return None
 
+
 # Image upload helper functions
-async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: str) -> Optional[tuple]:
+async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: str) -> tuple | None:
     """
     Upload an image to LMArena R2 storage and return the key and download URL.
     Uses MD5 caching to avoid re-uploading the same image.
@@ -605,7 +617,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
         if not image_data:
             debug_print("❌ Image data is empty")
             return None
-        
+
         # 0. Check MD5 Cache
         image_hash = hashlib.md5(image_data, usedforsecurity=False).hexdigest()
         cached = _state_module.IMAGES_CACHE.get(image_hash)
@@ -614,27 +626,29 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
             expiry = cached.get("expiry")
             if expiry is None:
                 expiry = _get_signed_url_expiry(cached.get("url", ""))
-            
+
             if expiry and time.time() < (expiry - 60):
                 debug_print(f"📦 Using cached image for hash {image_hash[:8]}...")
                 return cached["key"], cached["url"]
             else:
                 debug_print(f"📦 Cached image expired for hash {image_hash[:8]}. Re-uploading...")
                 _state_module.IMAGES_CACHE.pop(image_hash, None)
-        
-        if not mime_type or not mime_type.startswith('image/'):
+
+        if not mime_type or not mime_type.startswith("image/"):
             debug_print(f"❌ Invalid MIME type: {mime_type}")
             return None
-        
+
         # Step 1: Request upload URL via Arena's storage REST API
         debug_print(f"📤 Step 1: Requesting upload URL for {filename}")
 
         request_headers = get_request_headers()
-        request_headers.update({
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Referer": "https://arena.ai/?mode=direct",
-        })
+        request_headers.update(
+            {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Referer": "https://arena.ai/?mode=direct",
+            }
+        )
 
         try:
             async with httpx.AsyncClient(**get_httpx_proxy_kwargs(get_config())) as client:
@@ -654,7 +668,11 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
 
         try:
             upload_data = response.json()
-            if not isinstance(upload_data, dict) or not upload_data.get("uploadUrl") or not upload_data.get("key"):
+            if (
+                not isinstance(upload_data, dict)
+                or not upload_data.get("uploadUrl")
+                or not upload_data.get("key")
+            ):
                 debug_print(f"❌ Failed to get upload URL: {response.text[:200]}")
                 return None
 
@@ -673,10 +691,10 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
                     upload_url,
                     content=image_data,
                     headers={"Content-Type": mime_type},
-                    timeout=60.0
+                    timeout=60.0,
                 )
                 response.raise_for_status()
-                debug_print(f"✅ Image uploaded successfully")
+                debug_print("✅ Image uploaded successfully")
         except httpx.TimeoutException:
             debug_print("❌ Timeout while uploading image to R2 storage")
             return None
@@ -685,7 +703,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
             return None
 
         # Step 3: Get signed download URL
-        debug_print(f"📤 Step 3: Requesting signed download URL")
+        debug_print("📤 Step 3: Requesting signed download URL")
         normalized_key = key.lstrip("/") if isinstance(key, str) else key
         try:
             async with httpx.AsyncClient(**get_httpx_proxy_kwargs(get_config())) as client:
@@ -711,7 +729,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
 
             download_url = download_data["url"]
             debug_print(f"✅ Got signed download URL: {download_url[:100]}...")
-            
+
             # Cache the uploaded image by MD5 to avoid redundant uploads.
             expiry_ts = _get_signed_url_expiry(download_url)
             if expiry_ts is None:
@@ -724,8 +742,12 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
                     keys_to_remove = list(_state_module.IMAGES_CACHE)[:100]
                     for k in keys_to_remove:
                         _state_module.IMAGES_CACHE.pop(k, None)
-                
-                _state_module.IMAGES_CACHE[image_hash] = {"key": key, "url": download_url, "expiry": float(expiry_ts)}
+
+                _state_module.IMAGES_CACHE[image_hash] = {
+                    "key": key,
+                    "url": download_url,
+                    "expiry": float(expiry_ts),
+                }
             except Exception:
                 pass
 
@@ -733,10 +755,11 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
         except (json.JSONDecodeError, KeyError, IndexError) as e:
             debug_print(f"❌ Failed to parse download URL response: {e}")
             return None
-            
+
     except Exception as e:
         debug_print(f"❌ Unexpected error uploading image: {type(e).__name__}: {e}")
         return None
+
 
 def _coerce_message_content_to_text(content) -> str:
     """Best-effort coercion of message content to plain text (no images)."""
@@ -748,9 +771,7 @@ def _coerce_message_content_to_text(content) -> str:
         parts: list[str] = []
         for part in content:
             if isinstance(part, dict):
-                if part.get("type") == "text":
-                    parts.append(str(part.get("text", "")))
-                elif "text" in part:
+                if part.get("type") == "text" or "text" in part:
                     parts.append(str(part.get("text", "")))
                 elif "content" in part:
                     parts.append(str(part.get("content", "")))
@@ -760,141 +781,168 @@ def _coerce_message_content_to_text(content) -> str:
     return str(content)
 
 
-async def process_message_content(content, model_capabilities: dict) -> tuple[str, List[dict]]:
+async def process_message_content(content, model_capabilities: dict) -> tuple[str, list[dict]]:
     """
     Process message content, handle images if present and model supports them.
-    
+
     Args:
         content: Message content (string or list of content parts)
         model_capabilities: Model's capability dictionary
-    
+
     Returns:
         Tuple of (text_content, experimental_attachments)
     """
     # Check if model supports image input
-    supports_images = model_capabilities.get('inputCapabilities', {}).get('image', False)
-    
+    supports_images = model_capabilities.get("inputCapabilities", {}).get("image", False)
+
     # If content is a string, return it as-is
     if isinstance(content, str):
         return content, []
-    
+
     # If content is a list (OpenAI format with multiple parts)
     if isinstance(content, list):
         text_parts = []
         attachments = []
-        
+
         for part in content:
             if isinstance(part, dict):
-                if part.get('type') == 'text':
-                    text_parts.append(part.get('text', ''))
-                elif 'text' in part:
-                    text_parts.append(part.get('text', ''))
-                elif 'content' in part:
-                    text_parts.append(part.get('content', ''))
-                    
-                elif part.get('type') == 'image_url' and supports_images:
-                    image_url = part.get('image_url', {})
-                    if isinstance(image_url, dict):
-                        url = image_url.get('url', '')
-                    else:
-                        url = image_url
-                    
+                if part.get("type") == "text" or "text" in part:
+                    text_parts.append(part.get("text", ""))
+                elif "content" in part:
+                    text_parts.append(part.get("content", ""))
+
+                elif part.get("type") == "image_url" and supports_images:
+                    image_url = part.get("image_url", {})
+                    url = image_url.get("url", "") if isinstance(image_url, dict) else image_url
+
                     # Handle base64-encoded images
-                    if url.startswith('data:'):
+                    if url.startswith("data:"):
                         # Format: data:image/png;base64,iVBORw0KGgo...
                         try:
                             # Validate and parse data URI
-                            if ',' not in url:
-                                debug_print(f"❌ Invalid data URI format (no comma separator)")
+                            if "," not in url:
+                                debug_print("❌ Invalid data URI format (no comma separator)")
                                 continue
-                            
-                            header, data = url.split(',', 1)
-                            
+
+                            header, data = url.split(",", 1)
+
                             # Parse MIME type
-                            if ';' not in header or ':' not in header:
-                                debug_print(f"❌ Invalid data URI header format")
+                            if ";" not in header or ":" not in header:
+                                debug_print("❌ Invalid data URI header format")
                                 continue
-                            
-                            mime_type = header.split(';')[0].split(':')[1]
-                            
+
+                            mime_type = header.split(";")[0].split(":")[1]
+
                             # Validate MIME type
-                            if not mime_type.startswith('image/'):
+                            if not mime_type.startswith("image/"):
                                 debug_print(f"❌ Invalid MIME type: {mime_type}")
                                 continue
-                            
+
                             # Decode base64
                             try:
                                 image_data = base64.b64decode(data)
                             except Exception as e:
                                 debug_print(f"❌ Failed to decode base64 data: {e}")
                                 continue
-                            
+
                             # Validate image size (max 10MB)
                             if len(image_data) > 10 * 1024 * 1024:
-                                debug_print(f"❌ Image too large: {len(image_data)} bytes (max 10MB)")
+                                debug_print(
+                                    f"❌ Image too large: {len(image_data)} bytes (max 10MB)"
+                                )
                                 continue
-                            
+
                             filename = f"upload-{uuid.uuid4()}{mimetypes.guess_extension(mime_type) or '.png'}"
-                            debug_print(f"🖼️  Processing base64 image: {filename}, size: {len(image_data)} bytes")
-                            upload_result = await upload_image_to_lmarena(image_data, mime_type, filename)
+                            debug_print(
+                                f"🖼️  Processing base64 image: {filename}, size: {len(image_data)} bytes"
+                            )
+                            upload_result = await upload_image_to_lmarena(
+                                image_data, mime_type, filename
+                            )
                             if upload_result:
                                 key, download_url = upload_result
-                                attachments.append({"name": key, "contentType": mime_type, "url": download_url})
+                                attachments.append(
+                                    {"name": key, "contentType": mime_type, "url": download_url}
+                                )
                                 debug_print("✅ Image uploaded and added to attachments")
                             else:
                                 debug_print("⚠️  Failed to upload image, skipping")
                         except Exception as e:
-                            debug_print(f"❌ Unexpected error processing base64 image: {type(e).__name__}: {e}")
-                    
+                            debug_print(
+                                f"❌ Unexpected error processing base64 image: {type(e).__name__}: {e}"
+                            )
+
                     # Handle URL images (download and re-upload to LMArena)
-                    elif url.startswith(('http://', 'https://')):
+                    elif url.startswith(("http://", "https://")):
                         try:
                             # SSRF guard: refuse hosts that resolve to non-public IPs
-                            _host = urlparse(url).hostname or ''
-                            _addrs = {i[4][0] for i in await asyncio.get_running_loop().getaddrinfo(_host, None)}
-                            if not _addrs or not all(ipaddress.ip_address(a).is_global for a in _addrs):
-                                debug_print(f"⚠️  Refusing image URL resolving to a non-public address: {url[:80]}")
+                            _host = urlparse(url).hostname or ""
+                            _addrs = {
+                                i[4][0]
+                                for i in await asyncio.get_running_loop().getaddrinfo(_host, None)
+                            }
+                            if not _addrs or not all(
+                                ipaddress.ip_address(a).is_global for a in _addrs
+                            ):
+                                debug_print(
+                                    f"⚠️  Refusing image URL resolving to a non-public address: {url[:80]}"
+                                )
                                 continue
-                            async with httpx.AsyncClient(timeout=30.0) as _img_client:
-                                async with _img_client.stream('GET', url) as img_resp:
-                                    if img_resp.status_code != 200:
-                                        debug_print(f"⚠️  Failed to download image (HTTP {img_resp.status_code}): {url[:80]}")
-                                        continue
-                                    mime_type = (img_resp.headers.get('content-type') or '').split(';')[0].strip() or 'image/png'
-                                    if not mime_type.startswith('image/'):
-                                        debug_print(f"⚠️  URL did not return an image ({mime_type}): {url[:80]}")
-                                        continue
-                                    buf = bytearray()
-                                    async for _chunk in img_resp.aiter_bytes(65536):
-                                        buf += _chunk
-                                        if len(buf) > 10 * 1024 * 1024:
-                                            break
+                            async with (
+                                httpx.AsyncClient(timeout=30.0) as _img_client,
+                                _img_client.stream("GET", url) as img_resp,
+                            ):
+                                if img_resp.status_code != 200:
+                                    debug_print(
+                                        f"⚠️  Failed to download image (HTTP {img_resp.status_code}): {url[:80]}"
+                                    )
+                                    continue
+                                mime_type = (img_resp.headers.get("content-type") or "").split(";")[
+                                    0
+                                ].strip() or "image/png"
+                                if not mime_type.startswith("image/"):
+                                    debug_print(
+                                        f"⚠️  URL did not return an image ({mime_type}): {url[:80]}"
+                                    )
+                                    continue
+                                buf = bytearray()
+                                async for _chunk in img_resp.aiter_bytes(65536):
+                                    buf += _chunk
                                     if len(buf) > 10 * 1024 * 1024:
-                                        debug_print("❌ Image too large: >10MB, aborting download")
-                                        continue
-                                    image_data = bytes(buf)
+                                        break
+                                if len(buf) > 10 * 1024 * 1024:
+                                    debug_print("❌ Image too large: >10MB, aborting download")
+                                    continue
+                                image_data = bytes(buf)
                             filename = f"upload-{uuid.uuid4()}{mimetypes.guess_extension(mime_type) or '.png'}"
-                            upload_result = await upload_image_to_lmarena(image_data, mime_type, filename)
+                            upload_result = await upload_image_to_lmarena(
+                                image_data, mime_type, filename
+                            )
                             if upload_result:
                                 key, download_url = upload_result
-                                attachments.append({"name": key, "contentType": mime_type, "url": download_url})
+                                attachments.append(
+                                    {"name": key, "contentType": mime_type, "url": download_url}
+                                )
                                 debug_print("✅ External image uploaded and added to attachments")
                             else:
                                 debug_print("⚠️  Failed to upload external image, skipping")
                         except Exception as e:
-                            debug_print(f"⚠️  Failed to fetch external image URL: {type(e).__name__}: {e}")
-                        
-                elif part.get('type') == 'image_url' and not supports_images:
-                    debug_print(f"⚠️  Image provided but model doesn't support images")
+                            debug_print(
+                                f"⚠️  Failed to fetch external image URL: {type(e).__name__}: {e}"
+                            )
+
+                elif part.get("type") == "image_url" and not supports_images:
+                    debug_print("⚠️  Image provided but model doesn't support images")
             elif isinstance(part, str):
                 text_parts.append(part)
-        
+
         # Combine text parts
-        text_content = '\n'.join(text_parts).strip()
+        text_content = "\n".join(text_parts).strip()
         return text_content, attachments
-    
+
     # Fallback
     return str(content), []
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -903,6 +951,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         debug_print(f"❌ Error during startup: {e}")
     yield
+
 
 app = FastAPI(lifespan=lifespan)
 
@@ -922,7 +971,7 @@ API_KEY_HEADER = APIKeyHeader(name="Authorization", auto_error=False)
 
 # In-memory stores
 # { "api_key": { "conversation_id": session_data } }
-chat_sessions: Dict[str, Dict[str, dict]] = defaultdict(dict)
+chat_sessions: dict[str, dict[str, dict]] = defaultdict(dict)
 # { "session_id": "username" }
 dashboard_sessions = {}
 # { "api_key": [timestamp1, timestamp2, ...] }
@@ -932,25 +981,26 @@ model_usage_stats = defaultdict(int)
 # Token cycling: current index for round-robin selection
 current_token_index = 0
 # Track config file path changes to reset per-config state in tests/dev.
-_LAST_CONFIG_FILE: Optional[str] = None
+_LAST_CONFIG_FILE: str | None = None
 # Track which token is assigned to each conversation (conversation_id -> token)
-conversation_tokens: Dict[str, str] = {}
+conversation_tokens: dict[str, str] = {}
 # Track failed tokens per request to avoid retrying with same token
-request_failed_tokens: Dict[str, set] = {}
+request_failed_tokens: dict[str, set] = {}
 
 # Ephemeral Arena auth cookie captured from browser sessions (not persisted unless enabled).
-EPHEMERAL_ARENA_AUTH_TOKEN: Optional[str] = None
+EPHEMERAL_ARENA_AUTH_TOKEN: str | None = None
 
 # Supabase anon key (public client key) discovered from LMArena's JS bundles. Kept in-memory by default.
-SUPABASE_ANON_KEY: Optional[str] = None
+SUPABASE_ANON_KEY: str | None = None
 
 # --- New Global State for reCAPTCHA ---
-RECAPTCHA_TOKEN: Optional[str] = None
+RECAPTCHA_TOKEN: str | None = None
 # Initialize expiry far in the past to force a refresh on startup
 RECAPTCHA_EXPIRY: datetime = datetime.now(timezone.utc) - timedelta(days=365)
 # --------------------------------------
 
 # --- Helper Functions ---
+
 
 def get_config():
     global current_token_index, _LAST_CONFIG_FILE
@@ -960,7 +1010,7 @@ def get_config():
         _LAST_CONFIG_FILE = CONFIG_FILE
         current_token_index = 0
     try:
-        with open(CONFIG_FILE, "r") as f:
+        with open(CONFIG_FILE) as f:
             config = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError) as e:
         debug_print(f"⚠️  Config file error: {e}, using defaults")
@@ -996,13 +1046,14 @@ def load_usage_stats():
         debug_print(f"⚠️  Error loading usage stats: {e}, using empty stats")
         model_usage_stats = defaultdict(int)
 
+
 def save_config(config, *, preserve_auth_tokens: bool = True):
     try:
         # Avoid clobbering user-provided auth tokens when multiple tasks write config.json concurrently.
         # Background refreshes/cookie upserts shouldn't overwrite auth tokens that may have been added via the dashboard.
         if preserve_auth_tokens:
             try:
-                with open(CONFIG_FILE, "r") as f:
+                with open(CONFIG_FILE) as f:
                     on_disk = json.load(f)
             except Exception:
                 on_disk = None
@@ -1019,18 +1070,17 @@ def save_config(config, *, preserve_auth_tokens: bool = True):
         # config.json holds live Arena session cookies and the dashboard password.
         with open(tmp_path, "w") as f:
             json.dump(config, f, indent=4)
-        try:
+        with suppress(OSError):
             os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
         os.replace(tmp_path, CONFIG_FILE)
     except Exception as e:
         debug_print(f"❌ Error saving config: {e}")
 
+
 def get_request_headers():
     """Get request headers with the first available auth token (for compatibility)"""
     config = get_config()
-    
+
     # Try to get token from auth_tokens first, then fallback to single token
     auth_tokens = config.get("auth_tokens", [])
     if auth_tokens:
@@ -1046,10 +1096,12 @@ def get_request_headers():
                     save_config(config, preserve_auth_tokens=False)
         if not token:
             raise HTTPException(status_code=500, detail="Arena auth token not set in dashboard.")
-    
+
     return get_request_headers_with_token(token)
 
+
 # --- Dashboard Authentication ---
+
 
 async def get_current_session(request: Request):
     session_id = request.cookies.get("session_id")
@@ -1057,9 +1109,11 @@ async def get_current_session(request: Request):
         return dashboard_sessions[session_id]
     return None
 
+
 # --- API Key Authentication & Rate Limiting ---
 
-def _find_api_key(api_keys: list, presented: str) -> Optional[dict]:
+
+def _find_api_key(api_keys: list, presented: str) -> dict | None:
     """Return the configured key matching `presented`, comparing in constant time."""
     presented_bytes = presented.encode("utf-8")
     match = None
@@ -1075,8 +1129,8 @@ def _find_api_key(api_keys: list, presented: str) -> Optional[dict]:
 
 
 async def rate_limit_api_key(
-    key: Optional[str] = Depends(API_KEY_HEADER),
-    anthropic_key: Optional[str] = Header(default=None, alias="x-api-key"),
+    key: str | None = Depends(API_KEY_HEADER),
+    anthropic_key: str | None = Header(default=None, alias="x-api-key"),
 ):
     config = get_config()
     api_keys = config.get("api_keys", [])
@@ -1120,18 +1174,22 @@ async def rate_limit_api_key(
         raise HTTPException(
             status_code=429,
             detail="Rate limit exceeded. Please try again later.",
-            headers={"Retry-After": str(retry_after)}
+            headers={"Retry-After": str(retry_after)},
         )
 
     api_key_usage[api_key_str].append(current_time)
 
     return key_data
 
+
 # --- Core Logic ---
+
 
 async def _refresh_public_model_catalog():
     try:
-        async with httpx.AsyncClient(timeout=10.0, **get_httpx_proxy_kwargs(get_config())) as client:
+        async with httpx.AsyncClient(
+            timeout=10.0, **get_httpx_proxy_kwargs(get_config())
+        ) as client:
             response = await client.get("https://arena.ai/nextjs-api/model-catalog")
             response.raise_for_status()
         catalog = response.json()
@@ -1181,7 +1239,7 @@ async def get_initial_data():
             headless=True, main_world_eval=True, **(await browser_proxy_kwargs(get_config()))
         ) as browser:
             page = await browser.new_page()
-            
+
             # Set up route interceptor BEFORE navigating
             debug_print("  🎯 Setting up route interceptor for JS chunks...")
             captured_responses = []
@@ -1201,21 +1259,21 @@ async def get_initial_data():
                     pass
 
             page.on("response", lambda r: asyncio.ensure_future(capture_document_response(r)))
-            
+
             async def capture_js_route(route):
                 """Intercept and capture JS chunk responses"""
                 url = route.request.url
-                if '/_next/static/chunks/' in url and '.js' in url:
+                if "/_next/static/chunks/" in url and ".js" in url:
                     try:
                         # Fetch the original response
                         response = await route.fetch()
                         # Get the response body
                         body = await response.body()
-                        text = body.decode('utf-8')
+                        text = body.decode("utf-8")
 
                         # debug_print(f"    📥 Captured JS chunk: {url.split('/')[-1][:50]}...")
-                        captured_responses.append({'url': url, 'text': text})
-                        
+                        captured_responses.append({"url": url, "text": text})
+
                         # Continue with the original response (don't modify)
                         await route.fulfill(response=response, body=body)
                     except Exception as e:
@@ -1225,38 +1283,37 @@ async def get_initial_data():
                 else:
                     # Not a JS chunk, just continue normally
                     await route.continue_()
-            
+
             # Register the route interceptor
-            await page.route('**/*', capture_js_route)
-            
+            await page.route("**/*", capture_js_route)
+
             debug_print("Navigating to arena.ai...")
             await page.goto("https://arena.ai/", wait_until="domcontentloaded")
 
             debug_print("Waiting for Cloudflare challenge to complete...")
             challenge_passed = False
-            for i in range(12): # Up to 120 seconds
+            for i in range(12):  # Up to 120 seconds
                 try:
                     title = await page.title()
                 except Exception:
                     title = ""
-                
+
                 if "Just a moment" not in title:
                     challenge_passed = True
                     break
-                
-                debug_print(f"  ⏳ Waiting for Cloudflare challenge... (attempt {i+1}/12)")
+
+                debug_print(f"  ⏳ Waiting for Cloudflare challenge... (attempt {i + 1}/12)")
                 await click_turnstile(page)
-                
+
                 try:
                     await page.wait_for_function(
-                        "() => document.title.indexOf('Just a moment...') === -1", 
-                        timeout=10000
+                        "() => document.title.indexOf('Just a moment...') === -1", timeout=10000
                     )
                     challenge_passed = True
                     break
                 except Exception:
                     pass
-            
+
             if challenge_passed:
                 debug_print("✅ Cloudflare challenge passed.")
             else:
@@ -1275,7 +1332,9 @@ async def get_initial_data():
                     ua_for_config = None
                     if not normalize_user_agent_value(config.get("user_agent")):
                         ua_for_config = user_agent
-                    if _upsert_browser_session_into_config(config, cookies, user_agent=ua_for_config):
+                    if _upsert_browser_session_into_config(
+                        config, cookies, user_agent=ua_for_config
+                    ):
                         save_config(config)
                 except Exception:
                     pass
@@ -1301,7 +1360,9 @@ async def get_initial_data():
                 save_config(config)
 
             if str(config.get("cf_clearance") or "").strip():
-                debug_print(f"✅ Saved cf_clearance token: {str(config.get('cf_clearance'))[:20]}...")
+                debug_print(
+                    f"✅ Saved cf_clearance token: {str(config.get('cf_clearance'))[:20]}..."
+                )
             else:
                 debug_print("⚠️ Could not find cf_clearance cookie.")
 
@@ -1329,52 +1390,65 @@ async def get_initial_data():
             config = get_config()
 
             # Extract Next-Action IDs from captured JavaScript responses (Aggressive Discovery)
-            debug_print(f"\nExtracting Next-Action IDs from {len(captured_responses)} captured JS responses...")
+            debug_print(
+                f"\nExtracting Next-Action IDs from {len(captured_responses)} captured JS responses..."
+            )
             try:
                 if not captured_responses:
                     debug_print("  ⚠️  No JavaScript responses were captured")
                 else:
-                    debug_print(f"  📦 Scanning {len(captured_responses)} JavaScript chunks for Server Actions...")
+                    debug_print(
+                        f"  📦 Scanning {len(captured_responses)} JavaScript chunks for Server Actions..."
+                    )
                     # Regex pattern based on Next.js server-reference generation:
                     # (0,a.createServerReference)("HASH",a.callServer,void 0,a.findSourceMapURL,"ACTION_NAME")
                     action_pattern = r'\(0,[a-zA-Z_$][\w$]*\.createServerReference\)\(["\']([\w\d]*?)["\'],[a-zA-Z_$][\w$]*\.callServer,void 0,[a-zA-Z_$][\w$]*\.findSourceMapURL,["\'](\w+)["\']\)'
-                    
+
                     found_count = 0
                     for item in captured_responses:
-                        text = str(item.get('text', ''))
+                        text = str(item.get("text", ""))
                         matches = re.findall(action_pattern, text)
                         for action_id, action_name in matches:
                             if _state_module.DISCOVERED_ACTIONS.get(action_name) != action_id:
                                 _state_module.DISCOVERED_ACTIONS[action_name] = action_id
                                 found_count += 1
-                    
+
                     if found_count > 0:
                         debug_print(f"  ✅ Updated {found_count} Next-Action IDs in memory")
                         if "generateUploadUrl" in _state_module.DISCOVERED_ACTIONS:
-                            config["next_action_upload"] = _state_module.DISCOVERED_ACTIONS["generateUploadUrl"]
+                            config["next_action_upload"] = _state_module.DISCOVERED_ACTIONS[
+                                "generateUploadUrl"
+                            ]
                         if "getSignedUrl" in _state_module.DISCOVERED_ACTIONS:
-                            config["next_action_signed_url"] = _state_module.DISCOVERED_ACTIONS["getSignedUrl"]
+                            config["next_action_signed_url"] = _state_module.DISCOVERED_ACTIONS[
+                                "getSignedUrl"
+                            ]
                         save_config(config)
-                    
+
                     if _state_module.DISCOVERED_ACTIONS:
-                        debug_print(f"✅ Discovered {len(_state_module.DISCOVERED_ACTIONS)} Server Actions (New/Updated: {found_count})")
-                    
+                        debug_print(
+                            f"✅ Discovered {len(_state_module.DISCOVERED_ACTIONS)} Server Actions (New/Updated: {found_count})"
+                        )
+
             except Exception as e:
                 debug_print(f"❌ Error during Server Action discovery: {e}")
                 debug_print("   This is optional - continuing without them")
 
             # Extract reCAPTCHA params and Supabase anon key from captured JS/HTML responses.
             captured_texts = [
-                item["text"] for item in (captured_responses or [])
+                item["text"]
+                for item in (captured_responses or [])
                 if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"]
             ]
             if page_body:
                 captured_texts.append(page_body)
 
-            debug_print(f"\nExtracting reCAPTCHA params from {len(captured_responses)} captured JS responses...")
+            debug_print(
+                f"\nExtracting reCAPTCHA params from {len(captured_responses)} captured JS responses..."
+            )
             try:
-                discovered_sitekey: Optional[str] = None
-                discovered_action: Optional[str] = None
+                discovered_sitekey: str | None = None
+                discovered_action: str | None = None
                 for text in captured_texts:
                     sitekey, action = extract_recaptcha_params_from_text(text)
                     discovered_sitekey = discovered_sitekey or sitekey
@@ -1397,7 +1471,11 @@ async def get_initial_data():
                 global SUPABASE_ANON_KEY
                 if not str(SUPABASE_ANON_KEY or "").strip():
                     discovered_key = next(
-                        (k for t in captured_texts if (k := extract_supabase_anon_key_from_text(t))),
+                        (
+                            k
+                            for t in captured_texts
+                            if (k := extract_supabase_anon_key_from_text(t))
+                        ),
                         None,
                     )
                     if discovered_key:
@@ -1410,22 +1488,24 @@ async def get_initial_data():
     except Exception as e:
         debug_print(f"❌ An error occurred during initial data retrieval: {e}")
 
+
 async def periodic_refresh_task():
     """Background task to refresh cf_clearance and models every 30 minutes"""
     while True:
         try:
             # Wait 30 minutes (1800 seconds)
             await asyncio.sleep(1800)
-            debug_print("\n" + "="*60)
+            debug_print("\n" + "=" * 60)
             debug_print("🔄 Starting scheduled 30-minute refresh...")
-            debug_print("="*60)
+            debug_print("=" * 60)
             await get_initial_data()
             debug_print("✅ Scheduled refresh completed")
-            debug_print("="*60 + "\n")
+            debug_print("=" * 60 + "\n")
         except Exception as e:
             debug_print(f"❌ Error in periodic refresh task: {e}")
             # Continue the loop even if there's an error
             continue
+
 
 def _warn_on_default_dashboard_password(config: dict) -> None:
     """Warn when the dashboard is reachable off-host with the shipped default password."""
@@ -1464,10 +1544,10 @@ async def startup_event():
         # Load usage stats from config
         load_usage_stats()
         _warn_on_default_dashboard_password(config)
-        
+
         # 1. First, get initial data (cookies, models, etc.)
         # We await this so we have the cookie BEFORE trying reCAPTCHA
-        await get_initial_data() 
+        await get_initial_data()
 
         # Best-effort: if the user-configured auth cookies are expired base64 sessions, try to refresh one so the
         # Camoufox proxy worker can start with a valid `arena-auth-prod-v1` cookie.
@@ -1477,28 +1557,30 @@ async def startup_event():
             refreshed = None
         if refreshed:
             debug_print("🔄 Refreshed arena-auth-prod-v1 session (startup).")
-        
+
         # 2. Do not prefetch reCAPTCHA at startup.
         # The internal Camoufox userscript-proxy mints tokens in-page for strict models, and non-strict
         # requests can refresh on-demand. Avoid launching extra browser instances at startup.
 
         # 3. Start background tasks
         asyncio.create_task(periodic_refresh_task())
-        
+
         # Mark userscript proxy as active at startup to allow immediate delegation
         # to the internal Camoufox proxy worker.
         global last_userscript_poll, USERSCRIPT_PROXY_LAST_POLL_AT
         now = time.time()
         last_userscript_poll = now
         USERSCRIPT_PROXY_LAST_POLL_AT = now
-        
+
         asyncio.create_task(camoufox_proxy_worker())
-        
+
     except Exception as e:
         debug_print(f"❌ Error during startup: {e}")
         # Continue anyway - server should still start
 
+
 # --- Diagnostics & UI Endpoints (Debug/Login/Dashboard) ---
+
 
 @app.get("/debug", response_class=PlainTextResponse)
 async def debug_diagnostics(session=Depends(get_current_session)):
@@ -1519,7 +1601,7 @@ async def root_redirect():
 
 
 @app.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request, error: Optional[str] = None):
+async def login_page(request: Request, error: str | None = None):
     if await get_current_session(request):
         return RedirectResponse(url="/dashboard")
     config = get_config()
@@ -1613,7 +1695,10 @@ _DASHBOARD_NOTICES = {
         "err",
     ),
     "bid_dodge_saved": ("Battle-free session target saved.", "ok"),
-    "bid_dodge_invalid": ("Battle-free turns must be a whole number from 0 to 150; nothing was saved.", "err"),
+    "bid_dodge_invalid": (
+        "Battle-free turns must be a whole number from 0 to 150; nothing was saved.",
+        "err",
+    ),
     "refreshed": ("Session and model list refreshed.", "ok"),
 }
 
@@ -1622,7 +1707,7 @@ _DASHBOARD_NOTICES = {
 async def dashboard(
     request: Request,
     session=Depends(get_current_session),
-    notice: Optional[str] = None,
+    notice: str | None = None,
 ):
     if not session:
         return RedirectResponse(url="/login")
@@ -1640,9 +1725,9 @@ async def dashboard(
     except Exception as e:
         debug_print(f"❌ Error loading dashboard data: {e}")
         return HTMLResponse(
-            "<html><body style=\"font-family:sans-serif;padding:40px\"><h1>Dashboard Error</h1>"
+            '<html><body style="font-family:sans-serif;padding:40px"><h1>Dashboard Error</h1>'
             "<p>Failed to load configuration. Check server logs.</p>"
-            "<p><a href=\"/dashboard\">Retry</a> | <a href=\"/logout\">Logout</a></p></body></html>",
+            '<p><a href="/dashboard">Retry</a> | <a href="/logout">Logout</a></p></body></html>',
             status_code=500,
             headers=_dashboard_module.security_headers(),
         )
@@ -1661,7 +1746,9 @@ async def update_auth_token(
     config = get_config()
     config["auth_token"] = normalize_arena_auth_token_input(auth_token)
     save_config(config, preserve_auth_tokens=False)
-    return RedirectResponse(url="/dashboard?notice=token_added", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(
+        url="/dashboard?notice=token_added", status_code=status.HTTP_303_SEE_OTHER
+    )
 
 
 @app.post("/create-key")
@@ -1687,7 +1774,9 @@ async def create_key(
         save_config(config)
     except Exception as e:
         debug_print(f"❌ Error creating key: {e}")
-    return RedirectResponse(url="/dashboard?notice=key_created", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(
+        url="/dashboard?notice=key_created", status_code=status.HTTP_303_SEE_OTHER
+    )
 
 
 @app.post("/delete-key")
@@ -1706,7 +1795,9 @@ async def delete_key(
         save_config(config)
     except Exception as e:
         debug_print(f"❌ Error deleting key: {e}")
-    return RedirectResponse(url="/dashboard?notice=key_deleted", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(
+        url="/dashboard?notice=key_deleted", status_code=status.HTTP_303_SEE_OTHER
+    )
 
 
 @app.post("/add-auth-token")
@@ -1733,7 +1824,9 @@ async def add_auth_token(
                 save_config(config, preserve_auth_tokens=False)
     except Exception as e:
         debug_print(f"❌ Error adding auth token: {e}")
-    return RedirectResponse(url=f"/dashboard?notice={notice}", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(
+        url=f"/dashboard?notice={notice}", status_code=status.HTTP_303_SEE_OTHER
+    )
 
 
 @app.post("/delete-auth-token")
@@ -1756,7 +1849,10 @@ async def delete_auth_token(
                 if str(config.get("auth_token") or "").strip() == removed:
                     config["auth_token"] = ""
                 cookie_store = config.get("browser_cookies")
-                if isinstance(cookie_store, dict) and str(cookie_store.get("arena-auth-prod-v1") or "").strip() == removed:
+                if (
+                    isinstance(cookie_store, dict)
+                    and str(cookie_store.get("arena-auth-prod-v1") or "").strip() == removed
+                ):
                     cookie_store.pop("arena-auth-prod-v1", None)
                 global EPHEMERAL_ARENA_AUTH_TOKEN
                 if str(EPHEMERAL_ARENA_AUTH_TOKEN or "").strip() == removed:
@@ -1764,7 +1860,9 @@ async def delete_auth_token(
             save_config(config, preserve_auth_tokens=False)
     except Exception as e:
         debug_print(f"❌ Error deleting auth token: {e}")
-    return RedirectResponse(url="/dashboard?notice=token_deleted", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(
+        url="/dashboard?notice=token_deleted", status_code=status.HTTP_303_SEE_OTHER
+    )
 
 
 @app.post("/save-arena-account")
@@ -1784,17 +1882,27 @@ async def save_arena_account(
         config["arena_email"] = ""
         config["arena_password"] = ""
         save_config(config, preserve_auth_tokens=False)
-        return RedirectResponse(url="/dashboard?notice=account_cleared", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(
+            url="/dashboard?notice=account_cleared", status_code=status.HTTP_303_SEE_OTHER
+        )
 
     email = arena_email.strip()
     new_pw = arena_password.strip()
     if new_pw and not _is_secure_or_loopback_request(request):
-        return RedirectResponse(url="/dashboard?notice=account_insecure", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(
+            url="/dashboard?notice=account_insecure", status_code=status.HTTP_303_SEE_OTHER
+        )
     # Only reuse the stored password for the same account; never pair it with a different email.
     stored_email = str(config.get("arena_email") or "").strip()
-    pw = new_pw or (str(config.get("arena_password") or "").strip() if email.lower() == stored_email.lower() else "")
+    pw = new_pw or (
+        str(config.get("arena_password") or "").strip()
+        if email.lower() == stored_email.lower()
+        else ""
+    )
     if not email or not pw:
-        return RedirectResponse(url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(
+            url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER
+        )
     config["arena_email"] = email
     config["arena_password"] = pw
     save_config(config, preserve_auth_tokens=False)
@@ -1807,10 +1915,16 @@ async def save_arena_account(
             from .auth import _persist_refreshed_auth_token
 
             _persist_refreshed_auth_token(config, "", new_token)
-            return RedirectResponse(url="/dashboard?notice=account_signed_in", status_code=status.HTTP_303_SEE_OTHER)
-        return RedirectResponse(url="/dashboard?notice=account_signin_failed", status_code=status.HTTP_303_SEE_OTHER)
+            return RedirectResponse(
+                url="/dashboard?notice=account_signed_in", status_code=status.HTTP_303_SEE_OTHER
+            )
+        return RedirectResponse(
+            url="/dashboard?notice=account_signin_failed", status_code=status.HTTP_303_SEE_OTHER
+        )
 
-    return RedirectResponse(url="/dashboard?notice=account_saved", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(
+        url="/dashboard?notice=account_saved", status_code=status.HTTP_303_SEE_OTHER
+    )
 
 
 @app.post("/save-proxy")
@@ -1828,13 +1942,19 @@ async def save_proxy(
     if action == "clear" or not proxy_url.strip():
         config["proxy_url"] = ""
         save_config(config)
-        return RedirectResponse(url="/dashboard?notice=proxy_cleared", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(
+            url="/dashboard?notice=proxy_cleared", status_code=status.HTTP_303_SEE_OTHER
+        )
     normalized = normalize_proxy_url(proxy_url)
     if validate_proxy_url(normalized):
-        return RedirectResponse(url="/dashboard?notice=proxy_invalid", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(
+            url="/dashboard?notice=proxy_invalid", status_code=status.HTTP_303_SEE_OTHER
+        )
     config["proxy_url"] = normalized
     save_config(config)
-    return RedirectResponse(url="/dashboard?notice=proxy_saved", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(
+        url="/dashboard?notice=proxy_saved", status_code=status.HTTP_303_SEE_OTHER
+    )
 
 
 @app.post("/save-bid-dodge")
@@ -1850,13 +1970,19 @@ async def save_bid_dodge(
     try:
         target_turns = int(bid_dodge_turns.strip())
     except (AttributeError, ValueError):
-        return RedirectResponse(url="/dashboard?notice=bid_dodge_invalid", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(
+            url="/dashboard?notice=bid_dodge_invalid", status_code=status.HTTP_303_SEE_OTHER
+        )
     if target_turns < 0 or target_turns > MAX_BID_DODGE_TURNS:
-        return RedirectResponse(url="/dashboard?notice=bid_dodge_invalid", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(
+            url="/dashboard?notice=bid_dodge_invalid", status_code=status.HTTP_303_SEE_OTHER
+        )
     config = get_config()
     config["bid_dodge_turns"] = target_turns
     save_config(config)
-    return RedirectResponse(url="/dashboard?notice=bid_dodge_saved", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(
+        url="/dashboard?notice=bid_dodge_saved", status_code=status.HTTP_303_SEE_OTHER
+    )
 
 
 @app.post("/refresh-tokens")
@@ -1872,18 +1998,22 @@ async def refresh_tokens(
         await get_initial_data()
     except Exception as e:
         debug_print(f"❌ Error refreshing tokens: {e}")
-    return RedirectResponse(url="/dashboard?notice=refreshed", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(
+        url="/dashboard?notice=refreshed", status_code=status.HTTP_303_SEE_OTHER
+    )
+
 
 # --- Userscript Proxy Support ---
 
 # In-memory queue for Userscript Proxy
 # { task_id: asyncio.Future }
-proxy_pending_tasks: Dict[str, asyncio.Future] = {}
+proxy_pending_tasks: dict[str, asyncio.Future] = {}
 # List of tasks waiting to be picked up by the userscript
 # [ { id, url, method, body } ]
-proxy_task_queue: List[dict] = []
+proxy_task_queue: list[dict] = []
 # Timestamp of last userscript poll
 last_userscript_poll: float = 0
+
 
 @app.get("/proxy/tasks")
 async def get_proxy_tasks(api_key: dict = Depends(rate_limit_api_key)):
@@ -1893,15 +2023,18 @@ async def get_proxy_tasks(api_key: dict = Depends(rate_limit_api_key)):
     """
     global last_userscript_poll
     last_userscript_poll = time.time()
-    
+
     # In a real multi-user scenario, we might want to filter tasks by user/session.
     # For this bridge, we assume a single trust domain.
     current_tasks = list(proxy_task_queue)
     proxy_task_queue.clear()
     return current_tasks
 
+
 @app.post("/proxy/result/{task_id}")
-async def post_proxy_result(task_id: str, request: Request, api_key: dict = Depends(rate_limit_api_key)):
+async def post_proxy_result(
+    task_id: str, request: Request, api_key: dict = Depends(rate_limit_api_key)
+):
     """
     Endpoint for the Userscript to post results (chunks or full response).
     """
@@ -1915,6 +2048,7 @@ async def post_proxy_result(task_id: str, request: Request, api_key: dict = Depe
     except Exception as e:
         debug_print(f"❌ Error processing proxy result for {task_id}: {e}")
         return {"status": "error", "message": str(e)}
+
 
 @app.post("/api/v1/userscript/poll")
 async def userscript_poll(request: Request):
@@ -2042,20 +2176,21 @@ async def userscript_push(request: Request):
 
 # --- OpenAI Compatible API Endpoints ---
 
+
 @app.get("/api/v1/health")
 async def health_check():
     """Health check endpoint for monitoring"""
     try:
         models = get_models()
         config = get_config()
-        
+
         # Basic health checks
         has_cf_clearance = bool(config.get("cf_clearance"))
         has_models = len(models) > 0
         has_api_keys = len(config.get("api_keys", [])) > 0
-        
+
         status = "healthy" if (has_cf_clearance and has_models) else "degraded"
-        
+
         return {
             "status": status,
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -2063,36 +2198,44 @@ async def health_check():
                 "cf_clearance": has_cf_clearance,
                 "models_loaded": has_models,
                 "model_count": len(models),
-                "api_keys_configured": has_api_keys
-            }
+                "api_keys_configured": has_api_keys,
+            },
         }
     except Exception as e:
         return {
             "status": "unhealthy",
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "error": str(e)
+            "error": str(e),
         }
 
+
 # --- Ollama-compatible stubs (OpenWebUI probes these endpoints) ---
+
 
 @app.get("/api/v1/api/tags")
 async def ollama_tags(api_key: dict = Depends(rate_limit_api_key)):
     models = get_models()
-    
-    valid_models = [m for m in models 
-                   if (m.get('capabilities', {}).get('outputCapabilities', {}).get('text')
-                       or m.get('capabilities', {}).get('outputCapabilities', {}).get('search')
-                       or m.get('capabilities', {}).get('outputCapabilities', {}).get('image'))
-                   and m.get('organization')]
-    
+
+    valid_models = [
+        m
+        for m in models
+        if (
+            m.get("capabilities", {}).get("outputCapabilities", {}).get("text")
+            or m.get("capabilities", {}).get("outputCapabilities", {}).get("search")
+            or m.get("capabilities", {}).get("outputCapabilities", {}).get("image")
+        )
+        and m.get("organization")
+    ]
+
     ollama_models = [
         {
             "name": model.get("publicName", ""),
             "model": model.get("publicName", ""),
             "modified_at": "2024-01-01T00:00:00Z",
-            "size": 0
+            "size": 0,
         }
-        for model in valid_models if model.get("publicName")
+        for model in valid_models
+        if model.get("publicName")
     ]
     return {"models": ollama_models}
 
@@ -2106,19 +2249,25 @@ async def ollama_ps(api_key: dict = Depends(rate_limit_api_key)):
 async def ollama_version(api_key: dict = Depends(rate_limit_api_key)):
     return {"version": "0.1.0"}
 
+
 @app.get("/api/v1/models")
 async def list_models(api_key: dict = Depends(rate_limit_api_key)):
     try:
         models = get_models()
-        
+
         # Filter for models with text OR search OR image OR video output capability and an organization (exclude stealth models)
-        valid_models = [m for m in models 
-                       if (m.get('capabilities', {}).get('outputCapabilities', {}).get('text')
-                           or m.get('capabilities', {}).get('outputCapabilities', {}).get('search')
-                           or m.get('capabilities', {}).get('outputCapabilities', {}).get('image')
-                           or m.get('capabilities', {}).get('outputCapabilities', {}).get('video'))
-                       and m.get('organization')]
-        
+        valid_models = [
+            m
+            for m in models
+            if (
+                m.get("capabilities", {}).get("outputCapabilities", {}).get("text")
+                or m.get("capabilities", {}).get("outputCapabilities", {}).get("search")
+                or m.get("capabilities", {}).get("outputCapabilities", {}).get("image")
+                or m.get("capabilities", {}).get("outputCapabilities", {}).get("video")
+            )
+            and m.get("organization")
+        ]
+
         return {
             "object": "list",
             "data": [
@@ -2126,13 +2275,15 @@ async def list_models(api_key: dict = Depends(rate_limit_api_key)):
                     "id": model.get("publicName"),
                     "object": "model",
                     "created": int(time.time()),
-                    "owned_by": model.get("organization", "lmarena")
-                } for model in valid_models if model.get("publicName")
-            ]
+                    "owned_by": model.get("organization", "lmarena"),
+                }
+                for model in valid_models
+                if model.get("publicName")
+            ],
         }
     except Exception as e:
         debug_print(f"❌ Error listing models: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to load models: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to load models: {str(e)}") from e
 
 
 @app.get("/api/v1/_debug/stream")
@@ -2213,44 +2364,48 @@ def _redact_inline_data_uris_for_history(text: str) -> str:
 
 @app.post("/api/v1/chat/completions")
 async def api_chat_completions(request: Request, api_key: dict = Depends(rate_limit_api_key)):
-    debug_print("\n" + "="*80)
+    debug_print("\n" + "=" * 80)
     debug_print("🔵 NEW API REQUEST RECEIVED")
-    debug_print("="*80)
-    
+    debug_print("=" * 80)
+
     try:
         # Parse request body with error handling
         try:
             body = await request.json()
         except json.JSONDecodeError as e:
             debug_print(f"❌ Invalid JSON in request body: {e}")
-            raise HTTPException(status_code=400, detail=f"Invalid JSON in request body: {str(e)}")
+            raise HTTPException(
+                status_code=400, detail=f"Invalid JSON in request body: {str(e)}"
+            ) from e
         except Exception as e:
             debug_print(f"❌ Failed to read request body: {e}")
-            raise HTTPException(status_code=400, detail=f"Failed to read request body: {str(e)}")
-        
+            raise HTTPException(
+                status_code=400, detail=f"Failed to read request body: {str(e)}"
+            ) from e
+
         debug_print(f"📥 Request body keys: {list(body.keys())}")
-        
+
         # Validate required fields
         model_public_name = body.get("model")
         messages = body.get("messages", [])
         stream = body.get("stream", False)
-        
+
         debug_print(f"🌊 Stream mode: {stream}")
         debug_print(f"🤖 Requested model: {model_public_name}")
         debug_print(f"💬 Number of messages: {len(messages)}")
-        
+
         if not model_public_name:
             debug_print("❌ Missing 'model' in request")
             raise HTTPException(status_code=400, detail="Missing 'model' in request body.")
-        
+
         if not messages:
             debug_print("❌ Missing 'messages' in request")
             raise HTTPException(status_code=400, detail="Missing 'messages' in request body.")
-        
+
         if not isinstance(messages, list):
             debug_print("❌ 'messages' must be an array")
             raise HTTPException(status_code=400, detail="'messages' must be an array.")
-        
+
         if len(messages) == 0:
             debug_print("❌ 'messages' array is empty")
             raise HTTPException(status_code=400, detail="'messages' array cannot be empty.")
@@ -2263,18 +2418,20 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print(f"❌ Failed to load models: {e}")
             raise HTTPException(
                 status_code=503,
-                detail="Failed to load model list from LMArena. Please try again later."
-            )
-        
+                detail="Failed to load model list from LMArena. Please try again later.",
+            ) from e
+
         model_id = None
         model_org = None
         model_capabilities = {}
-        
+
         # The same publicName can map to several variants (e.g. text-only vs image-input
         # vs web-only output). Restrict to variants whose output the bridge can serve,
         # then prefer one that accepts the request's image attachments. Only the last
         # message's images matter — earlier turns aren't re-sent upstream.
-        last_content = messages[-1].get("content") if messages and isinstance(messages[-1], dict) else None
+        last_content = (
+            messages[-1].get("content") if messages and isinstance(messages[-1], dict) else None
+        )
         num_images = sum(
             1
             for part in (last_content if isinstance(last_content, list) else [])
@@ -2282,10 +2439,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         )
         candidates = [m for m in models if m.get("publicName") == model_public_name]
         servable = [
-            m for m in candidates
-            if any((m.get("capabilities") or {}).get("outputCapabilities", {}).get(k)
-                   for k in ("text", "search", "image", "video"))
+            m
+            for m in candidates
+            if any(
+                (m.get("capabilities") or {}).get("outputCapabilities", {}).get(k)
+                for k in ("text", "search", "image", "video")
+            )
         ] or candidates
+
         # Drop variants that demand input the bridge can't send: a required
         # source video always, and a required image upload when the request
         # carries no images (e.g. image-to-video variants).
@@ -2294,8 +2455,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             if ic.get("video"):
                 return True
             img = ic.get("image")
-            return not num_images and isinstance(img, dict) and bool(
-                img.get("required") or img.get("requiresUpload"))
+            return (
+                not num_images
+                and isinstance(img, dict)
+                and bool(img.get("required") or img.get("requiresUpload"))
+            )
 
         compatible = [m for m in servable if not _required_non_text_input(m)]
         if compatible:
@@ -2303,16 +2467,19 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         selected = servable[0] if servable else None
         if num_images and len(servable) > 1:
             image_capable = [
-                m for m in servable
+                m
+                for m in servable
                 if (m.get("capabilities") or {}).get("inputCapabilities", {}).get("image")
             ]
             if num_images > 1:
                 multi = [
-                    m for m in image_capable
+                    m
+                    for m in image_capable
                     if isinstance(
                         (m.get("capabilities") or {}).get("inputCapabilities", {}).get("image"),
                         dict,
-                    ) and m["capabilities"]["inputCapabilities"]["image"].get("multipleImages")
+                    )
+                    and m["capabilities"]["inputCapabilities"]["image"].get("multipleImages")
                 ]
                 if multi:
                     image_capable = multi
@@ -2326,29 +2493,28 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         if not model_id:
             debug_print(f"❌ Model '{model_public_name}' not found in model list")
             raise HTTPException(
-                status_code=404, 
-                detail=f"Model '{model_public_name}' not found. Use /api/v1/models to see available models."
+                status_code=404,
+                detail=f"Model '{model_public_name}' not found. Use /api/v1/models to see available models.",
             )
-        
+
         # Fail fast rather than silently dropping attachments process_message_content
         # would discard when no servable variant accepts image input.
         if num_images and not (model_capabilities.get("inputCapabilities") or {}).get("image"):
             raise HTTPException(
-                status_code=400,
-                detail=f"Model '{model_public_name}' does not support image input."
+                status_code=400, detail=f"Model '{model_public_name}' does not support image input."
             )
-        
+
         # Check if model is a stealth model (no organization)
         if not model_org:
             debug_print(f"❌ Model '{model_public_name}' is a stealth model (no organization)")
             raise HTTPException(
                 status_code=403,
-                detail="You do not have access to stealth models. Contact cloudwaddie for more info."
+                detail="You do not have access to stealth models. Contact cloudwaddie for more info.",
             )
-        
+
         debug_print(f"✅ Found model ID: {model_id}")
         debug_print(f"🔧 Model capabilities: {model_capabilities}")
-        
+
         # Look up the existing conversation early so follow-ups reuse the variant
         # the session was created with — re-resolving per request can silently
         # switch variants (e.g. image-edit <-> text-only) while upstream keeps
@@ -2419,12 +2585,18 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 )
             except Exception as e:
                 debug_print(f"❌ Failed to process message content: {e}")
-                raise HTTPException(status_code=400, detail=f"Invalid message content: {str(e)}")
+                raise HTTPException(
+                    status_code=400, detail=f"Invalid message content: {str(e)}"
+                ) from e
 
             non_system_messages = [m for m in messages if m.get("role") != "system"]
             stored_count = len(session.get("messages", [])) if isinstance(session, dict) else 0
             # Only treat as an Arena follow-up when Arena already holds the prior turns.
-            is_followup_session = bool(session) and len(non_system_messages) > 1 and stored_count >= len(non_system_messages) - 1
+            is_followup_session = (
+                bool(session)
+                and len(non_system_messages) > 1
+                and stored_count >= len(non_system_messages) - 1
+            )
             prompt = build_prompt_from_messages(
                 messages,
                 last_message_text,
@@ -2439,22 +2611,24 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         except Exception as e:
             debug_print(f"❌ Failed to process message content: {e}")
             raise HTTPException(
-                status_code=400,
-                detail=f"Failed to process message content: {str(e)}"
-            )
-        
+                status_code=400, detail=f"Failed to process message content: {str(e)}"
+            ) from e
+
         # Validate prompt
-        if not prompt:
-            # If no text but has attachments, that's okay for vision models
-            if not experimental_attachments:
-                debug_print("❌ Last message has no content")
-                raise HTTPException(status_code=400, detail="Last message must have content.")
-        
+        # If there is no text but there are attachments, the vision model still has input.
+        if not prompt and not experimental_attachments:
+            debug_print("❌ Last message has no content")
+            raise HTTPException(status_code=400, detail="Last message must have content.")
+
         # Log prompt length for debugging character limit issues
         debug_print(f"📝 User prompt length: {len(prompt)} characters")
         debug_print(f"🖼️  Attachments: {len(experimental_attachments)} images")
-        debug_print(f"📝 User prompt preview: {prompt[:100]}..." if len(prompt) > 100 else f"📝 User prompt: {prompt}")
-        
+        debug_print(
+            f"📝 User prompt preview: {prompt[:100]}..."
+            if len(prompt) > 100
+            else f"📝 User prompt: {prompt}"
+        )
+
         # Check for reasonable character limit (LMArena appears to have limits)
         # Typical limit seems to be around 32K-64K characters based on testing
         MAX_PROMPT_LENGTH = 113567  # User hardcoded limit
@@ -2462,7 +2636,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             error_msg = f"Prompt too long ({len(prompt)} characters). LMArena has a character limit of approximately {MAX_PROMPT_LENGTH} characters. Please reduce the message size."
             debug_print(f"❌ {error_msg}")
             raise HTTPException(status_code=400, detail=error_msg)
-        
+
         # Use API key + conversation tracking
         api_key_str = api_key["key"]
 
@@ -2486,7 +2660,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 if recaptcha_token:
                     debug_print("🔐 Strict model: using cached reCAPTCHA v3 token in payload.")
                 else:
-                    debug_print("🔐 Strict model: reCAPTCHA token will be minted in the Chrome fetch session.")
+                    debug_print(
+                        "🔐 Strict model: reCAPTCHA token will be minted in the Chrome fetch session."
+                    )
         else:
             # reCAPTCHA v3 tokens can behave like single-use tokens; force a fresh token for streaming requests.
             # For streaming, we defer this until inside generate_stream to avoid blocking initial headers.
@@ -2498,31 +2674,33 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     debug_print("❌ Cannot proceed, failed to get reCAPTCHA token.")
                     raise HTTPException(
                         status_code=503,
-                        detail="Service Unavailable: Failed to acquire reCAPTCHA token. The bridge server may be blocked."
+                        detail="Service Unavailable: Failed to acquire reCAPTCHA token. The bridge server may be blocked.",
                     )
                 debug_print(f"🔑 Using reCAPTCHA v3 token: {recaptcha_token[:20]}...")
         # -----------------------------------------------
-        
+
         # Generate conversation ID from context (API key + model + first user message)
-        first_user_message = next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
+        first_user_message = next(
+            (m.get("content", "") for m in messages if m.get("role") == "user"), ""
+        )
         if isinstance(first_user_message, list):
             # Handle array content format
             first_user_message = str(first_user_message)
         conversation_key = f"{api_key_str}_{model_public_name}_{first_user_message[:100]}"
         conversation_id = hashlib.sha256(conversation_key.encode()).hexdigest()[:16]
-        
+
         debug_print(f"🔑 API Key: {api_key_str[:20]}...")
         debug_print(f"💭 Auto-generated Conversation ID: {conversation_id}")
         debug_print(f"🔑 Conversation key: {conversation_key[:100]}...")
 
         # Headers are prepared after selecting an auth token (or when falling back to browser-only transports).
         headers: dict[str, str] = {}
-        
+
         # Check if conversation exists for this API key (robust to tests patching chat_sessions to a plain dict)
         # Detect retry: if session exists and last message is same user message (no assistant response after it)
         is_retry = False
         retry_message_id = None
-        
+
         if session and len(session.get("messages", [])) >= 2:
             stored_messages = session["messages"]
             # Check if last stored message is from user with same content
@@ -2534,16 +2712,18 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 if len(stored_messages) >= 2 and stored_messages[-2]["role"] == "assistant":
                     # There was a previous assistant response - we'll retry that one
                     retry_message_id = stored_messages[-2]["id"]
-                    debug_print(f"🔁 RETRY DETECTED - Regenerating assistant message {retry_message_id}")
-        
+                    debug_print(
+                        f"🔁 RETRY DETECTED - Regenerating assistant message {retry_message_id}"
+                    )
+
         if is_retry and retry_message_id:
-            debug_print(f"🔁 Using RETRY endpoint")
+            debug_print("🔁 Using RETRY endpoint")
             # Use LMArena's retry endpoint
             # Format: PUT /nextjs-api/stream/retry-evaluation-session-message/{sessionId}/messages/{messageId}
             payload = {}
             url = f"https://arena.ai/nextjs-api/stream/retry-evaluation-session-message/{session['conversation_id']}/messages/{retry_message_id}"
             debug_print(f"📤 Target URL: {url}")
-            debug_print(f"📦 Using PUT method for retry")
+            debug_print("📦 Using PUT method for retry")
             http_method = "PUT"
         else:
             if not session:
@@ -2580,14 +2760,13 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print(f"🔍 Full payload: {json.dumps(payload, indent=2)}")
             http_method = "POST"
 
-        debug_print(f"\n🚀 Making API request to LMArena...")
-        debug_print(f"⏱️  Timeout set to: 120 seconds")
-        
+        debug_print("\n🚀 Making API request to LMArena...")
+        debug_print("⏱️  Timeout set to: 120 seconds")
+
         # Initialize failed tokens tracking for this request
-        request_id = str(uuid.uuid4())
         failed_tokens = set()
         force_browser_transports_in_stream = False
-        
+
         # Get initial auth token using round-robin (excluding any failed ones)
         current_token = ""
         try:
@@ -2599,7 +2778,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
         # Strict models: if round-robin picked a placeholder/invalid-looking token but there is a better token
         # available, switch to the first plausible token without mutating user config.
-        if strict_chrome_fetch_model and current_token and not is_probably_valid_arena_auth_token(current_token):
+        if (
+            strict_chrome_fetch_model
+            and current_token
+            and not is_probably_valid_arena_auth_token(current_token)
+        ):
             try:
                 cfg_now = get_config()
                 tokens_now = cfg_now.get("auth_tokens", [])
@@ -2619,7 +2802,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 debug_print("🔑 Switching to a plausible auth token for strict model streaming.")
                 current_token = better
             else:
-                debug_print("⚠️ Selected auth token format looks unusual; continuing with it (no better token found).")
+                debug_print(
+                    "⚠️ Selected auth token format looks unusual; continuing with it (no better token found)."
+                )
 
         # If we still don't have a usable token (e.g. only expired base64 sessions remain), try to refresh one
         # in-memory only (do not rewrite the user's config.json auth tokens).
@@ -2637,7 +2822,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print(f"🔑 Using token (round-robin): {current_token[:20]}...")
         else:
             debug_print("🔑 No auth token configured (will rely on browser session cookies).")
-        
+
         async def _refresh_or_rotate_auth_token(*, clear_recaptcha: bool = False) -> bool:
             nonlocal current_token, headers
             refreshed = await try_refresh_arena_auth_token(current_token)
@@ -2663,7 +2848,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             for attempt in range(max_retries):
                 try:
                     import cloudscraper as _cs
+
                     _proxies = get_requests_proxies(config)
+
                     def _cs_request():
                         scraper = _cs.create_scraper()
                         if _proxies and hasattr(scraper, "proxies"):
@@ -2672,12 +2859,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             return scraper.put(url, json=payload, headers=headers, timeout=120)
                         else:
                             return scraper.post(url, json=payload, headers=headers, timeout=120)
+
                     response = await asyncio.to_thread(_cs_request)
 
                     log_http_status(response.status_code, "LMArena API")
 
                     if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
-                        debug_print(f"⏱️  Attempt {attempt + 1}/{max_retries} - Rate limit with token {current_token[:20]}...")
+                        debug_print(
+                            f"⏱️  Attempt {attempt + 1}/{max_retries} - Rate limit with token {current_token[:20]}..."
+                        )
                         retry_after = response.headers.get("Retry-After")
                         sleep_seconds = get_rate_limit_sleep_seconds(retry_after, attempt)
                         debug_print(f"  Retry-After header: {retry_after!r}")
@@ -2685,7 +2875,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         if attempt < max_retries - 1:
                             try:
                                 current_token = get_next_auth_token(exclude_tokens=failed_tokens)
-                                headers = get_request_headers_with_token(current_token, recaptcha_token)
+                                headers = get_request_headers_with_token(
+                                    current_token, recaptcha_token
+                                )
                                 debug_print(f"🔄 Retrying with next token: {current_token[:20]}...")
                                 await asyncio.sleep(sleep_seconds)
                                 continue
@@ -2698,7 +2890,10 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             error_body = response.json()
                         except Exception:
                             error_body = None
-                        if isinstance(error_body, dict) and error_body.get("error") == "recaptcha validation failed":
+                        if (
+                            isinstance(error_body, dict)
+                            and error_body.get("error") == "recaptcha validation failed"
+                        ):
                             debug_print(
                                 f"🤖 Attempt {attempt + 1}/{max_retries} - reCAPTCHA validation failed. Refreshing token..."
                             )
@@ -2707,12 +2902,16 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 payload["recaptchaV3Token"] = new_token
                                 recaptcha_token = new_token
                             if attempt < max_retries - 1:
-                                headers = get_request_headers_with_token(current_token, recaptcha_token)
+                                headers = get_request_headers_with_token(
+                                    current_token, recaptcha_token
+                                )
                                 await asyncio.sleep(1)
                                 continue
 
                     elif response.status_code == HTTPStatus.UNAUTHORIZED:
-                        debug_print(f"🔒 Attempt {attempt + 1}/{max_retries} - Auth failed with token {current_token[:20]}...")
+                        debug_print(
+                            f"🔒 Attempt {attempt + 1}/{max_retries} - Auth failed with token {current_token[:20]}..."
+                        )
                         failed_tokens.add(current_token)
                         debug_print(f"📝 Failed tokens so far: {len(failed_tokens)}")
 
@@ -2734,13 +2933,16 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             raise HTTPException(status_code=503, detail="Max retries exceeded")
 
         if stream:
+
             async def generate_stream():
                 nonlocal current_token, headers, failed_tokens, recaptcha_token
                 nonlocal session_id, user_msg_id, model_msg_id
-                
+
                 # Safety: don't keep client sockets open forever on repeated upstream failures.
                 try:
-                    stream_total_timeout_seconds = float(get_config().get("stream_total_timeout_seconds", 600))
+                    stream_total_timeout_seconds = float(
+                        get_config().get("stream_total_timeout_seconds", 600)
+                    )
                 except Exception:
                     stream_total_timeout_seconds = 600.0
                 stream_total_timeout_seconds = max(30.0, min(stream_total_timeout_seconds, 3600.0))
@@ -2749,7 +2951,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 # Flush an immediate comment to keep the client connection alive while we do heavy lifting upstream
                 yield ": keep-alive\n\n"
                 await asyncio.sleep(0)
-                
+
                 async def wait_for_task(task):
                     while True:
                         done, _ = await asyncio.wait({task}, timeout=1.0)
@@ -2784,13 +2986,19 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             )
                             headers = get_request_headers_with_token(current_token, recaptcha_token)
                             token_rotated = True
-                            debug_print(f"🔄 Retrying stream with next token: {current_token[:20]}...")
+                            debug_print(
+                                f"🔄 Retrying stream with next token: {current_token[:20]}..."
+                            )
                         except HTTPException:
-                            debug_print("⚠️ No alternative token available; retrying with same token after backoff.")
+                            debug_print(
+                                "⚠️ No alternative token available; retrying with same token after backoff."
+                            )
                     if isinstance(payload, dict):
                         payload["recaptchaV3Token"] = ""
                     if token_rotated and current_token and current_token != old_token:
-                        remaining_budget = float(stream_total_timeout_seconds) - float(time.monotonic() - stream_started_at)
+                        remaining_budget = float(stream_total_timeout_seconds) - float(
+                            time.monotonic() - stream_started_at
+                        )
                         if float(sleep_seconds) > max(0.0, remaining_budget):
                             sleep_seconds = min(float(sleep_seconds), 1.0)
                     return sleep_seconds
@@ -2805,7 +3013,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 # Use browser transports (Userscript proxy / Chrome/Camoufox) proactively for:
                 #   - models known to be strict with reCAPTCHA
                 #   - any streaming request when no auth token is available (browser session may be able to sign up / reuse cookies)
-                disable_userscript_proxy_env = bool(os.environ.get("LM_BRIDGE_DISABLE_USERSCRIPT_PROXY"))
+                disable_userscript_proxy_env = bool(
+                    os.environ.get("LM_BRIDGE_DISABLE_USERSCRIPT_PROXY")
+                )
                 proxy_active_at_start = False
                 if not disable_userscript_proxy_env:
                     try:
@@ -2820,7 +3030,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 # models and anonymous/tokenless operation.
                 has_valid_auth_token = False
                 try:
-                    has_valid_auth_token = bool(current_token) and is_probably_valid_arena_auth_token(current_token)
+                    has_valid_auth_token = bool(
+                        current_token
+                    ) and is_probably_valid_arena_auth_token(current_token)
                 except Exception:
                     has_valid_auth_token = bool(current_token)
                 use_browser_transports = (
@@ -2830,11 +3042,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 )
                 prefer_chrome_transport = False
                 if use_browser_transports and (model_public_name in STRICT_BROWSER_FETCH_MODELS):
-                    debug_print(f"🔐 Strict model detected ({model_public_name}), enabling browser fetch transport.")
+                    debug_print(
+                        f"🔐 Strict model detected ({model_public_name}), enabling browser fetch transport."
+                    )
                 elif use_browser_transports and force_browser_transports_in_stream:
-                    debug_print("⚠️ Stream mode without auth token: preferring userscript proxy / browser fetch transports.")
+                    debug_print(
+                        "⚠️ Stream mode without auth token: preferring userscript proxy / browser fetch transports."
+                    )
                 elif use_browser_transports and proxy_active_at_start:
-                    debug_print("🦊 Userscript proxy is ACTIVE: routing stream through proxy and skipping side-channel reCAPTCHA mint.")
+                    debug_print(
+                        "🦊 Userscript proxy is ACTIVE: routing stream through proxy and skipping side-channel reCAPTCHA mint."
+                    )
 
                 # Non-strict models: mint a fresh side-channel token before the first upstream attempt so we don't
                 # send an empty `recaptchaV3Token` (which commonly yields 403 "recaptcha validation failed").
@@ -2851,12 +3069,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         if isinstance(payload, dict):
                             payload["recaptchaV3Token"] = new_token
                         headers = get_request_headers_with_token(current_token, recaptcha_token)
-                
+
                 recaptcha_403_failures = 0
                 no_delta_failures = 0
                 attempt = 0
                 recaptcha_403_consecutive = 0
-                recaptcha_403_last_transport: Optional[str] = None
+                recaptcha_403_last_transport: str | None = None
                 strict_token_prefill_attempted = False
                 disable_userscript_for_request = False
                 force_proxy_recaptcha_mint = False
@@ -2866,7 +3084,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                 max_retries = 3
                 current_retry_attempt = 0
-                
+
                 # Infinite retry loop (until client disconnects, max attempts reached, or we get success)
                 while True:
                     attempt += 1
@@ -2879,7 +3097,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         pass
 
                     # Stop retrying after a configurable deadline or too many attempts to avoid infinite hangs.
-                    if (time.monotonic() - stream_started_at) > stream_total_timeout_seconds or attempt > 20:
+                    if (
+                        time.monotonic() - stream_started_at
+                    ) > stream_total_timeout_seconds or attempt > 20:
                         error_chunk = {
                             "error": {
                                 "message": "Upstream retry timeout or max attempts exceeded while streaming from LMArena.",
@@ -2898,10 +3118,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                     try:
                         async with AsyncExitStack() as stack:
-                            debug_print(f"📡 Sending {http_method} request for streaming (attempt {attempt})...")
+                            debug_print(
+                                f"📡 Sending {http_method} request for streaming (attempt {attempt})..."
+                            )
                             stream_context = None
                             transport_used = "httpx"
-                            
+
                             # Userscript proxy is now a backup-only transport.  We check
                             # availability here but defer actually using it until after
                             # browser transports have been attempted.
@@ -2925,7 +3147,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                                 if not proxy_active:
                                     try:
-                                        grace_seconds = float((cfg_now or {}).get("userscript_proxy_grace_seconds", 0.5))
+                                        grace_seconds = float(
+                                            (cfg_now or {}).get(
+                                                "userscript_proxy_grace_seconds", 0.5
+                                            )
+                                        )
                                     except Exception:
                                         grace_seconds = 0.5
                                     grace_seconds = max(0.0, min(grace_seconds, 2.0))
@@ -2943,11 +3169,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                                 if proxy_active:
                                     userscript_proxy_available = True
-                                    debug_print("🌐 Userscript Proxy is ACTIVE (will use as backup after browser transports).")
+                                    debug_print(
+                                        "🌐 Userscript Proxy is ACTIVE (will use as backup after browser transports)."
+                                    )
                                 # Default behavior: mint in-page (higher success rate than side-channel cached tokens).
                                 # Optional: allow pre-filling a cached token for speed via config flag.
                                 try:
-                                    prefill_cached = bool((cfg_now or {}).get("userscript_proxy_prefill_cached_recaptcha", False))
+                                    prefill_cached = bool(
+                                        (cfg_now or {}).get(
+                                            "userscript_proxy_prefill_cached_recaptcha", False
+                                        )
+                                    )
                                 except Exception:
                                     prefill_cached = False
                                 if (
@@ -2961,7 +3193,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     except Exception:
                                         cached = ""
                                     if cached:
-                                        debug_print(f"🔐 Using cached reCAPTCHA v3 token for proxy (len={len(str(cached))})")
+                                        debug_print(
+                                            f"🔐 Using cached reCAPTCHA v3 token for proxy (len={len(str(cached))})"
+                                        )
                                         payload["recaptchaV3Token"] = cached
 
                             # Strict models: when we're about to fall back to buffered browser fetch transports (not the
@@ -2976,7 +3210,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             ):
                                 strict_token_prefill_attempted = True
                                 try:
-                                    refresh_task = asyncio.create_task(refresh_recaptcha_token(force_new=True))
+                                    refresh_task = asyncio.create_task(
+                                        refresh_recaptcha_token(force_new=True)
+                                    )
                                 except Exception:
                                     refresh_task = None
                                 if refresh_task is not None:
@@ -2995,14 +3231,19 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             if stream_context is None and use_browser_transports:
                                 browser_fetch_attempts = 5
                                 try:
-                                    browser_fetch_attempts = int(get_config().get("chrome_fetch_recaptcha_max_attempts", 5))
+                                    browser_fetch_attempts = int(
+                                        get_config().get("chrome_fetch_recaptcha_max_attempts", 5)
+                                    )
                                 except Exception:
                                     browser_fetch_attempts = 5
 
                                 # If we have a cached side-channel reCAPTCHA token, prefer passing it into the browser
                                 # fetch transports (they will reuse it on the first attempt and only mint in-page if
                                 # needed). This helps when in-page grecaptcha is slow/flaky.
-                                if isinstance(payload, dict) and not str(payload.get("recaptchaV3Token") or "").strip():
+                                if (
+                                    isinstance(payload, dict)
+                                    and not str(payload.get("recaptchaV3Token") or "").strip()
+                                ):
                                     try:
                                         cached_token = get_cached_recaptcha_token()
                                     except Exception:
@@ -3010,10 +3251,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     if cached_token:
                                         payload["recaptchaV3Token"] = cached_token
 
-                                async def _try_browser_fetch(kind: str) -> Optional[BrowserFetchStreamResponse]:
+                                async def _try_browser_fetch(
+                                    kind: str,
+                                ) -> BrowserFetchStreamResponse | None:
                                     is_chrome = kind == "chrome"
                                     label = "Chrome" if is_chrome else "Camoufox"
-                                    debug_print(f"{'🌐' if is_chrome else '🦊'} Using {label} fetch transport for streaming...")
+                                    debug_print(
+                                        f"{'🌐' if is_chrome else '🦊'} Using {label} fetch transport for streaming..."
+                                    )
                                     try:
                                         auth_for_browser = str(current_token or "").strip()
                                         cand = str(EPHEMERAL_ARENA_AUTH_TOKEN or "").strip()
@@ -3021,31 +3266,49 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             try:
                                                 if (
                                                     is_probably_valid_arena_auth_token(cand)
-                                                    and not is_arena_auth_token_expired(cand, skew_seconds=0)
+                                                    and not is_arena_auth_token_expired(
+                                                        cand, skew_seconds=0
+                                                    )
                                                     and (
                                                         not auth_for_browser
-                                                        or not is_probably_valid_arena_auth_token(auth_for_browser)
-                                                        or is_arena_auth_token_expired(auth_for_browser, skew_seconds=0)
+                                                        or not is_probably_valid_arena_auth_token(
+                                                            auth_for_browser
+                                                        )
+                                                        or is_arena_auth_token_expired(
+                                                            auth_for_browser, skew_seconds=0
+                                                        )
                                                     )
                                                 ):
                                                     auth_for_browser = cand
                                             except Exception:
                                                 auth_for_browser = cand
 
-                                        cfg_key = "chrome_fetch_outer_timeout_seconds" if is_chrome else "camoufox_fetch_outer_timeout_seconds"
+                                        cfg_key = (
+                                            "chrome_fetch_outer_timeout_seconds"
+                                            if is_chrome
+                                            else "camoufox_fetch_outer_timeout_seconds"
+                                        )
                                         default_timeout = 120.0 if is_chrome else 180.0
                                         try:
-                                            outer_timeout = float(get_config().get(cfg_key, default_timeout))
+                                            outer_timeout = float(
+                                                get_config().get(cfg_key, default_timeout)
+                                            )
                                         except Exception:
                                             outer_timeout = default_timeout
                                         outer_timeout = max(20.0, min(outer_timeout, 300.0))
 
-                                        fetch_fn = fetch_lmarena_stream_via_chrome if is_chrome else fetch_lmarena_stream_via_camoufox
+                                        fetch_fn = (
+                                            fetch_lmarena_stream_via_chrome
+                                            if is_chrome
+                                            else fetch_lmarena_stream_via_camoufox
+                                        )
                                         return await asyncio.wait_for(
                                             fetch_fn(
                                                 http_method=http_method,
                                                 url=url,
-                                                payload=payload if isinstance(payload, dict) else {},
+                                                payload=payload
+                                                if isinstance(payload, dict)
+                                                else {},
                                                 auth_token=auth_for_browser,
                                                 timeout_seconds=120,
                                                 max_recaptcha_attempts=browser_fetch_attempts,
@@ -3053,13 +3316,19 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             timeout=outer_timeout,
                                         )
                                     except asyncio.TimeoutError:
-                                        debug_print(f"⚠️ {label} fetch transport timed out (launch/nav hang).")
+                                        debug_print(
+                                            f"⚠️ {label} fetch transport timed out (launch/nav hang)."
+                                        )
                                         return None
                                     except Exception as e:
                                         debug_print(f"⚠️ {label} fetch transport error: {e}")
                                         return None
 
-                                for kind in (("chrome", "camoufox") if prefer_chrome_transport else ("camoufox", "chrome")):
+                                for kind in (
+                                    ("chrome", "camoufox")
+                                    if prefer_chrome_transport
+                                    else ("camoufox", "chrome")
+                                ):
                                     task = asyncio.create_task(_try_browser_fetch(kind))
                                     async for ka in wait_for_task(task):
                                         yield ka
@@ -3072,7 +3341,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         break
 
                             # Userscript proxy: backup transport after browser transports fail.
-                            if stream_context is None and userscript_proxy_available and not disable_userscript_for_request:
+                            if (
+                                stream_context is None
+                                and userscript_proxy_available
+                                and not disable_userscript_for_request
+                            ):
                                 use_userscript = True
                                 debug_print(
                                     f"📫 Delegating request to Userscript Proxy (poll active {int(time.time() - last_userscript_poll)}s ago)..."
@@ -3082,7 +3355,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     if (
                                         proxy_auth_token
                                         and not str(proxy_auth_token).startswith("base64-")
-                                        and is_arena_auth_token_expired(proxy_auth_token, skew_seconds=0)
+                                        and is_arena_auth_token_expired(
+                                            proxy_auth_token, skew_seconds=0
+                                        )
                                     ):
                                         proxy_auth_token = ""
                                 except Exception:
@@ -3096,7 +3371,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     auth_token=proxy_auth_token,
                                 )
                                 if stream_context is None:
-                                    debug_print("⚠️ Userscript Proxy returned None (timeout?). Falling back to cloudscraper...")
+                                    debug_print(
+                                        "⚠️ Userscript Proxy returned None (timeout?). Falling back to cloudscraper..."
+                                    )
                                     use_userscript = False
                                 else:
                                     transport_used = "userscript"
@@ -3107,9 +3384,13 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     httpx.AsyncClient(**get_httpx_proxy_kwargs(config))
                                 )
                                 if http_method == "PUT":
-                                    stream_context = client.stream('PUT', url, json=payload, headers=headers, timeout=120)
+                                    stream_context = client.stream(
+                                        "PUT", url, json=payload, headers=headers, timeout=120
+                                    )
                                 else:
-                                    stream_context = client.stream('POST', url, json=payload, headers=headers, timeout=120)
+                                    stream_context = client.stream(
+                                        "POST", url, json=payload, headers=headers, timeout=120
+                                    )
                                 transport_used = "httpx"
 
                             # Userscript proxy jobs report their upstream HTTP status asynchronously.
@@ -3118,11 +3399,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             if transport_used == "userscript":
                                 proxy_job_id = ""
                                 try:
-                                    proxy_job_id = str(getattr(stream_context, "job_id", "") or "").strip()
+                                    proxy_job_id = str(
+                                        getattr(stream_context, "job_id", "") or ""
+                                    ).strip()
                                 except Exception:
                                     proxy_job_id = ""
 
-                                proxy_job = _USERSCRIPT_PROXY_JOBS.get(proxy_job_id) if proxy_job_id else None
+                                proxy_job = (
+                                    _USERSCRIPT_PROXY_JOBS.get(proxy_job_id)
+                                    if proxy_job_id
+                                    else None
+                                )
                                 status_event = None
                                 done_event = None
                                 picked_up_event = None
@@ -3132,23 +3419,34 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     done_event = proxy_job.get("done_event")
                                     picked_up_event = proxy_job.get("picked_up_event")
                                     lines_queue = proxy_job.get("lines_queue")
- 
-                                if isinstance(status_event, asyncio.Event) and not status_event.is_set():
+
+                                if (
+                                    isinstance(status_event, asyncio.Event)
+                                    and not status_event.is_set()
+                                ):
                                     try:
                                         pickup_timeout_seconds = float(
-                                            get_config().get("userscript_proxy_pickup_timeout_seconds", 10)
+                                            get_config().get(
+                                                "userscript_proxy_pickup_timeout_seconds", 10
+                                            )
                                         )
                                     except Exception:
                                         pickup_timeout_seconds = 10.0
-                                    pickup_timeout_seconds = max(0.5, min(pickup_timeout_seconds, 15.0))
+                                    pickup_timeout_seconds = max(
+                                        0.5, min(pickup_timeout_seconds, 15.0)
+                                    )
 
                                     try:
                                         proxy_status_timeout_seconds = float(
-                                            get_config().get("userscript_proxy_status_timeout_seconds", 30)
+                                            get_config().get(
+                                                "userscript_proxy_status_timeout_seconds", 30
+                                            )
                                         )
                                     except Exception:
                                         proxy_status_timeout_seconds = 30.0
-                                    proxy_status_timeout_seconds = max(5.0, min(proxy_status_timeout_seconds, 300.0))
+                                    proxy_status_timeout_seconds = max(
+                                        5.0, min(proxy_status_timeout_seconds, 300.0)
+                                    )
 
                                     # Time between pickup and the proxy actually starting the upstream fetch. When the
                                     # Camoufox proxy needs to perform anonymous signup / Turnstile preflight, this can
@@ -3161,7 +3459,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             )
                                         )
                                     except Exception:
-                                        proxy_preflight_timeout_seconds = proxy_status_timeout_seconds
+                                        proxy_preflight_timeout_seconds = (
+                                            proxy_status_timeout_seconds
+                                        )
                                     proxy_preflight_timeout_seconds = max(
                                         5.0, min(proxy_preflight_timeout_seconds, 600.0)
                                     )
@@ -3179,21 +3479,29 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         proxy_preflight_timeout_seconds,
                                         min(proxy_signup_preflight_timeout_seconds, 900.0),
                                     )
- 
+
                                     started = time.monotonic()
                                     proxy_status_timed_out = False
                                     while True:
                                         if status_event.is_set():
                                             break
-                                        if isinstance(done_event, asyncio.Event) and done_event.is_set():
+                                        if (
+                                            isinstance(done_event, asyncio.Event)
+                                            and done_event.is_set()
+                                        ):
                                             break
                                         # If the proxy is already streaming lines, don't stall waiting for a separate
                                         # status report.
-                                        if isinstance(lines_queue, asyncio.Queue) and not lines_queue.empty():
+                                        if (
+                                            isinstance(lines_queue, asyncio.Queue)
+                                            and not lines_queue.empty()
+                                        ):
                                             break
                                         # If an error has already been recorded, stop waiting and let downstream handle it.
                                         try:
-                                            if isinstance(proxy_job, dict) and proxy_job.get("error"):
+                                            if isinstance(proxy_job, dict) and proxy_job.get(
+                                                "error"
+                                            ):
                                                 break
                                         except Exception:
                                             pass
@@ -3201,12 +3509,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         # Abort quickly if the client disconnected.
                                         try:
                                             if await request.is_disconnected():
-                                                try:
+                                                with suppress(Exception):
                                                     await _finalize_userscript_proxy_job(
-                                                        proxy_job_id, error="client disconnected", remove=True
+                                                        proxy_job_id,
+                                                        error="client disconnected",
+                                                        remove=True,
                                                     )
-                                                except Exception:
-                                                    pass
                                                 return
                                         except Exception:
                                             pass
@@ -3222,16 +3530,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 f"⚠️ Userscript proxy did not pick up job within {int(pickup_timeout_seconds)}s."
                                             )
                                             disable_userscript_for_request = True
-                                            try:
+                                            with suppress(Exception):
                                                 _mark_userscript_proxy_inactive()
-                                            except Exception:
-                                                pass
-                                            try:
+                                            with suppress(Exception):
                                                 await _finalize_userscript_proxy_job(
-                                                    proxy_job_id, error="userscript proxy pickup timeout", remove=True
+                                                    proxy_job_id,
+                                                    error="userscript proxy pickup timeout",
+                                                    remove=True,
                                                 )
-                                            except Exception:
-                                                pass
                                             proxy_status_timed_out = True
                                             break
 
@@ -3256,7 +3562,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 upstream_fetch_started_at_mono = 0.0
 
                                             if upstream_fetch_started_at_mono > 0:
-                                                status_elapsed = now_mono - upstream_fetch_started_at_mono
+                                                status_elapsed = (
+                                                    now_mono - upstream_fetch_started_at_mono
+                                                )
                                                 if status_elapsed < 0:
                                                     status_elapsed = 0.0
                                                 if status_elapsed >= proxy_status_timeout_seconds:
@@ -3267,25 +3575,23 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                     # to other transports (Chrome/Camoufox/httpx). Otherwise we'd keep queuing
                                                     # jobs that will never be picked up and stall for a long time.
                                                     disable_userscript_for_request = True
-                                                    try:
+                                                    with suppress(Exception):
                                                         _mark_userscript_proxy_inactive()
-                                                    except Exception:
-                                                        pass
-                                                    try:
+                                                    with suppress(Exception):
                                                         await _finalize_userscript_proxy_job(
                                                             proxy_job_id,
                                                             error="userscript proxy status timeout",
                                                             remove=True,
                                                         )
-                                                    except Exception:
-                                                        pass
                                                     proxy_status_timed_out = True
                                                     break
                                             else:
                                                 phase = str(proxy_job.get("phase") or "")
                                                 preflight_timeout = proxy_preflight_timeout_seconds
                                                 if phase == "signup":
-                                                    preflight_timeout = proxy_signup_preflight_timeout_seconds
+                                                    preflight_timeout = (
+                                                        proxy_signup_preflight_timeout_seconds
+                                                    )
                                                 preflight_started_at_mono = pickup_at_mono
                                                 if phase == "fetch":
                                                     upstream_started_at = proxy_job.get(
@@ -3302,7 +3608,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                             upstream_started_at_mono
                                                         )
 
-                                                preflight_elapsed = now_mono - preflight_started_at_mono
+                                                preflight_elapsed = (
+                                                    now_mono - preflight_started_at_mono
+                                                )
                                                 if preflight_elapsed < 0:
                                                     preflight_elapsed = 0.0
                                                 if preflight_elapsed >= preflight_timeout:
@@ -3311,21 +3619,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                         f"⚠️ Userscript proxy did not start upstream fetch within {int(preflight_timeout)}s (phase={phase_note})."
                                                     )
                                                     disable_userscript_for_request = True
-                                                    try:
+                                                    with suppress(Exception):
                                                         _mark_userscript_proxy_inactive()
-                                                    except Exception:
-                                                        pass
-                                                    try:
+                                                    with suppress(Exception):
                                                         await _finalize_userscript_proxy_job(
                                                             proxy_job_id,
                                                             error="userscript proxy preflight timeout",
                                                             remove=True,
                                                         )
-                                                    except Exception:
-                                                        pass
                                                     proxy_status_timed_out = True
                                                     break
- 
+
                                         yield ": keep-alive\n\n"
                                         await asyncio.sleep(1.0)
 
@@ -3333,7 +3637,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         async for ka in wait_with_keepalive(0.5):
                                             yield ka
                                         continue
-                            
+
                             async with stream_context as response:
                                 # Log status with human-readable message
                                 log_http_status(response.status_code, "LMArena API Stream")
@@ -3370,7 +3674,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     async for ka in wait_with_keepalive(0.5):
                                         yield ka
                                     continue
-                                
+
                                 # Check for retry-able errors before processing stream
                                 if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
                                     retry_429_count += 1
@@ -3383,15 +3687,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         return
 
                                     retry_after = None
-                                    try:
-                                        retry_after = response.headers.get("Retry-After") or response.headers.get("retry-after")
-                                    except Exception:
-                                        pass
-                                    sleep_seconds = _prepare_429_backoff(retry_after, attempt, f"Stream attempt {attempt}")
+                                    with suppress(Exception):
+                                        retry_after = response.headers.get(
+                                            "Retry-After"
+                                        ) or response.headers.get("retry-after")
+                                    sleep_seconds = _prepare_429_backoff(
+                                        retry_after, attempt, f"Stream attempt {attempt}"
+                                    )
                                     async for ka in wait_with_keepalive(sleep_seconds):
                                         yield ka
                                     continue
-                                
+
                                 elif response.status_code == HTTPStatus.FORBIDDEN:
                                     # Userscript proxy note:
                                     # The in-page fetch script can report an initial 403 while it mints/retries
@@ -3400,11 +3706,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     if transport_used == "userscript":
                                         proxy_job_id = ""
                                         try:
-                                            proxy_job_id = str(getattr(stream_context, "job_id", "") or "").strip()
+                                            proxy_job_id = str(
+                                                getattr(stream_context, "job_id", "") or ""
+                                            ).strip()
                                         except Exception:
                                             proxy_job_id = ""
 
-                                        proxy_job = _USERSCRIPT_PROXY_JOBS.get(proxy_job_id) if proxy_job_id else None
+                                        proxy_job = (
+                                            _USERSCRIPT_PROXY_JOBS.get(proxy_job_id)
+                                            if proxy_job_id
+                                            else None
+                                        )
                                         proxy_done_event = None
                                         if isinstance(proxy_job, dict):
                                             proxy_done_event = proxy_job.get("done_event")
@@ -3413,7 +3725,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         # abandon this response and queue a new job (which can lead to pickup timeouts).
                                         try:
                                             grace_seconds = float(
-                                                get_config().get("userscript_proxy_recaptcha_grace_seconds", 25)
+                                                get_config().get(
+                                                    "userscript_proxy_recaptcha_grace_seconds", 25
+                                                )
                                             )
                                         except Exception:
                                             grace_seconds = 25.0
@@ -3427,18 +3741,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             # Important: do not enqueue a new proxy job while the current one is still
                                             # running. The internal Camoufox worker is single-threaded and will not pick
                                             # up new jobs until `page.evaluate()` returns.
-                                            remaining_budget = float(stream_total_timeout_seconds) - float(
-                                                time.monotonic() - stream_started_at
-                                            )
+                                            remaining_budget = float(
+                                                stream_total_timeout_seconds
+                                            ) - float(time.monotonic() - stream_started_at)
                                             remaining_budget = max(0.0, remaining_budget)
-                                            max_wait_seconds = min(max(float(grace_seconds), 200.0), remaining_budget)
+                                            max_wait_seconds = min(
+                                                max(float(grace_seconds), 200.0), remaining_budget
+                                            )
 
                                             debug_print(
                                                 f"⏳ Userscript proxy reported 403. Waiting up to {int(max_wait_seconds)}s for in-page retry..."
                                             )
                                             started = time.monotonic()
                                             warned_extended = False
-                                            while (time.monotonic() - started) < float(max_wait_seconds):
+                                            while (time.monotonic() - started) < float(
+                                                max_wait_seconds
+                                            ):
                                                 if response.status_code != HTTPStatus.FORBIDDEN:
                                                     debug_print(
                                                         f"✅ Userscript proxy recovered from 403 (status: {response.status_code})."
@@ -3448,13 +3766,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                     break
                                                 # If the proxy job already has an error, don't wait the full window.
                                                 try:
-                                                    if isinstance(proxy_job, dict) and proxy_job.get("error"):
+                                                    if isinstance(
+                                                        proxy_job, dict
+                                                    ) and proxy_job.get("error"):
                                                         break
                                                 except Exception:
                                                     pass
-                                                if (not warned_extended) and (time.monotonic() - started) >= float(
-                                                    grace_seconds
-                                                ):
+                                                if (not warned_extended) and (
+                                                    time.monotonic() - started
+                                                ) >= float(grace_seconds):
                                                     warned_extended = True
                                                     debug_print(
                                                         "⏳ Still 403 after grace window; waiting for proxy job completion..."
@@ -3494,10 +3814,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         try:
                                             if (
                                                 isinstance(error_body, dict)
-                                                and error_body.get("error") == "recaptcha validation failed"
-                                            ):
-                                                is_recaptcha_failure = True
-                                            elif "recaptcha validation failed" in str(body_text).lower():
+                                                and error_body.get("error")
+                                                == "recaptcha validation failed"
+                                            ) or "recaptcha validation failed" in str(
+                                                body_text
+                                            ).lower():
                                                 is_recaptcha_failure = True
                                         except Exception:
                                             is_recaptcha_failure = False
@@ -3510,7 +3831,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             if is_recaptcha_failure:
                                                 recaptcha_403_failures += 1
                                                 if recaptcha_403_failures >= 5:
-                                                    debug_print("❌ Too many reCAPTCHA failures in userscript proxy. Failing fast.")
+                                                    debug_print(
+                                                        "❌ Too many reCAPTCHA failures in userscript proxy. Failing fast."
+                                                    )
                                                     yield _sse_error(
                                                         "Forbidden: reCAPTCHA validation failed repeatedly in userscript proxy.",
                                                         "recaptcha_error",
@@ -3535,8 +3858,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 recaptcha_403_last_transport = transport_used
 
                                             try:
-                                                debug_print("Refreshing token (side-channel) after 403...")
-                                                refresh_task = asyncio.create_task(refresh_recaptcha_token(force_new=True))
+                                                debug_print(
+                                                    "Refreshing token (side-channel) after 403..."
+                                                )
+                                                refresh_task = asyncio.create_task(
+                                                    refresh_recaptcha_token(force_new=True)
+                                                )
                                                 async for ka in wait_for_task(refresh_task):
                                                     yield ka
                                                 new_token = refresh_task.result()
@@ -3548,7 +3875,10 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 elif new_token:
                                                     payload["recaptchaV3Token"] = new_token
 
-                                            if recaptcha_403_consecutive >= 2 and transport_used == "chrome":
+                                            if (
+                                                recaptcha_403_consecutive >= 2
+                                                and transport_used == "chrome"
+                                            ):
                                                 debug_print(
                                                     "Switching to Camoufox-first after repeated Chrome reCAPTCHA failures."
                                                 )
@@ -3556,7 +3886,10 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 prefer_chrome_transport = False
                                                 recaptcha_403_consecutive = 0
                                                 recaptcha_403_last_transport = None
-                                            elif recaptcha_403_consecutive >= 2 and transport_used != "chrome":
+                                            elif (
+                                                recaptcha_403_consecutive >= 2
+                                                and transport_used != "chrome"
+                                            ):
                                                 debug_print(
                                                     "🌐 Switching to Chrome fetch transport after repeated reCAPTCHA failures."
                                                 )
@@ -3575,7 +3908,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         continue
 
                                 elif response.status_code == HTTPStatus.UNAUTHORIZED:
-                                    debug_print(f"🔒 Stream token expired")
+                                    debug_print("🔒 Stream token expired")
                                     # Add current token to failed set
                                     failed_tokens.add(current_token)
 
@@ -3596,14 +3929,16 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         HTTPStatus.UNAUTHORIZED,
                                     )
                                     return
-                                
+
                                 log_http_status(response.status_code, "Stream Connection")
                                 response.raise_for_status()
-                                
+
                                 # Wrapped iterator to yield keep-alives while waiting for upstream lines.
                                 # NOTE: Avoid asyncio.wait_for() here; cancelling __anext__ can break the iterator.
                                 async def _aiter_with_keepalive(it):
-                                    pending: Optional[asyncio.Task] = asyncio.create_task(it.__anext__())
+                                    pending: asyncio.Task | None = asyncio.create_task(
+                                        it.__anext__()
+                                    )
                                     try:
                                         while True:
                                             done, _ = await asyncio.wait({pending}, timeout=1.0)
@@ -3620,7 +3955,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         if pending is not None and not pending.done():
                                             pending.cancel()
 
-                                async for maybe_line in _aiter_with_keepalive(response.aiter_lines().__aiter__()):
+                                async for maybe_line in _aiter_with_keepalive(
+                                    response.aiter_lines().__aiter__()
+                                ):
                                     if maybe_line is None:
                                         yield ": keep-alive\n\n"
                                         continue
@@ -3631,7 +3968,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         line = line[5:].lstrip()
                                     if not line:
                                         continue
-                                    
+
                                     # Parse thinking/reasoning chunks: ag:"thinking text"
                                     if line.startswith("ag:"):
                                         try:
@@ -3640,7 +3977,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             yield _sse_chunk({"reasoning_content": reasoning_chunk})
                                         except json.JSONDecodeError:
                                             continue
-                                    
+
                                     # Parse text chunks: a0:"Hello "
                                     elif line.startswith("a0:"):
                                         try:
@@ -3650,7 +3987,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 yield _sse_chunk({"content": text_chunk})
                                         except json.JSONDecodeError:
                                             continue
-                                    
+
                                     # Parse image/video generation: a2:[{...}] or ak:{data, mimeType}
                                     elif line.startswith(("a2:", "ak:")):
                                         media_text = _extract_arena_media_markdown(line)
@@ -3658,25 +3995,27 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             response_text += media_text
                                             if not tools_active:
                                                 yield _sse_chunk({"content": media_text})
-                                    
+
                                     # Parse citation-source tool-call deltas.
                                     elif line.startswith("ac:"):
                                         citations.extend(_parse_arena_citation_sources(line[3:]))
-                                    
+
                                     # Parse error messages
                                     elif line.startswith("a3:"):
-                                        try:
+                                        with suppress(json.JSONDecodeError):
                                             print(f"  ❌ Error in stream: {json.loads(line[3:])}")
-                                        except json.JSONDecodeError:
-                                            pass
-                                    
+
                                     # Parse metadata for finish
                                     elif line.startswith("ad:"):
                                         try:
-                                            finish_reason = json.loads(line[3:]).get("finishReason", "stop")
+                                            finish_reason = json.loads(line[3:]).get(
+                                                "finishReason", "stop"
+                                            )
                                             if tools_active:
                                                 rem_text, parsed_calls = parse_tool_calls_from_text(
-                                                    response_text, mode=tool_mode, allowed_names=tool_names
+                                                    response_text,
+                                                    mode=tool_mode,
+                                                    allowed_names=tool_names,
                                                 )
                                                 if rem_text:
                                                     yield _sse_chunk({"content": rem_text})
@@ -3693,12 +4032,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             yield _sse_chunk({}, finish_reason=finish_reason)
                                         except json.JSONDecodeError:
                                             continue
-                                    
+
                                     # Support for standard OpenAI-style JSON chunks (some proxies or new LMArena endpoints)
                                     elif line.startswith("{"):
                                         try:
                                             chunk_obj = json.loads(line)
-                                            if isinstance(chunk_obj.get("choices"), list) and chunk_obj["choices"]:
+                                            if (
+                                                isinstance(chunk_obj.get("choices"), list)
+                                                and chunk_obj["choices"]
+                                            ):
                                                 delta = chunk_obj["choices"][0].get("delta", {})
                                                 if "reasoning_content" in delta:
                                                     r_chunk = str(delta["reasoning_content"] or "")
@@ -3717,15 +4059,21 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         if len(unhandled_preview) < 5:
                                             unhandled_preview.append(line)
                                         continue
-                            
+
                             # If we got no usable deltas, treat it as an upstream failure and retry.
-                            if (not response_text.strip()) and (not reasoning_text.strip()) and (not citations):
-                                upstream_hint: Optional[str] = None
-                                proxy_status: Optional[int] = None
-                                proxy_headers: Optional[dict] = None
+                            if (
+                                (not response_text.strip())
+                                and (not reasoning_text.strip())
+                                and (not citations)
+                            ):
+                                upstream_hint: str | None = None
+                                proxy_status: int | None = None
+                                proxy_headers: dict | None = None
                                 if transport_used == "userscript":
                                     try:
-                                        proxy_job_id = str(getattr(stream_context, "job_id", "") or "").strip()
+                                        proxy_job_id = str(
+                                            getattr(stream_context, "job_id", "") or ""
+                                        ).strip()
                                         proxy_job = _USERSCRIPT_PROXY_JOBS.get(proxy_job_id)
                                         if isinstance(proxy_job, dict):
                                             if proxy_job.get("error"):
@@ -3736,7 +4084,10 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 proxy_headers = headers
                                             if isinstance(status, int) and int(status) >= 400:
                                                 proxy_status = int(status)
-                                                upstream_hint = upstream_hint or f"Userscript proxy upstream HTTP {int(status)}"
+                                                upstream_hint = (
+                                                    upstream_hint
+                                                    or f"Userscript proxy upstream HTTP {int(status)}"
+                                                )
                                     except Exception:
                                         pass
 
@@ -3745,20 +4096,26 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     try:
                                         obj = json.loads(unhandled_preview[0])
                                         if isinstance(obj, dict):
-                                            upstream_hint = str(obj.get("error") or obj.get("message") or "")
+                                            upstream_hint = str(
+                                                obj.get("error") or obj.get("message") or ""
+                                            )
                                     except Exception:
                                         pass
-                                    
+
                                     if not upstream_hint:
                                         upstream_hint = unhandled_preview[0][:500]
 
-                                debug_print(f"⚠️ Stream produced no content deltas (transport={transport_used}, attempt {attempt}). Retrying...")
+                                debug_print(
+                                    f"⚠️ Stream produced no content deltas (transport={transport_used}, attempt {attempt}). Retrying..."
+                                )
                                 if upstream_hint:
                                     debug_print(f"   Upstream hint: {upstream_hint[:200]}")
                                     if "recaptcha" in upstream_hint.lower():
                                         recaptcha_403_failures += 1
                                         if recaptcha_403_failures >= 5:
-                                            debug_print("❌ Too many reCAPTCHA failures (detected in body). Failing fast.")
+                                            debug_print(
+                                                "❌ Too many reCAPTCHA failures (detected in body). Failing fast."
+                                            )
                                             yield _sse_error(
                                                 f"Forbidden: reCAPTCHA validation failed. Upstream hint: {upstream_hint[:200]}",
                                                 "recaptcha_error",
@@ -3766,11 +4123,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             )
                                             return
                                 elif unhandled_preview:
-                                    debug_print(f"   Upstream preview: {unhandled_preview[0][:200]}")
-                                
+                                    debug_print(
+                                        f"   Upstream preview: {unhandled_preview[0][:200]}"
+                                    )
+
                                 no_delta_failures += 1
                                 if no_delta_failures >= 10:
-                                    debug_print("❌ Too many attempts with no content produced. Failing fast.")
+                                    debug_print(
+                                        "❌ Too many attempts with no content produced. Failing fast."
+                                    )
                                     yield _sse_error(
                                         f"Upstream failure: The request produced no content after multiple retries. Last hint: {upstream_hint[:200] if upstream_hint else 'None'}",
                                         "upstream_error",
@@ -3783,11 +4144,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     HTTPStatus.FORBIDDEN,
                                 ):
                                     if proxy_status == HTTPStatus.UNAUTHORIZED:
-                                        debug_print("🔒 Userscript proxy upstream 401. Rotating auth token...")
+                                        debug_print(
+                                            "🔒 Userscript proxy upstream 401. Rotating auth token..."
+                                        )
                                         failed_tokens.add(current_token)
                                         try:
-                                            current_token = get_next_auth_token(exclude_tokens=failed_tokens)
-                                            headers = get_request_headers_with_token(current_token, recaptcha_token)
+                                            current_token = get_next_auth_token(
+                                                exclude_tokens=failed_tokens
+                                            )
+                                            headers = get_request_headers_with_token(
+                                                current_token, recaptcha_token
+                                            )
                                         except HTTPException:
                                             truncated_hint = (
                                                 " Your token looks like a truncated arena-auth-prod-v1.0 chunk missing arena-auth-prod-v1.1."
@@ -3805,7 +4172,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     if proxy_status == HTTPStatus.FORBIDDEN:
                                         recaptcha_403_failures += 1
                                         if recaptcha_403_failures >= 5:
-                                            debug_print("❌ Too many reCAPTCHA failures in userscript proxy. Failing fast.")
+                                            debug_print(
+                                                "❌ Too many reCAPTCHA failures in userscript proxy. Failing fast."
+                                            )
                                             yield _sse_error(
                                                 "Forbidden: reCAPTCHA validation failed repeatedly in userscript proxy.",
                                                 "recaptcha_error",
@@ -3813,7 +4182,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             )
                                             return
                                         force_proxy_recaptcha_mint = True
-                                        debug_print("🚫 Userscript proxy upstream 403: retrying userscript (fresh reCAPTCHA).")
+                                        debug_print(
+                                            "🚫 Userscript proxy upstream 403: retrying userscript (fresh reCAPTCHA)."
+                                        )
                                         if isinstance(payload, dict):
                                             payload["recaptchaV3Token"] = ""
                                             payload.pop("recaptchaV2Token", None)
@@ -3822,14 +4193,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     continue
 
                                 # If the proxy upstream is rate-limited, respect Retry-After/backoff.
-                                if transport_used == "userscript" and proxy_status == HTTPStatus.TOO_MANY_REQUESTS:
+                                if (
+                                    transport_used == "userscript"
+                                    and proxy_status == HTTPStatus.TOO_MANY_REQUESTS
+                                ):
                                     retry_after = (
-                                        proxy_headers.get("retry-after") or proxy_headers.get("Retry-After")
+                                        proxy_headers.get("retry-after")
+                                        or proxy_headers.get("Retry-After")
                                         if isinstance(proxy_headers, dict)
                                         else None
                                     )
-                                    sleep_seconds = _prepare_429_backoff(retry_after, attempt, "Userscript proxy upstream 429")
-                                    if (time.monotonic() - stream_started_at + float(sleep_seconds)) > stream_total_timeout_seconds:
+                                    sleep_seconds = _prepare_429_backoff(
+                                        retry_after, attempt, "Userscript proxy upstream 429"
+                                    )
+                                    if (
+                                        time.monotonic() - stream_started_at + float(sleep_seconds)
+                                    ) > stream_total_timeout_seconds:
                                         yield _sse_error(
                                             f"Upstream rate limit (429) would exceed stream deadline ({int(sleep_seconds)}s backoff).",
                                             "rate_limit_error",
@@ -3860,7 +4239,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         payload["userMessageId"] = user_msg_id
                                         payload["modelAMessageId"] = model_msg_id
                                         payload.pop("modelBMessageId", None)
-                                        debug_print("🔁 Retrying create-evaluation with fresh session/message IDs.")
+                                        debug_print(
+                                            "🔁 Retrying create-evaluation with fresh session/message IDs."
+                                        )
                                     async for ka in wait_with_keepalive(1.5):
                                         yield ka
                                 continue
@@ -3869,7 +4250,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             assistant_message = {
                                 "id": model_msg_id,
                                 "role": "assistant",
-                                "content": _redact_inline_data_uris_for_history(response_text.strip())
+                                "content": _redact_inline_data_uris_for_history(
+                                    response_text.strip()
+                                ),
                             }
                             if reasoning_text:
                                 assistant_message["reasoning_content"] = reasoning_text.strip()
@@ -3878,12 +4261,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 unique_citations = []
                                 seen_urls = set()
                                 for citation in citations:
-                                    citation_url = citation.get('url')
+                                    citation_url = citation.get("url")
                                     if citation_url and citation_url not in seen_urls:
                                         seen_urls.add(citation_url)
                                         unique_citations.append(citation)
                                 assistant_message["citations"] = unique_citations
-                            
+
                             if not session:
                                 chat_sessions[api_key_str][conversation_id] = {
                                     "conversation_id": session_id,
@@ -3892,10 +4275,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     "model_capabilities": model_capabilities,
                                     "messages": [
                                         {"id": user_msg_id, "role": "user", "content": prompt},
-                                        assistant_message
-                                    ]
+                                        assistant_message,
+                                    ],
                                 }
-                                debug_print(f"💾 Saved new session for conversation {conversation_id}")
+                                debug_print(
+                                    f"💾 Saved new session for conversation {conversation_id}"
+                                )
                             else:
                                 # Append new messages to history
                                 chat_sessions[api_key_str][conversation_id]["messages"].append(
@@ -3904,12 +4289,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 chat_sessions[api_key_str][conversation_id]["messages"].append(
                                     assistant_message
                                 )
-                                debug_print(f"💾 Updated existing session for conversation {conversation_id}")
-                            
+                                debug_print(
+                                    f"💾 Updated existing session for conversation {conversation_id}"
+                                )
+
                             yield "data: [DONE]\n\n"
                             debug_print(f"✅ Stream completed - {len(response_text)} chars sent")
                             return  # Success, exit retry loop
-                                
+
                     except asyncio.CancelledError:
                         # Client disconnected or server shutdown. Avoid leaking proxy jobs or surfacing noisy uvicorn
                         # "response not completed" warnings on cancellation.
@@ -3917,15 +4304,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             if transport_used == "userscript":
                                 jid = str(getattr(stream_context, "job_id", "") or "").strip()
                                 if jid:
-                                    await _finalize_userscript_proxy_job(jid, error="client disconnected", remove=True)
+                                    await _finalize_userscript_proxy_job(
+                                        jid, error="client disconnected", remove=True
+                                    )
                         except Exception:
                             pass
                         # Best-effort: tell arena to stop generating so the session's
                         # rate-limit budget isn't spent on a response nobody reads.
                         try:
-                            _stop_session = session["conversation_id"] if session else locals().get("session_id")
+                            _stop_session = (
+                                session["conversation_id"]
+                                if session
+                                else locals().get("session_id")
+                            )
                             _stop_cookie_header = "; ".join(
-                                f"{k}={v}" for k, v in _format_arena_auth_cookie_pairs(current_token)
+                                f"{k}={v}"
+                                for k, v in _format_arena_auth_cookie_pairs(current_token)
                             )
                             _stop_headers = {
                                 "Content-Type": "text/plain;charset=UTF-8",
@@ -3936,6 +4330,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 _stop_headers["x-arena-web-deployment"] = _dep
                                 _stop_headers["x-deployment-id"] = _dep
                             if _stop_session and model_msg_id:
+
                                 async def _post_stop():
                                     async with httpx.AsyncClient(
                                         timeout=10.0, **get_httpx_proxy_kwargs(config)
@@ -3944,6 +4339,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             f"https://arena.ai/nextjs-api/stream/stop/{_stop_session}/messages/{model_msg_id}",
                                             headers=_stop_headers,
                                         )
+
                                 # Detached: the stream's AnyIO scope is already being
                                 # cancelled, so an awaited (even shielded) request may
                                 # never leave the box.
@@ -3980,7 +4376,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             )
                             async for ka in wait_with_keepalive(sleep_seconds):
                                 yield ka
-                            continue # Continue to the next iteration of the while True loop
+                            continue  # Continue to the next iteration of the while True loop
                         elif e.response.status_code == 403:
                             current_retry_attempt += 1
                             if current_retry_attempt > max_retries:
@@ -3988,8 +4384,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 debug_print(f"❌ {error_msg}")
                                 yield _sse_error(error_msg, "api_error", e.response.status_code)
                                 return
-                            debug_print(f"🚫 LMArena API returned 403 (Forbidden). Retrying with exponential backoff (attempt {current_retry_attempt}/{max_retries}).")
-                            async for ka in wait_with_keepalive(get_general_backoff_seconds(current_retry_attempt)):
+                            debug_print(
+                                f"🚫 LMArena API returned 403 (Forbidden). Retrying with exponential backoff (attempt {current_retry_attempt}/{max_retries})."
+                            )
+                            async for ka in wait_with_keepalive(
+                                get_general_backoff_seconds(current_retry_attempt)
+                            ):
                                 yield ka
                             continue
                         elif e.response.status_code == 401:
@@ -4005,7 +4405,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         else:
                             try:
                                 raw = await e.response.aread()
-                                body_text = (raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)).strip()
+                                body_text = (
+                                    raw.decode("utf-8", errors="replace")
+                                    if isinstance(raw, (bytes, bytearray))
+                                    else str(raw)
+                                ).strip()
                             except Exception:
                                 body_text = ""
                             error_msg = (
@@ -4020,13 +4424,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         debug_print(f"❌ Stream error: {str(e)}")
                         yield _sse_error(str(e), "internal_error")
                         return
+
             return StreamingResponse(generate_stream(), media_type="text/event-stream")
-        
+
         # Handle non-streaming mode with retry
         try:
             response = None
             if time.time() - last_userscript_poll < 15:
-                debug_print(f"🌐 Userscript Proxy is ACTIVE. Delegating non-streaming request...")
+                debug_print("🌐 Userscript Proxy is ACTIVE. Delegating non-streaming request...")
                 response = await fetch_via_proxy_queue(
                     url=url,
                     payload=payload if isinstance(payload, dict) else {},
@@ -4035,7 +4440,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     auth_token=current_token,
                 )
                 if response and response.status_code == HTTPStatus.FORBIDDEN:
-                    debug_print("⚠️ Userscript Proxy returned 403. Falling back to direct/browser retry...")
+                    debug_print(
+                        "⚠️ Userscript Proxy returned 403. Falling back to direct/browser retry..."
+                    )
                     response = None
                 elif response:
                     # Raise for status to trigger the standard error handling block below if needed
@@ -4045,8 +4452,10 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
             if response is None:
                 if strict_chrome_fetch_model or force_browser_transports_in_stream:
-                    debug_print(f"🌐 Using Chrome fetch transport for non-streaming strict model ({model_public_name})...")
-                    # Chrome fetch transport has its own internal reCAPTCHA retries, 
+                    debug_print(
+                        f"🌐 Using Chrome fetch transport for non-streaming strict model ({model_public_name})..."
+                    )
+                    # Chrome fetch transport has its own internal reCAPTCHA retries,
                     # but we add an outer loop here to handle token rotation (401) and rate limits (429).
                     max_chrome_retries = 3
                     for chrome_attempt in range(max_chrome_retries):
@@ -4057,9 +4466,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             auth_token=current_token,
                             timeout_seconds=120,
                         )
-                        
+
                         if response is None:
-                            debug_print(f"⚠️ Chrome fetch transport failed (attempt {chrome_attempt+1}). Trying Camoufox...")
+                            debug_print(
+                                f"⚠️ Chrome fetch transport failed (attempt {chrome_attempt + 1}). Trying Camoufox..."
+                            )
                             response = await fetch_lmarena_stream_via_camoufox(
                                 http_method=http_method,
                                 url=url,
@@ -4068,10 +4479,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 timeout_seconds=120,
                             )
                             if response is None:
-                                break # Critical error
-                        
+                                break  # Critical error
+
                         if response.status_code == HTTPStatus.UNAUTHORIZED:
-                            debug_print(f"🔒 Token {current_token[:20]}... expired in Chrome fetch (attempt {chrome_attempt+1})")
+                            debug_print(
+                                f"🔒 Token {current_token[:20]}... expired in Chrome fetch (attempt {chrome_attempt + 1})"
+                            )
                             failed_tokens.add(current_token)
                             # (Pruning disabled)
                             if chrome_attempt < max_chrome_retries - 1:
@@ -4079,12 +4492,16 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     continue
                                 break
                         elif response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
-                            debug_print(f"⏱️  Rate limit in Chrome fetch (attempt {chrome_attempt+1})")
+                            debug_print(
+                                f"⏱️  Rate limit in Chrome fetch (attempt {chrome_attempt + 1})"
+                            )
                             if chrome_attempt < max_chrome_retries - 1:
-                                sleep_seconds = get_rate_limit_sleep_seconds(response.headers.get("Retry-After"), chrome_attempt)
+                                sleep_seconds = get_rate_limit_sleep_seconds(
+                                    response.headers.get("Retry-After"), chrome_attempt
+                                )
                                 await asyncio.sleep(sleep_seconds)
                                 continue
-                        
+
                         # If success or non-retryable error, break and use this response
                         break
                 else:
@@ -4093,9 +4510,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     except (httpx.HTTPStatusError, requests.exceptions.HTTPError) as http_err:
                         if (
                             getattr(http_err.response, "status_code", None) == HTTPStatus.FORBIDDEN
-                            and "recaptcha" in str(getattr(http_err.response, "text", "") or "").lower()
+                            and "recaptcha"
+                            in str(getattr(http_err.response, "text", "") or "").lower()
                         ):
-                            debug_print("🌐 Direct HTTP hit reCAPTCHA 403; falling back to Chrome fetch...")
+                            debug_print(
+                                "🌐 Direct HTTP hit reCAPTCHA 403; falling back to Chrome fetch..."
+                            )
                             if isinstance(payload, dict):
                                 payload["recaptchaV3Token"] = ""
                             response = await fetch_lmarena_stream_via_chrome(
@@ -4109,7 +4529,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 raise
                         else:
                             raise
-            
+
             if response is None:
                 debug_print("⚠️ Browser transports returned None; falling back to direct httpx.")
                 response = await make_request_with_retry(url, payload, http_method)
@@ -4119,11 +4539,13 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     status_code=502,
                     detail="Failed to fetch response from LMArena (transport returned None)",
                 )
-                
+
             log_http_status(response.status_code, "LMArena API Response")
-            if getattr(response, "status_code", 200) >= 400 and hasattr(response, "raise_for_status"):
+            if getattr(response, "status_code", 200) >= 400 and hasattr(
+                response, "raise_for_status"
+            ):
                 response.raise_for_status()
-            
+
             # Buffer the body: async streaming responses expose aread(), while
             # cloudscraper/requests responses already hold the body in .content.
             if hasattr(response, "aread"):
@@ -4131,13 +4553,13 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             else:
                 response_bytes = response.content
             response_text_body = response_bytes.decode("utf-8", errors="replace")
-            
+
             debug_print(f"📏 Response length: {len(response_text_body)} characters")
             debug_print(f"📋 Response headers: {dict(response.headers)}")
-            
-            debug_print(f"🔍 Processing response...")
+
+            debug_print("🔍 Processing response...")
             debug_print(f"📄 First 500 chars of response:\n{response_text_body[:500]}")
-            
+
             # Process response in lmarena format
             # Format: ag:"thinking" for reasoning, a0:"text chunk" for content, ac:{...} for citations, ad:{...} for metadata
             response_text = ""
@@ -4149,9 +4571,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             reasoning_chunks_found = 0
             citation_chunks_found = 0
             metadata_found = 0
-            
-            debug_print(f"📊 Parsing response lines...")
-            
+
+            debug_print("📊 Parsing response lines...")
+
             error_message = None
             for line in response_text_body.splitlines():
                 line_count += 1
@@ -4160,7 +4582,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     line = line[6:].strip()
                 if not line:
                     continue
-                
+
                 # Parse thinking/reasoning chunks: ag:"thinking text"
                 if line.startswith("ag:"):
                     chunk_data = line[3:]  # Remove "ag:" prefix
@@ -4170,11 +4592,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         reasoning_chunk = json.loads(chunk_data)
                         reasoning_text += reasoning_chunk
                         if reasoning_chunks_found <= 3:  # Log first 3 reasoning chunks
-                            debug_print(f"  🧠 Reasoning chunk {reasoning_chunks_found}: {repr(reasoning_chunk[:50])}")
+                            debug_print(
+                                f"  🧠 Reasoning chunk {reasoning_chunks_found}: {repr(reasoning_chunk[:50])}"
+                            )
                     except json.JSONDecodeError as e:
-                        debug_print(f"  ⚠️ Failed to parse reasoning chunk on line {line_count}: {chunk_data[:100]} - {e}")
+                        debug_print(
+                            f"  ⚠️ Failed to parse reasoning chunk on line {line_count}: {chunk_data[:100]} - {e}"
+                        )
                         continue
-                
+
                 # Parse text chunks: a0:"Hello "
                 elif line.startswith("a0:"):
                     chunk_data = line[3:]  # Remove "a0:" prefix
@@ -4186,22 +4612,24 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         if text_chunks_found <= 3:  # Log first 3 chunks
                             debug_print(f"  ✅ Chunk {text_chunks_found}: {repr(text_chunk[:50])}")
                     except json.JSONDecodeError as e:
-                        debug_print(f"  ⚠️ Failed to parse text chunk on line {line_count}: {chunk_data[:100]} - {e}")
+                        debug_print(
+                            f"  ⚠️ Failed to parse text chunk on line {line_count}: {chunk_data[:100]} - {e}"
+                        )
                         continue
-                
+
                 # Parse image/video generation: a2:[{...}] or ak:{data, mimeType}
                 elif line.startswith(("a2:", "ak:")):
                     media_text = _extract_arena_media_markdown(line)
                     if media_text:
                         response_text += media_text
-                
+
                 # Parse citation-source tool-call deltas.
                 elif line.startswith("ac:"):
                     sources = _parse_arena_citation_sources(line[3:])
                     if sources:
                         citation_chunks_found += 1
                         citations.extend(sources)
-                
+
                 # Parse error messages: a3:"An error occurred"
                 elif line.startswith("a3:"):
                     error_data = line[3:]  # Remove "a3:" prefix
@@ -4209,9 +4637,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         error_message = json.loads(error_data)
                         debug_print(f"  ❌ Error message received: {error_message}")
                     except json.JSONDecodeError as e:
-                        debug_print(f"  ⚠️ Failed to parse error message on line {line_count}: {error_data[:100]} - {e}")
+                        debug_print(
+                            f"  ⚠️ Failed to parse error message on line {line_count}: {error_data[:100]} - {e}"
+                        )
                         error_message = error_data
-                
+
                 # Parse metadata: ad:{"finishReason":"stop"}
                 elif line.startswith("ad:"):
                     metadata_data = line[3:]  # Remove "ad:" prefix
@@ -4221,13 +4651,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         finish_reason = metadata.get("finishReason")
                         debug_print(f"  📋 Metadata found: finishReason={finish_reason}")
                     except json.JSONDecodeError as e:
-                        debug_print(f"  ⚠️ Failed to parse metadata on line {line_count}: {metadata_data[:100]} - {e}")
+                        debug_print(
+                            f"  ⚠️ Failed to parse metadata on line {line_count}: {metadata_data[:100]} - {e}"
+                        )
                         continue
-                elif line.strip():  # Non-empty line that doesn't match expected format
-                    if line_count <= 5:  # Log first 5 unexpected lines
-                        debug_print(f"  ❓ Unexpected line format {line_count}: {line[:100]}")
+                # Log the first few lines that don't match the expected format.
+                elif line.strip() and line_count <= 5:
+                    debug_print(f"  ❓ Unexpected line format {line_count}: {line[:100]}")
 
-            debug_print(f"\n📊 Parsing Summary:")
+            debug_print("\n📊 Parsing Summary:")
             debug_print(f"  - Total lines: {line_count}")
             debug_print(f"  - Reasoning chunks found: {reasoning_chunks_found}")
             debug_print(f"  - Text chunks found: {text_chunks_found}")
@@ -4237,9 +4669,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print(f"  - Final reasoning length: {len(reasoning_text)} chars")
             debug_print(f"  - Citations found: {len(citations)}")
             debug_print(f"  - Finish reason: {finish_reason}")
-            
+
             if not response_text:
-                debug_print(f"\n⚠️  WARNING: Empty response text!")
+                debug_print("\n⚠️  WARNING: Empty response text!")
                 debug_print(f"📄 Full raw response:\n{response_text_body}")
                 if error_message:
                     error_detail = f"LMArena API error: {error_message}"
@@ -4249,7 +4681,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         "error": {
                             "message": error_detail,
                             "type": "upstream_error",
-                            "code": "lmarena_error"
+                            "code": "lmarena_error",
                         }
                     }
                 else:
@@ -4260,17 +4692,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         "error": {
                             "message": error_detail,
                             "type": "upstream_error",
-                            "code": "empty_response"
+                            "code": "empty_response",
                         }
                     }
             else:
                 debug_print(f"✅ Response text preview: {response_text[:200]}...")
-            
+
             # Update session - Store message history with IDs (including reasoning and citations if present)
             assistant_message = {
                 "id": model_msg_id,
                 "role": "assistant",
-                "content": _redact_inline_data_uris_for_history(response_text.strip())
+                "content": _redact_inline_data_uris_for_history(response_text.strip()),
             }
             if reasoning_text:
                 assistant_message["reasoning_content"] = reasoning_text.strip()
@@ -4279,12 +4711,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 unique_citations = []
                 seen_urls = set()
                 for citation in citations:
-                    citation_url = citation.get('url')
+                    citation_url = citation.get("url")
                     if citation_url and citation_url not in seen_urls:
                         seen_urls.add(citation_url)
                         unique_citations.append(citation)
                 assistant_message["citations"] = unique_citations
-            
+
             if not session:
                 chat_sessions[api_key_str][conversation_id] = {
                     "conversation_id": session_id,
@@ -4293,8 +4725,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     "model_capabilities": model_capabilities,
                     "messages": [
                         {"id": user_msg_id, "role": "user", "content": prompt},
-                        assistant_message
-                    ]
+                        assistant_message,
+                    ],
                 }
                 debug_print(f"💾 Saved new session for conversation {conversation_id}")
             else:
@@ -4302,9 +4734,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 chat_sessions[api_key_str][conversation_id]["messages"].append(
                     {"id": user_msg_id, "role": "user", "content": prompt}
                 )
-                chat_sessions[api_key_str][conversation_id]["messages"].append(
-                    assistant_message
-                )
+                chat_sessions[api_key_str][conversation_id]["messages"].append(assistant_message)
                 debug_print(f"💾 Updated existing session for conversation {conversation_id}")
 
             # Build message object with reasoning, tool_calls, and citations if present
@@ -4328,62 +4758,60 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 unique_citations = []
                 seen_urls = set()
                 for citation in citations:
-                    citation_url = citation.get('url')
+                    citation_url = citation.get("url")
                     if citation_url and citation_url not in seen_urls:
                         seen_urls.add(citation_url)
                         unique_citations.append(citation)
                 message_obj["citations"] = unique_citations
-                
+
                 # Add citations as markdown footnotes
                 if unique_citations:
                     footnotes = "\n\n---\n\n**Sources:**\n\n"
                     for i, citation in enumerate(unique_citations, 1):
-                        title = citation.get('title', 'Untitled')
-                        url = citation.get('url', '')
+                        title = citation.get("title", "Untitled")
+                        url = citation.get("url", "")
                         footnotes += f"{i}. [{title}]({url})\n"
                     message_obj["content"] = response_text.strip() + footnotes
-            
+
             # Image models already have markdown formatting from parsing
             # No additional conversion needed
-            
+
             # Calculate token counts (including reasoning tokens)
             prompt_tokens = len(prompt)
             completion_tokens = len(response_text)
             reasoning_tokens = len(reasoning_text)
             total_tokens = prompt_tokens + completion_tokens + reasoning_tokens
-            
+
             # Build usage object with reasoning tokens if present
             usage_obj = {
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens
+                "total_tokens": total_tokens,
             }
             if reasoning_tokens > 0:
                 usage_obj["reasoning_tokens"] = reasoning_tokens
-            
+
             final_response = {
                 "id": f"chatcmpl-{uuid.uuid4()}",
                 "object": "chat.completion",
                 "created": int(time.time()),
                 "model": model_public_name,
                 "conversation_id": conversation_id,
-                "choices": [{
-                    "index": 0,
-                    "message": message_obj,
-                    "finish_reason": finish_reason or "stop"
-                }],
-                "usage": usage_obj
+                "choices": [
+                    {"index": 0, "message": message_obj, "finish_reason": finish_reason or "stop"}
+                ],
+                "usage": usage_obj,
             }
-            
-            debug_print(f"\n✅ REQUEST COMPLETED SUCCESSFULLY")
-            debug_print("="*80 + "\n")
-            
+
+            debug_print("\n✅ REQUEST COMPLETED SUCCESSFULLY")
+            debug_print("=" * 80 + "\n")
+
             return final_response
 
         except (httpx.HTTPStatusError, requests.exceptions.HTTPError) as e:
             # Log error status
             log_http_status(e.response.status_code, "Error Response")
-            
+
             # Try to parse JSON error response from LMArena
             lmarena_error = None
             try:
@@ -4392,9 +4820,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     lmarena_error = error_body.get("error") or error_body.get("message")
                     if lmarena_error:
                         debug_print(f"📛 LMArena error message: {lmarena_error}")
-            except:
+            except Exception:
                 pass
-            
+
             # Provide user-friendly error messages
             if e.response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
                 error_detail = "Rate limit exceeded on LMArena. Please try again in a few moments."
@@ -4430,88 +4858,91 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             else:
                 error_detail = f"LMArena API error {e.response.status_code}: {e.response.text}"
                 error_type = "upstream_error"
-            
-            print(f"\n❌ HTTP STATUS ERROR")
+
+            print("\n❌ HTTP STATUS ERROR")
             print(f"📛 Error detail: {error_detail}")
             print(f"📤 Request URL: {url}")
             debug_print(f"📤 Request payload (truncated): {json.dumps(payload, indent=2)[:500]}")
             debug_print(f"📥 Response text: {e.response.text[:500]}")
-            print("="*80 + "\n")
-            
+            print("=" * 80 + "\n")
+
             # Return OpenAI-compatible error response
             return {
                 "error": {
                     "message": error_detail,
                     "type": error_type,
-                    "code": f"http_{e.response.status_code}"
+                    "code": f"http_{e.response.status_code}",
                 }
             }
-        
-        except (httpx.TimeoutException, requests.exceptions.Timeout) as e:
-            print(f"\n⏱️  TIMEOUT ERROR")
-            print(f"📛 Request timed out after 120 seconds")
+
+        except (httpx.TimeoutException, requests.exceptions.Timeout):
+            print("\n⏱️  TIMEOUT ERROR")
+            print("📛 Request timed out after 120 seconds")
             print(f"📤 Request URL: {url}")
-            print("="*80 + "\n")
+            print("=" * 80 + "\n")
             # Return OpenAI-compatible error response
             return {
                 "error": {
                     "message": "Request to LMArena API timed out after 120 seconds",
                     "type": "timeout_error",
-                    "code": "request_timeout"
+                    "code": "request_timeout",
                 }
             }
-        
+
         except Exception as e:
-            print(f"\n❌ UNEXPECTED ERROR IN HTTP CLIENT")
+            print("\n❌ UNEXPECTED ERROR IN HTTP CLIENT")
             print(f"📛 Error type: {type(e).__name__}")
             print(f"📛 Error message: {str(e)}")
             print(f"📤 Request URL: {url}")
-            print("="*80 + "\n")
+            print("=" * 80 + "\n")
             # Return OpenAI-compatible error response
             return {
                 "error": {
                     "message": f"Unexpected error: {str(e)}",
                     "type": "internal_error",
-                    "code": type(e).__name__.lower()
+                    "code": type(e).__name__.lower(),
                 }
             }
-                
+
     except HTTPException:
         raise
     except Exception as e:
-        print(f"\n❌ TOP-LEVEL EXCEPTION")
+        print("\n❌ TOP-LEVEL EXCEPTION")
         print(f"📛 Error type: {type(e).__name__}")
         print(f"📛 Error message: {str(e)}")
-        print("="*80 + "\n")
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+        print("=" * 80 + "\n")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}") from e
 
 
 # Anthropic API Models
-from pydantic import BaseModel
-from typing import Any
+
 
 class AnthropicMessageRequest(BaseModel):
     model: str
-    messages: List[Dict[str, Any]]
+    messages: list[dict[str, Any]]
     max_tokens: int
-    system: Optional[Any] = None
-    temperature: Optional[float] = None
-    stream: Optional[bool] = False
-    tools: Optional[List[Dict[str, Any]]] = None
-    tool_choice: Optional[Any] = None
-    thinking: Optional[Dict[str, Any]] = None
-    metadata: Optional[Dict[str, Any]] = None
+    system: Any | None = None
+    temperature: float | None = None
+    stream: bool | None = False
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: Any | None = None
+    thinking: dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = None
 
 
 @app.post("/api/v1/messages")
-async def anthropic_messages(request: AnthropicMessageRequest, raw_request: Request, api_key: dict = Depends(rate_limit_api_key)):
+async def anthropic_messages(
+    request: AnthropicMessageRequest,
+    raw_request: Request,
+    api_key: dict = Depends(rate_limit_api_key),
+):
     """
     Anthropic Messages API endpoint.
     Translates Anthropic-style requests to OpenAI-style and processes through LMArena.
     """
-    debug_print("\n" + "="*80)
+    debug_print("\n" + "=" * 80)
     debug_print("🟣 ANTHROPIC MESSAGES REQUEST RECEIVED")
-    debug_print("="*80)
+    debug_print("=" * 80)
     debug_print(f"🤖 Model: {request.model}")
     debug_print(f"💬 Messages: {len(request.messages)}")
     debug_print(f"🌊 Stream: {request.stream}")
@@ -4554,15 +4985,17 @@ async def anthropic_messages(request: AnthropicMessageRequest, raw_request: Requ
 
                 if isinstance(result, StreamingResponse):
                     async for chunk in result.body_iterator:
-                        chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else str(chunk)
+                        chunk_str = (
+                            chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
+                        )
                         buffer += chunk_str
-                        while '\n' in buffer:
-                            line, buffer = buffer.split('\n', 1)
+                        while "\n" in buffer:
+                            line, buffer = buffer.split("\n", 1)
                             line = line.strip()
-                            if not line.startswith('data: '):
+                            if not line.startswith("data: "):
                                 continue
                             data = line[6:]
-                            if data == '[DONE]':
+                            if data == "[DONE]":
                                 break
                             try:
                                 chunk_data = json.loads(data)
@@ -4608,8 +5041,8 @@ async def anthropic_messages(request: AnthropicMessageRequest, raw_request: Requ
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
-                "X-Accel-Buffering": "no"
-            }
+                "X-Accel-Buffering": "no",
+            },
         )
     else:
         # Non-streaming response
@@ -4619,11 +5052,11 @@ async def anthropic_messages(request: AnthropicMessageRequest, raw_request: Requ
             # Read streaming response
             full_text = ""
             async for chunk in result.body_iterator:
-                chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else str(chunk)
-                for line in chunk_str.strip().split('\n'):
-                    if line.startswith('data: '):
+                chunk_str = chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
+                for line in chunk_str.strip().split("\n"):
+                    if line.startswith("data: "):
                         data = line[6:]
-                        if data == '[DONE]':
+                        if data == "[DONE]":
                             break
                         try:
                             chunk_data = json.loads(data)
@@ -4640,11 +5073,13 @@ async def anthropic_messages(request: AnthropicMessageRequest, raw_request: Requ
                 "content": [{"type": "text", "text": full_text}],
                 "model": request.model,
                 "stop_reason": "end_turn",
-                "usage": {"input_tokens": 0, "output_tokens": len(full_text.split())}
+                "usage": {"input_tokens": 0, "output_tokens": len(full_text.split())},
             }
 
         if isinstance(result, dict) and "error" in result:
-            raise HTTPException(status_code=400, detail=result["error"].get("message", "Unknown error"))
+            raise HTTPException(
+                status_code=400, detail=result["error"].get("message", "Unknown error")
+            )
 
         return openai_response_to_anthropic(result, request.model)
 

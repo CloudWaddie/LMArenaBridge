@@ -13,7 +13,9 @@ class TestCamoufoxBufferedAndProxyQueue(unittest.IsolatedAsyncioTestCase):
         mock_page.title.return_value = "LMArena"
 
         async def eval_side_effect(script, arg=None):
-            if isinstance(script, str) and script.lstrip().startswith("async ({url, method, body, extraHeaders"):
+            if isinstance(script, str) and script.lstrip().startswith(
+                "async ({url, method, body, extraHeaders"
+            ):
                 return {"status": 200, "headers": {"content-type": "text/plain"}, "text": body}
             return "user-agent"
 
@@ -34,11 +36,13 @@ class TestCamoufoxBufferedAndProxyQueue(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self, exc_type, exc, tb):
                 return False
 
-        with patch("src.main.AsyncCamoufox", return_value=_FakeCamoufox()), \
-             patch("src.main.get_config", return_value={}), \
-             patch("src.main.get_recaptcha_settings", return_value=("key", "action")), \
-             patch("src.main.click_turnstile", AsyncMock(return_value=True)), \
-             patch("src.main.asyncio.sleep", AsyncMock()):
+        with (
+            patch("src.main.AsyncCamoufox", return_value=_FakeCamoufox()),
+            patch("src.main.get_config", return_value={}),
+            patch("src.main.get_recaptcha_settings", return_value=("key", "action")),
+            patch("src.main.click_turnstile", AsyncMock(return_value=True)),
+            patch("src.main.asyncio.sleep", AsyncMock()),
+        ):
             resp = await main.fetch_lmarena_stream_via_camoufox(
                 "POST",
                 "https://arena.ai/nextjs-api/stream/create-evaluation",
@@ -69,7 +73,9 @@ class TestCamoufoxBufferedAndProxyQueue(unittest.IsolatedAsyncioTestCase):
 
         completer = asyncio.create_task(_complete_queued_task())
         try:
-            with patch("src.main.fetch_lmarena_stream_via_userscript_proxy", AsyncMock(return_value=None)):
+            with patch(
+                "src.main.fetch_lmarena_stream_via_userscript_proxy", AsyncMock(return_value=None)
+            ):
                 resp = await main.fetch_via_proxy_queue(
                     "https://arena.ai/nextjs-api/stream/create-evaluation",
                     {"hello": "world"},
@@ -91,7 +97,9 @@ class TestCamoufoxBufferedAndProxyQueue(unittest.IsolatedAsyncioTestCase):
         main.proxy_task_queue.clear()
 
         try:
-            with patch("src.main.fetch_lmarena_stream_via_userscript_proxy", AsyncMock(return_value=None)):
+            with patch(
+                "src.main.fetch_lmarena_stream_via_userscript_proxy", AsyncMock(return_value=None)
+            ):
                 resp = await main.fetch_via_proxy_queue(
                     "https://arena.ai/nextjs-api/stream/create-evaluation",
                     {"hello": "world"},

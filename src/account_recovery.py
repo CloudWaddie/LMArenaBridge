@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import email as email_lib
 import html
 import imaplib
@@ -11,7 +10,9 @@ import os
 import re
 import secrets
 import time
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from contextlib import asynccontextmanager, suppress
+from typing import Any
 
 from playwright.async_api import async_playwright
 
@@ -20,8 +21,8 @@ from .auth import (
     _decode_arena_auth_session_token,
     _persist_refreshed_auth_token,
     _upsert_browser_session_into_config,
-    get_arena_email_credentials,
     browser_proxy_kwargs,
+    get_arena_email_credentials,
     is_arena_auth_token_expired,
     sign_in_arena_email_via_http,
 )
@@ -54,7 +55,7 @@ def is_signed_in_arena_auth_token(token: str) -> bool:
     )
 
 
-def extract_arena_verification_url(*parts: str) -> Optional[str]:
+def extract_arena_verification_url(*parts: str) -> str | None:
     """Extract Arena's email verification callback URL from text/HTML email bodies."""
     content = html.unescape("\n".join(str(p or "") for p in parts))
     urls = [u.rstrip(".,);]}") for u in re.findall(r"https?://[^\s\"'<>]+", content)]
@@ -71,14 +72,15 @@ def _extract_arena_auth_from_cookies(cookies: list[dict[str, Any]]) -> str:
         (
             str(c.get("value") or "").strip()
             for c in cookies or []
-            if str(c.get("name") or "") == "arena-auth-prod-v1" and str(c.get("value") or "").strip()
+            if str(c.get("name") or "") == "arena-auth-prod-v1"
+            and str(c.get("value") or "").strip()
         ),
         "",
     )
 
 
 @asynccontextmanager
-async def _arena_email_page(address: str, headless: bool, cfg: Optional[dict[str, Any]] = None):
+async def _arena_email_page(address: str, headless: bool, cfg: dict[str, Any] | None = None):
     """Launch Chrome, open Arena's email dialog, submit `address`, and yield `(page, context)`."""
     launch_kwargs: dict[str, Any] = {
         "headless": bool(headless),
@@ -107,7 +109,7 @@ async def _arena_email_page(address: str, headless: bool, cfg: Optional[dict[str
             await browser.close()
 
 
-async def _capture_session_from_page(page, context, cfg: dict[str, Any]) -> Optional[str]:
+async def _capture_session_from_page(page, context, cfg: dict[str, Any]) -> str | None:
     """Capture cookies, UA, and deployment ID from the browser and return a valid signed-in token."""
     cookies = [dict(c) for c in await context.cookies(["https://arena.ai/"])]
     token = _extract_arena_auth_from_cookies(cookies)
@@ -131,7 +133,7 @@ def _poll_imap_for_verification_url(
     password: str,
     target_address: str,
     timeout_seconds: float = 120.0,
-) -> Optional[str]:
+) -> str | None:
     """Poll an IMAP mailbox for Arena's signup verification link."""
     deadline = time.monotonic() + max(5.0, float(timeout_seconds))
     seen_ids: set[bytes] = set()
@@ -151,7 +153,10 @@ def _poll_imap_for_verification_url(
                 if st != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
                     continue
                 msg = email_lib.message_from_bytes(msg_data[0][1])
-                if target_address and target_address.lower() not in str(msg.get("To") or "").lower():
+                if (
+                    target_address
+                    and target_address.lower() not in str(msg.get("To") or "").lower()
+                ):
                     continue
                 parts = [
                     (part.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
@@ -165,10 +170,8 @@ def _poll_imap_for_verification_url(
             pass
         finally:
             if conn is not None:
-                try:
+                with suppress(Exception):
                     conn.logout()
-                except Exception:
-                    pass
         time.sleep(3.0)
     return None
 
@@ -177,20 +180,24 @@ async def login_arena_email_account(
     address: str,
     password: str,
     *,
-    config: Optional[dict[str, Any]] = None,
+    config: dict[str, Any] | None = None,
     headless: bool = False,
-) -> Optional[str]:
+) -> str | None:
     """Log into an existing Arena email/password account via Playwright Chrome."""
     address, password = str(address or "").strip(), str(password or "").strip()
     if not address or not password:
         return None
     cfg = config if isinstance(config, dict) else {}
     async with _arena_email_page(address, headless, cfg) as (page, context):
-        await page.get_by_role("heading", name=re.compile(r"Log In to your account", re.I)).wait_for(
-            state="visible", timeout=20000
-        )
+        await page.get_by_role(
+            "heading", name=re.compile(r"Log In to your account", re.I)
+        ).wait_for(state="visible", timeout=20000)
         await page.locator("input[type='password']").first.fill(password)
-        await page.locator("[role='dialog']").get_by_role("button", name=re.compile(r"^log in$", re.I)).first.click()
+        await (
+            page.locator("[role='dialog']")
+            .get_by_role("button", name=re.compile(r"^log in$", re.I))
+            .first.click()
+        )
         await page.wait_for_timeout(5000)
         return await _capture_session_from_page(page, context, cfg)
 
@@ -198,11 +205,11 @@ async def login_arena_email_account(
 async def signup_arena_email_account(
     address: str,
     *,
-    password: Optional[str] = None,
+    password: str | None = None,
     wait_for_verification_url: Callable[[str, float], Any],
-    config: Optional[dict[str, Any]] = None,
+    config: dict[str, Any] | None = None,
     headless: bool = False,
-) -> tuple[Optional[str], str]:
+) -> tuple[str | None, str]:
     """Sign up a new Arena account with a permitted email address and verification callback."""
     address = str(address or "").strip()
     pw = str(password or "").strip() or ("Lmab_" + secrets.token_hex(10) + "A1!")
@@ -224,9 +231,9 @@ async def signup_arena_email_account(
         if await name_field.count():
             await name_field.fill("Bridge User")
         await create_btn.click()
-        await page.get_by_role("heading", name=re.compile(r"Verify your email address", re.I)).wait_for(
-            state="visible", timeout=30000
-        )
+        await page.get_by_role(
+            "heading", name=re.compile(r"Verify your email address", re.I)
+        ).wait_for(state="visible", timeout=30000)
 
         verif_url = wait_for_verification_url(address, started_at)
         if asyncio.iscoroutine(verif_url):
@@ -247,8 +254,8 @@ async def signup_arena_email_account(
 
 async def recover_arena_auth_session(
     old_token: str = "",
-    config: Optional[dict[str, Any]] = None,
-) -> Optional[str]:
+    config: dict[str, Any] | None = None,
+) -> str | None:
     """Recover a signed-in session via saved email credentials or IMAP-backed signup."""
     from . import main as _main
 
@@ -258,12 +265,13 @@ async def recover_arena_auth_session(
     async with _ACCOUNT_RECOVERY_LOCK:
         cfg = config if isinstance(config, dict) else _main.get_config()
         cfg = cfg if isinstance(cfg, dict) else {}
-        account = cfg.get("managed_account") if isinstance(cfg.get("managed_account"), dict) else {}
-        env_or_cfg = lambda env, key, default="": str(os.environ.get(env) or cfg.get(key) or default).strip()
+
+        def env_or_cfg(env, key, default=""):
+            return str(os.environ.get(env) or cfg.get(key) or default).strip()
 
         email_addr, email_pw = get_arena_email_credentials(cfg)
-        token: Optional[str] = None
-        new_managed_account: Optional[dict] = None
+        token: str | None = None
+        new_managed_account: dict | None = None
 
         if email_addr and email_pw:
             try:
@@ -273,7 +281,9 @@ async def recover_arena_auth_session(
                 _main.debug_print(f"⚠️ Arena email HTTP sign-in failed: {type(exc).__name__}: {exc}")
             if not token:
                 try:
-                    _main.debug_print(f"🔐 Attempting Arena email browser re-login for {email_addr}...")
+                    _main.debug_print(
+                        f"🔐 Attempting Arena email browser re-login for {email_addr}..."
+                    )
                     token = await login_arena_email_account(email_addr, email_pw, config=cfg)
                 except Exception as exc:
                     _main.debug_print(f"⚠️ Arena email re-login failed: {type(exc).__name__}: {exc}")
@@ -286,15 +296,20 @@ async def recover_arena_auth_session(
             signup_email = env_or_cfg("LM_SIGNUP_EMAIL", "signup_email", imap_user)
             if imap_host and imap_user and imap_pass and signup_email:
                 try:
-                    _main.debug_print(f"🆕 Attempting Arena email auto-signup for {signup_email}...")
-                    wait_verif = lambda addr, _since: asyncio.to_thread(
-                        _poll_imap_for_verification_url,
-                        host=imap_host,
-                        port=imap_port,
-                        user=imap_user,
-                        password=imap_pass,
-                        target_address=addr,
+                    _main.debug_print(
+                        f"🆕 Attempting Arena email auto-signup for {signup_email}..."
                     )
+
+                    def wait_verif(addr, _since):
+                        return asyncio.to_thread(
+                            _poll_imap_for_verification_url,
+                            host=imap_host,
+                            port=imap_port,
+                            user=imap_user,
+                            password=imap_pass,
+                            target_address=addr,
+                        )
+
                     token, used_pw = await signup_arena_email_account(
                         signup_email, wait_for_verification_url=wait_verif, config=cfg
                     )
@@ -307,11 +322,15 @@ async def recover_arena_auth_session(
                             "status": "active",
                         }
                 except Exception as exc:
-                    _main.debug_print(f"⚠️ Arena email auto-signup failed: {type(exc).__name__}: {exc}")
+                    _main.debug_print(
+                        f"⚠️ Arena email auto-signup failed: {type(exc).__name__}: {exc}"
+                    )
 
         if token and is_signed_in_arena_auth_token(token):
             _main.EPHEMERAL_ARENA_AUTH_TOKEN = token
-            _persist_refreshed_auth_token(cfg, old_token, token, managed_account=new_managed_account)
+            _persist_refreshed_auth_token(
+                cfg, old_token, token, managed_account=new_managed_account
+            )
             _main.debug_print("✅ Recovered signed-in arena-auth-prod-v1 session.")
             return token
         return None

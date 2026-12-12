@@ -102,6 +102,7 @@ from .recaptcha import (
     get_recaptcha_v3_token_with_chrome,
     refresh_recaptcha_token,
 )
+from .retry_budget import StreamRetryBudget
 from .stream_parse import (
     ArenaStreamCollector,
     StreamEvent,
@@ -3064,17 +3065,13 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             payload["recaptchaV3Token"] = new_token
                         headers = get_request_headers_with_token(current_token, recaptcha_token)
 
-                recaptcha_403_failures = 0
-                no_delta_failures = 0
+                retry_budget = StreamRetryBudget()
                 attempt = 0
                 recaptcha_403_consecutive = 0
                 recaptcha_403_last_transport: str | None = None
                 strict_token_prefill_attempted = False
                 disable_userscript_for_request = False
                 force_proxy_recaptcha_mint = False
-
-                retry_429_count = 0
-                retry_403_count = 0
 
                 max_retries = 3
                 current_retry_attempt = 0
@@ -3677,8 +3674,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                                 # Check for retry-able errors before processing stream
                                 if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
-                                    retry_429_count += 1
-                                    if retry_429_count > 3:
+                                    if retry_budget.note_429():
                                         yield _sse_error(
                                             "Too Many Requests (429) from upstream. Retries exhausted.",
                                             "rate_limit_error",
@@ -3787,8 +3783,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     if response.status_code != HTTPStatus.FORBIDDEN:
                                         pass
                                     else:
-                                        retry_403_count += 1
-                                        if retry_403_count > 5:
+                                        if retry_budget.note_403():
                                             error_chunk = {
                                                 "error": {
                                                     "message": "Forbidden (403) from upstream. Retries exhausted.",
@@ -3829,18 +3824,19 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             # it with a fresh in-page token mint over switching to buffered browser
                                             # fetch fallbacks (which can stall SSE).
                                             force_proxy_recaptcha_mint = True
-                                            if is_recaptcha_failure:
-                                                recaptcha_403_failures += 1
-                                                if recaptcha_403_failures >= 5:
-                                                    debug_print(
-                                                        "❌ Too many reCAPTCHA failures in userscript proxy. Failing fast."
-                                                    )
-                                                    yield _sse_error(
-                                                        "Forbidden: reCAPTCHA validation failed repeatedly in userscript proxy.",
-                                                        "recaptcha_error",
-                                                        HTTPStatus.FORBIDDEN,
-                                                    )
-                                                    return
+                                            if (
+                                                is_recaptcha_failure
+                                                and retry_budget.note_recaptcha_failure()
+                                            ):
+                                                debug_print(
+                                                    "❌ Too many reCAPTCHA failures in userscript proxy. Failing fast."
+                                                )
+                                                yield _sse_error(
+                                                    "Forbidden: reCAPTCHA validation failed repeatedly in userscript proxy.",
+                                                    "recaptcha_error",
+                                                    HTTPStatus.FORBIDDEN,
+                                                )
+                                                return
 
                                             if isinstance(payload, dict):
                                                 payload["recaptchaV3Token"] = ""
@@ -3851,7 +3847,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             continue
 
                                         if is_recaptcha_failure:
-                                            recaptcha_403_failures += 1
+                                            retry_budget.note_recaptcha_failure()
                                             if recaptcha_403_last_transport == transport_used:
                                                 recaptcha_403_consecutive += 1
                                             else:
@@ -4022,25 +4018,25 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 )
                                 if upstream_hint:
                                     debug_print(f"   Upstream hint: {upstream_hint[:200]}")
-                                    if "recaptcha" in upstream_hint.lower():
-                                        recaptcha_403_failures += 1
-                                        if recaptcha_403_failures >= 5:
-                                            debug_print(
-                                                "❌ Too many reCAPTCHA failures (detected in body). Failing fast."
-                                            )
-                                            yield _sse_error(
-                                                f"Forbidden: reCAPTCHA validation failed. Upstream hint: {upstream_hint[:200]}",
-                                                "recaptcha_error",
-                                                HTTPStatus.FORBIDDEN,
-                                            )
-                                            return
+                                    if (
+                                        "recaptcha" in upstream_hint.lower()
+                                        and retry_budget.note_recaptcha_failure()
+                                    ):
+                                        debug_print(
+                                            "❌ Too many reCAPTCHA failures (detected in body). Failing fast."
+                                        )
+                                        yield _sse_error(
+                                            f"Forbidden: reCAPTCHA validation failed. Upstream hint: {upstream_hint[:200]}",
+                                            "recaptcha_error",
+                                            HTTPStatus.FORBIDDEN,
+                                        )
+                                        return
                                 elif unhandled_preview:
                                     debug_print(
                                         f"   Upstream preview: {unhandled_preview[0][:200]}"
                                     )
 
-                                no_delta_failures += 1
-                                if no_delta_failures >= 10:
+                                if retry_budget.note_no_delta():
                                     debug_print(
                                         "❌ Too many attempts with no content produced. Failing fast."
                                     )
@@ -4082,8 +4078,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             return
 
                                     if proxy_status == HTTPStatus.FORBIDDEN:
-                                        recaptcha_403_failures += 1
-                                        if recaptcha_403_failures >= 5:
+                                        if retry_budget.note_recaptcha_failure():
                                             debug_print(
                                                 "❌ Too many reCAPTCHA failures in userscript proxy. Failing fast."
                                             )
@@ -4471,102 +4466,23 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
             # Process response in lmarena format
             # Format: ag:"thinking" for reasoning, a0:"text chunk" for content, ac:{...} for citations, ad:{...} for metadata
-            response_text = ""
-            reasoning_text = ""
-            citations = []
-            finish_reason = None
-            line_count = 0
-            text_chunks_found = 0
-            reasoning_chunks_found = 0
-            citation_chunks_found = 0
-            metadata_found = 0
-
-            debug_print("📊 Parsing response lines...")
-
+            collector = ArenaStreamCollector(tools_active=False)
             error_message = None
+            debug_print("📊 Parsing response lines...")
             for line in response_text_body.splitlines():
-                line_count += 1
-                line = line.strip()
-                if line.startswith("data: "):
-                    line = line[6:].strip()
-                if not line:
-                    continue
+                collector.feed(line)
 
-                # Parse thinking/reasoning chunks: ag:"thinking text"
-                if line.startswith("ag:"):
-                    chunk_data = line[3:]  # Remove "ag:" prefix
-                    reasoning_chunks_found += 1
-                    try:
-                        # Parse as JSON string (includes quotes)
-                        reasoning_chunk = json.loads(chunk_data)
-                        reasoning_text += reasoning_chunk
-                        if reasoning_chunks_found <= 3:  # Log first 3 reasoning chunks
-                            debug_print(
-                                f"  🧠 Reasoning chunk {reasoning_chunks_found}: {repr(reasoning_chunk[:50])}"
-                            )
-                    except json.JSONDecodeError as e:
-                        debug_print(
-                            f"  ⚠️ Failed to parse reasoning chunk on line {line_count}: {chunk_data[:100]} - {e}"
-                        )
-                        continue
-
-                # Parse text chunks: a0:"Hello "
-                elif line.startswith("a0:"):
-                    chunk_data = line[3:]  # Remove "a0:" prefix
-                    text_chunks_found += 1
-                    try:
-                        # Parse as JSON string (includes quotes)
-                        text_chunk = json.loads(chunk_data)
-                        response_text += text_chunk
-                        if text_chunks_found <= 3:  # Log first 3 chunks
-                            debug_print(f"  ✅ Chunk {text_chunks_found}: {repr(text_chunk[:50])}")
-                    except json.JSONDecodeError as e:
-                        debug_print(
-                            f"  ⚠️ Failed to parse text chunk on line {line_count}: {chunk_data[:100]} - {e}"
-                        )
-                        continue
-
-                # Parse image/video generation: a2:[{...}] or ak:{data, mimeType}
-                elif line.startswith(("a2:", "ak:")):
-                    media_text = _extract_arena_media_markdown(line)
-                    if media_text:
-                        response_text += media_text
-
-                # Parse citation-source tool-call deltas.
-                elif line.startswith("ac:"):
-                    sources = _parse_arena_citation_sources(line[3:])
-                    if sources:
-                        citation_chunks_found += 1
-                        citations.extend(sources)
-
-                # Parse error messages: a3:"An error occurred"
-                elif line.startswith("a3:"):
-                    error_data = line[3:]  # Remove "a3:" prefix
-                    try:
-                        error_message = json.loads(error_data)
-                        debug_print(f"  ❌ Error message received: {error_message}")
-                    except json.JSONDecodeError as e:
-                        debug_print(
-                            f"  ⚠️ Failed to parse error message on line {line_count}: {error_data[:100]} - {e}"
-                        )
-                        error_message = error_data
-
-                # Parse metadata: ad:{"finishReason":"stop"}
-                elif line.startswith("ad:"):
-                    metadata_data = line[3:]  # Remove "ad:" prefix
-                    metadata_found += 1
-                    try:
-                        metadata = json.loads(metadata_data)
-                        finish_reason = metadata.get("finishReason")
-                        debug_print(f"  📋 Metadata found: finishReason={finish_reason}")
-                    except json.JSONDecodeError as e:
-                        debug_print(
-                            f"  ⚠️ Failed to parse metadata on line {line_count}: {metadata_data[:100]} - {e}"
-                        )
-                        continue
-                # Log the first few lines that don't match the expected format.
-                elif line.strip() and line_count <= 5:
-                    debug_print(f"  ❓ Unexpected line format {line_count}: {line[:100]}")
+            response_text = collector.text
+            reasoning_text = collector.reasoning
+            citations = collector.citations
+            finish_reason = collector.finish_reason
+            if collector.errors:
+                error_message = collector.errors[-1]
+            line_count = collector.lines_seen
+            text_chunks_found = collector.text_chunks
+            reasoning_chunks_found = collector.reasoning_chunks
+            citation_chunks_found = collector.citation_chunks
+            metadata_found = collector.metadata_entries
 
             debug_print("\n📊 Parsing Summary:")
             debug_print(f"  - Total lines: {line_count}")

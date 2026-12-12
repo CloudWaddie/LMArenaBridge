@@ -86,6 +86,17 @@ class TestArenaStreamCollector:
         assert events[0].kind == StreamEvent.CONTENT
         assert collector.text == "hi"
 
+    def test_null_or_non_object_delta_is_skipped(self) -> None:
+        """An upstream null delta must not abort the stream (regression)."""
+        collector = ArenaStreamCollector()
+
+        assert collector.feed('{"choices":[{"delta":null}]}') == []
+        assert collector.feed('{"choices":[{"delta":42}]}') == []
+        assert collector.feed('{"choices":[]}') == []
+        assert collector.feed('{"choices":"nope"}') == []
+
+        assert collector.feed('{"choices":[{"delta":{"content":"ok"}}]}')[0].value == "ok"
+
     def test_unhandled_lines_are_kept_for_diagnostics(self) -> None:
         collector = ArenaStreamCollector()
 

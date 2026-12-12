@@ -16,7 +16,6 @@ each carry their own copy of the format.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -127,12 +126,19 @@ class ArenaStreamCollector:
         self.citations: list[dict] = []
         self.finish_reason: str | None = None
         self.unhandled_preview: list[str] = []
+        self.errors: list[Any] = []
+        self.lines_seen = 0
+        self.text_chunks = 0
+        self.reasoning_chunks = 0
+        self.citation_chunks = 0
+        self.metadata_entries = 0
         self.tools_active = tools_active
         self.tool_mode = tool_mode
         self.tool_names = tool_names
 
     def feed(self, raw_line: Any) -> list[StreamEvent]:
         """Consume one raw line and return the events it produced."""
+        self.lines_seen += 1
         line = normalize_line(raw_line)
         if not line:
             return []
@@ -143,6 +149,7 @@ class ArenaStreamCollector:
             except json.JSONDecodeError:
                 return []
             self.reasoning += chunk
+            self.reasoning_chunks += 1
             return [StreamEvent(StreamEvent.REASONING, chunk)]
 
         if line.startswith("a0:"):
@@ -151,6 +158,7 @@ class ArenaStreamCollector:
             except json.JSONDecodeError:
                 return []
             self.text += chunk
+            self.text_chunks += 1
             return [] if self.tools_active else [StreamEvent(StreamEvent.CONTENT, chunk)]
 
         if line.startswith(("a2:", "ak:")):
@@ -161,12 +169,19 @@ class ArenaStreamCollector:
             return [] if self.tools_active else [StreamEvent(StreamEvent.CONTENT, media_text)]
 
         if line.startswith("ac:"):
-            self.citations.extend(parse_citation_sources(line[3:]))
+            sources = parse_citation_sources(line[3:])
+            if sources:
+                self.citations.extend(sources)
+                self.citation_chunks += 1
             return []
 
         if line.startswith("a3:"):
-            with contextlib.suppress(json.JSONDecodeError):
-                print(f"  ❌ Error in stream: {json.loads(line[3:])}")
+            try:
+                error = json.loads(line[3:])
+            except json.JSONDecodeError:
+                error = line[3:]
+            self.errors.append(error)
+            print(f"  ❌ Error in stream: {error}")
             return []
 
         if line.startswith("ad:"):
@@ -184,6 +199,7 @@ class ArenaStreamCollector:
             finish_reason = json.loads(line[3:]).get("finishReason", "stop")
         except json.JSONDecodeError:
             return []
+        self.metadata_entries += 1
 
         events: list[StreamEvent] = []
         if self.tools_active:
@@ -214,7 +230,10 @@ class ArenaStreamCollector:
             return []
 
         events: list[StreamEvent] = []
-        delta = choices[0].get("delta", {}) if isinstance(choices[0], dict) else {}
+        delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+        # `delta` is sometimes omitted or null; any other shape is not something we parse.
+        if not isinstance(delta, dict):
+            delta = {}
         if "reasoning_content" in delta:
             chunk = str(delta["reasoning_content"] or "")
             self.reasoning += chunk

@@ -606,7 +606,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
             return None
         
         # 0. Check MD5 Cache
-        image_hash = hashlib.md5(image_data).hexdigest()
+        image_hash = hashlib.md5(image_data, usedforsecurity=False).hexdigest()
         cached = _state_module.IMAGES_CACHE.get(image_hash)
         if cached:
             # Use cached expiry directly if available, otherwise fallback to parsing URL

@@ -7,3 +7,8 @@ __pycache__/
 chrome_grecaptcha/
 grecaptcha/
 camoufox_fetch/
+
+# local credential backups - never commit
+config.json.bak*
+config.json.bak-*
+*.bak-*

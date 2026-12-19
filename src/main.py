@@ -672,13 +672,20 @@ def _text_to_simple_pdf(text: str) -> bytes | None:
     for page_lines in pages:
         content = "BT /F1 11 Tf 36 800 Td 14 TL "
         for ln in page_lines:
-            esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            # Drop control chars (except tab) so they cannot corrupt the stream
+            clean = "".join(ch if (ch >= " " or ch == "\t") else " " for ch in ln)
+            esc = clean.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
             content += f"({esc}) Tj T* "
         content += "ET"
+        content_bytes = content.encode("latin-1", "replace")
         objs.append(
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Contents {len(objs) + 2} 0 R /Resources << /Font << /F1 {len(objs) + 3} 0 R >> >> >>".encode()
         )
-        objs.append(f"<< /Length {len(content)} >>\nstream\n{content}\nendstream".encode())
+        objs.append(
+            f"<< /Length {len(content_bytes)} >>\nstream\n".encode()
+            + content_bytes
+            + b"\nendstream"
+        )
         objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>")
     out = b"%PDF-1.4\n"
     offsets = []
@@ -694,17 +701,19 @@ def _text_to_simple_pdf(text: str) -> bytes | None:
 
 
 def _ffmpeg_exe() -> str | None:
-    import shutil
-
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
+    # Prefer the bundled imageio-ffmpeg binary (pinned, known-good) over PATH.
     try:
         import imageio_ffmpeg
 
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
-        return None
+        pass
+    import shutil
+
+    return shutil.which("ffmpeg")
+
+
+_VIDEO_EXTRACT_SEMAPHORE = asyncio.Semaphore(2)
 
 
 def _extract_video_frames(raw: bytes, max_frames: int = 8) -> tuple[float | None, list[bytes]]:
@@ -717,6 +726,7 @@ def _extract_video_frames(raw: bytes, max_frames: int = 8) -> tuple[float | None
         return None, []
     frames: list[bytes] = []
     duration: float | None = None
+    deadline = time.monotonic() + 90.0  # shared budget across probe + all frames
     try:
         with tempfile.TemporaryDirectory() as td:
             src = os.path.join(td, "in.bin")
@@ -724,7 +734,7 @@ def _extract_video_frames(raw: bytes, max_frames: int = 8) -> tuple[float | None
             probe = subprocess.run(
                 [exe, "-hide_banner", "-i", src],
                 capture_output=True,
-                timeout=60,
+                timeout=max(1.0, min(60.0, deadline - time.monotonic())),
             )
             m = re.search(
                 rb"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", probe.stderr or b""
@@ -738,6 +748,10 @@ def _extract_video_frames(raw: bytes, max_frames: int = 8) -> tuple[float | None
             else:
                 stamps = [float(i * 5) for i in range(max_frames)]
             for i, t in enumerate(stamps):
+                remaining = deadline - time.monotonic()
+                if remaining <= 1.0:
+                    debug_print("⚠️ Video frame extraction deadline reached; keeping sampled frames so far")
+                    break
                 out = os.path.join(td, f"f{i}.jpg")
                 r = subprocess.run(
                     [
@@ -745,7 +759,7 @@ def _extract_video_frames(raw: bytes, max_frames: int = 8) -> tuple[float | None
                         "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "3", out,
                     ],
                     capture_output=True,
-                    timeout=60,
+                    timeout=min(60.0, remaining),
                 )
                 if r.returncode == 0 and os.path.exists(out):
                     frames.append(open(out, "rb").read())
@@ -754,26 +768,78 @@ def _extract_video_frames(raw: bytes, max_frames: int = 8) -> tuple[float | None
     return duration, frames
 
 
-def _unpack_zip(raw: bytes, max_entries: int = 20) -> list[tuple[str, bytes, str]]:
+def _sanitize_zip_name(name: str) -> str:
+    base = name.replace("\\", "/").rstrip("/").split("/")[-1]
+    base = "".join(ch for ch in base if ch >= " " and ch != "\x7f")[:120]
+    return base or "file"
+
+
+def _unpack_zip(
+    raw: bytes, max_entries: int = 20, total_budget: int = 50 * 1024 * 1024
+) -> tuple[list[tuple[str, bytes, str]], list[str]]:
+    """Unpack with hard budgets: per-entry 25MB ACTUAL bytes (streamed read via
+    z.open(info) - immune to duplicate-name lookup bypass), total 50MB across
+    entries, deduped sanitized basenames. Returns (entries, skipped_notes)."""
     import io
     import zipfile
 
     out: list[tuple[str, bytes, str]] = []
+    skipped: list[str] = []
+    seen: set[str] = set()
+    total = 0
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            for info in z.infolist():
+            for info in z.infolist()[:max_entries]:
                 if info.is_dir():
                     continue
-                if len(out) >= max_entries:
-                    break
-                if info.file_size > 25 * 1024 * 1024:
+                name = _sanitize_zip_name(info.filename)
+                if name in seen:
+                    skipped.append(f"{name} (duplicate)")
                     continue
-                name = os.path.basename(info.filename) or "file"
+                seen.add(name)
+                if total >= total_budget:
+                    skipped.append(f"{name} (zip total budget exceeded)")
+                    continue
+                try:
+                    with z.open(info) as fh:
+                        data = fh.read(25 * 1024 * 1024 + 1)
+                except Exception as e:
+                    skipped.append(f"{name} (unreadable: {type(e).__name__})")
+                    continue
+                if len(data) > 25 * 1024 * 1024:
+                    skipped.append(f"{name} (entry too large)")
+                    continue
+                if total + len(data) > total_budget:
+                    skipped.append(f"{name} (zip total budget exceeded)")
+                    continue
+                total += len(data)
                 mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
-                out.append((name, z.read(info.filename), mime))
+                out.append((name, data, mime))
+            extra = len(z.infolist()) - max_entries
+            if extra > 0:
+                skipped.append(f"{extra} more entries beyond cap {max_entries}")
     except Exception as e:
         debug_print(f"⚠️  ZIP unpack failed: {e}")
-    return out
+        return [], [f"zip unreadable ({type(e).__name__})"]
+    return out, skipped
+
+
+def _extract_docx_text(raw: bytes) -> str | None:
+    """Extract plain text from a .docx (word/document.xml) - providers choke on
+    raw docx attachments, but the text converts cleanly to PDF/inline."""
+    import io
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            xml = z.read("word/document.xml").decode("utf-8", "replace")
+    except Exception:
+        return None
+    xml = re.sub(r"</w:p>", "\n", xml)
+    xml = re.sub(r"<[^>]+>", "", xml)
+    import html as _html
+
+    return _html.unescape(xml).strip() or None
 
 
 # Image upload helper functions
@@ -948,6 +1014,8 @@ def _coerce_message_content_to_text(content) -> str:
         parts: list[str] = []
         for part in content:
             if isinstance(part, dict):
+                if part.get("type") in ("reasoning", "thinking"):
+                    continue  # never leak reasoning content into prompts
                 if part.get("type") == "text" or "text" in part:
                     parts.append(str(part.get("text", "")))
                 elif "content" in part:
@@ -956,6 +1024,25 @@ def _coerce_message_content_to_text(content) -> str:
                 parts.append(part)
         return "\n".join([p for p in parts if p is not None]).strip()
     return str(content)
+
+
+_SESSION_KEY_VOLATILE_RE = re.compile(
+    r"(^\s*(cwd|current working directory|working directory|date|time|timestamp)\b.*$)"
+    r"|(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _normalize_session_key_text(text: str) -> str:
+    """Strip per-turn volatile lines (timestamps, cwd) before session hashing.
+
+    Harnesses inject these into system/first-user templates; without
+    normalization every such change forks a new Arena session. Content lines
+    are otherwise preserved verbatim (only trailing whitespace trimmed).
+    """
+    cleaned = _SESSION_KEY_VOLATILE_RE.sub("", str(text or ""))
+    lines = [ln.rstrip() for ln in cleaned.splitlines()]
+    return "\n".join(ln for ln in lines if ln.strip() or True).strip()
 
 
 def _derive_conversation_id(api_key: str, model_public_name: str, messages) -> str:
@@ -978,7 +1065,14 @@ def _derive_conversation_id(api_key: str, model_public_name: str, messages) -> s
             if isinstance(m, dict) and m.get("role") == "user":
                 first_user_text = _coerce_message_content_to_text(m.get("content"))
                 break
-        material = "\x00".join([str(api_key), str(model_public_name), system_text, first_user_text])
+        material = "\x00".join(
+            [
+                str(api_key),
+                str(model_public_name),
+                _normalize_session_key_text(system_text),
+                _normalize_session_key_text(first_user_text),
+            ]
+        )
         return hashlib.sha256(material.encode()).hexdigest()[:16]
     except Exception:
         try:
@@ -1051,6 +1145,20 @@ def _stored_session_is_prefix_consistent(session, messages) -> bool:
             for s, i in comparable
         ):
             return True
+        # Sliding-window / harness-compacted histories: align from the END.
+        # Consistent if the last K stored entries match the last K incoming
+        # entries pairwise (roles equal + text containment).
+        k = min(len(stored), len(incoming), 5)
+        if k >= 2:
+            tail_pairs = list(zip(stored[-k:], incoming[-k:]))
+            if all(
+                str(s.get("role") or "") == str(i.get("role") or "")
+                and _texts_prefix_consistent(
+                    str(s.get("content") or ""), _coerce_message_content_to_text(i.get("content"))
+                )
+                for s, i in tail_pairs
+            ):
+                return True
         # Index alignment may be off if the client trims/slides its history
         # window: accept if stored texts match incoming as a subsequence.
         stored_user_texts = [
@@ -1099,6 +1207,8 @@ async def process_message_content(content, model_capabilities: dict) -> tuple[st
 
         for part in content:
             if isinstance(part, dict):
+                if part.get("type") in ("reasoning", "thinking"):
+                    continue  # never leak reasoning content into prompts
                 if part.get("type") == "text" or "text" in part:
                     text_parts.append(part.get("text", ""))
                 elif "content" in part:
@@ -1134,26 +1244,59 @@ async def process_message_content(content, model_capabilities: dict) -> tuple[st
                             raw = file_data.encode()
                     if not mime_type:
                         mime_type = mimetypes.guess_type(filename)[0] or "text/plain"
-                    if raw and supports_files:
+                    if raw and (supports_files or supports_images):
                         # Expand containers Arena/model cannot read directly:
-                        # ZIP -> unpack entries; video -> sampled frames (model has no video input).
-                        expand: list[tuple[str, bytes, str]] = [(filename, raw, mime_type)]
-                        if mime_type == "application/zip" or filename.lower().endswith(".zip"):
-                            unpacked = _unpack_zip(raw)
-                            if unpacked:
-                                expand = unpacked
-                                debug_print(f"📦 Unpacked ZIP {filename}: {[n for n, _, _ in unpacked]}")
+                        # ZIP -> unpack entries (recursed once); video -> sampled
+                        # frames (models have no video input); docx -> text.
+                        safe_name = _sanitize_zip_name(str(filename))
+                        expand: list[tuple[str, bytes, str]] = [(safe_name, raw, mime_type)]
+                        for _depth in range(2):
+                            expanded: list[tuple[str, bytes, str]] = []
+                            changed = False
+                            for fn, fb, fm in expand:
+                                if fm == "application/zip" or fn.lower().endswith(".zip"):
+                                    unpacked, skipped = await asyncio.to_thread(
+                                        _unpack_zip, fb
+                                    )
+                                    for s in skipped:
+                                        text_parts.append(f"[zip entry skipped: {s} in {fn}]")
+                                    if unpacked:
+                                        expanded.extend(unpacked)
+                                        changed = True
+                                        debug_print(
+                                            f"📦 Unpacked ZIP {fn}: {[n for n, _, _ in unpacked]}"
+                                        )
+                                    else:
+                                        text_parts.append(f"[zip could not be unpacked: {fn}]")
+                                else:
+                                    expanded.append((fn, fb, fm))
+                            expand = expanded
+                            if not changed:
+                                break
                         for fname, fbytes, fmime in expand:
+                            if len(attachments) >= 12:
+                                text_parts.append(f"[attachment skipped (cap 12/message): {fname}]")
+                                continue
                             if len(fbytes) > 25 * 1024 * 1024:
                                 debug_print(f"❌ File too large: {fname} ({len(fbytes)} bytes)")
                                 text_parts.append(f"[file too large, skipped: {fname}]")
                                 continue
                             if fmime.startswith("video/"):
-                                duration, frames = await asyncio.to_thread(
-                                    _extract_video_frames, fbytes
-                                )
+                                async with _VIDEO_EXTRACT_SEMAPHORE:
+                                    duration, frames = await asyncio.to_thread(
+                                        _extract_video_frames, fbytes
+                                    )
+                                if not frames:
+                                    text_parts.append(
+                                        f"[video could not be processed (no frames extracted): {fname}]"
+                                    )
+                                    debug_print(f"⚠️ Video {fname}: 0 frames extracted")
+                                    continue
                                 stem = fname.rsplit(".", 1)[0]
+                                attached = 0
                                 for i, frame in enumerate(frames):
+                                    if len(attachments) >= 12:
+                                        break
                                     up = await upload_image_to_lmarena(
                                         frame, "image/jpeg", f"{stem}-frame{i}.jpg"
                                     )
@@ -1162,19 +1305,34 @@ async def process_message_content(content, model_capabilities: dict) -> tuple[st
                                         attachments.append(
                                             {"name": k, "contentType": "image/jpeg", "url": u}
                                         )
+                                        attached += 1
                                 dur_txt = f"{duration:.1f}s, " if duration else ""
                                 text_parts.append(
-                                    f"[attached video {fname} ({dur_txt}{len(frames)} sampled frames "
+                                    f"[attached video {fname} ({dur_txt}{attached} sampled frames "
                                     f"as images; audio is not transcribed)]"
                                 )
-                                debug_print(f"🎬 Video {fname}: attached {len(frames)} frames")
+                                debug_print(f"🎬 Video {fname}: attached {attached} frames")
                                 continue
+                            if fmime.endswith("wordprocessingml.document") or fname.lower().endswith(".docx"):
+                                docx_text = _extract_docx_text(fbytes)
+                                if docx_text:
+                                    fbytes = docx_text.encode("utf-8")
+                                    fmime = "text/plain"
+                                    fname = fname.rsplit(".", 1)[0] + ".txt"
+                                else:
+                                    text_parts.append(f"[docx could not be read: {fname}]")
+                                    continue
                             if fmime.startswith("text/"):
                                 # Arena's zod schema rejects text attachments; PDF is accepted and read.
+                                # Non-latin-1 text cannot become a simple PDF: inline it instead
+                                # of uploading text/* (which Arena would reject opaquely).
                                 converted = _text_to_simple_pdf(fbytes.decode("utf-8", "replace"))
                                 if converted:
                                     fbytes, fmime = converted, "application/pdf"
                                     fname = fname.rsplit(".", 1)[0] + ".pdf"
+                                else:
+                                    text_parts.append(fbytes.decode("utf-8", "replace"))
+                                    continue
                             upload_result = await upload_image_to_lmarena(fbytes, fmime, fname)
                             if upload_result:
                                 key, download_url = upload_result
@@ -1338,6 +1496,48 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+
+class _BodySizeLimitMiddleware:
+    """Reject oversized chat requests by Content-Length BEFORE JSON parsing.
+
+    FastAPI/Starlette has no default body cap: a multi-hundred-MB JSON body
+    would be fully buffered and parsed before any per-file size checks run.
+    Only the two chat endpoints are capped (64MB), returning 413.
+    """
+
+    def __init__(self, app, max_bytes: int = 64 * 1024 * 1024):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("method") == "POST":
+            path = scope.get("path", "")
+            if path in ("/api/v1/chat/completions", "/api/v1/messages"):
+                for k, v in scope.get("headers") or []:
+                    if k.lower() == b"content-length":
+                        try:
+                            if int(v) > self.max_bytes:
+                                body = b'{"error":{"message":"request body too large","type":"invalid_request_error","code":"body_too_large"}}'
+                                await send(
+                                    {
+                                        "type": "http.response.start",
+                                        "status": 413,
+                                        "headers": [
+                                            [b"content-type", b"application/json"],
+                                            [b"content-length", str(len(body)).encode()],
+                                        ],
+                                    }
+                                )
+                                await send({"type": "http.response.body", "body": body})
+                                return
+                        except (ValueError, TypeError):
+                            pass
+                        break
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_BodySizeLimitMiddleware)
+
 # Add CORS middleware to handle preflight requests and avoid 405 errors
 app.add_middleware(
     CORSMiddleware,
@@ -1384,7 +1584,10 @@ def _token_401_cooldown_seconds() -> float:
         v = float(os.environ.get("LM_TOKEN_401_COOLDOWN_SECONDS") or "")
     except Exception:
         return _TOKEN_401_COOLDOWN_DEFAULT_SECONDS
-    return v if v > 0 else _TOKEN_401_COOLDOWN_DEFAULT_SECONDS
+    # Finite only, clamped to [0, 86400]; 0 disables cooldown deliberately.
+    if v != v or v in (float("inf"), float("-inf")):
+        return _TOKEN_401_COOLDOWN_DEFAULT_SECONDS
+    return min(max(v, 0.0), 86400.0)
 
 
 def _token_cooldown_key(token: str) -> str:
@@ -1430,17 +1633,35 @@ def _get_next_healthy_auth_token(
     _prune_token_cooldowns(now)
     base_exclude = set(exclude_tokens or set())
     cooldown_exclude = set(base_exclude)
-    # Build exclusion by token value from the configured token list.
+    # Build exclusion over the FULL candidate pool get_next_auth_token can
+    # serve: canonicalized (merged .0/.1 chunk) tokens, singular auth_token,
+    # browser-cookies token, and the ephemeral refreshed token. Excluding only
+    # raw config chunks never matches the combined token actually marked.
+    pool: list[str] = []
     try:
-        cfg_tokens = get_config().get("auth_tokens", []) or []
+        cfg = get_config()
     except Exception:
-        cfg_tokens = []
-    if isinstance(cfg_tokens, list):
-        cooldown_exclude |= {
-            str(t).strip()
-            for t in cfg_tokens
-            if str(t or "").strip() and _is_token_in_cooldown(str(t).strip())
-        }
+        cfg = {}
+    try:
+        pool.extend(str(t) for t in canonicalize_auth_tokens(cfg.get("auth_tokens")))
+    except Exception:
+        raw_list = cfg.get("auth_tokens") or []
+        if isinstance(raw_list, list):
+            pool.extend(str(t) for t in raw_list)
+    for extra in (cfg.get("auth_token"), EPHEMERAL_ARENA_AUTH_TOKEN):
+        if isinstance(extra, str) and extra.strip():
+            pool.append(extra.strip())
+    _bc = cfg.get("browser_cookies")
+    if isinstance(_bc, dict):
+        _chunks = [
+            str(_bc.get("arena-auth-prod-v1") or ""),
+            str(_bc.get("arena-auth-prod-v1.0") or "") + str(_bc.get("arena-auth-prod-v1.1") or ""),
+        ]
+        pool.extend(c for c in _chunks if c)
+    for t in pool:
+        t = t.strip()
+        if t and _is_token_in_cooldown(t):
+            cooldown_exclude.add(t)
     if not cooldown_exclude or cooldown_exclude == base_exclude:
         return get_next_auth_token(
             exclude_tokens=base_exclude or None,
@@ -1475,9 +1696,12 @@ def _stream_watchdog_timeout(env_name: str, default: float) -> float:
         v = float(os.environ.get(env_name) or "")
     except Exception:
         return default
-    # Non-positive / non-finite env values fall back to the default (no
-    # effectively-instant timeouts from a misconfigured env).
-    return v if (v > 0 and v == v and v not in (float("inf"), float("-inf"))) else default
+    # Non-positive / non-finite env values fall back to the default; finite
+    # values are clamped to [5, 600] so a typo can neither trip instantly
+    # nor effectively disable the watchdog.
+    if v != v or v in (float("inf"), float("-inf")) or v <= 0:
+        return default
+    return min(max(v, 5.0), 600.0)
 
 
 async def _aiter_with_stream_watchdog(
@@ -1509,42 +1733,60 @@ async def _aiter_with_stream_watchdog(
             await queue.put(("error", exc))
 
     producer = asyncio.create_task(_produce())
-    saw_any = False
+    saw_content = False
+    last_keepalive = time.monotonic()
     try:
         while True:
-            limit = idle_timeout if saw_any else first_token_timeout
+            limit = idle_timeout if saw_content else first_token_timeout
             deadline = time.monotonic() + float(limit)
             item: tuple[str, Any]
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     producer.cancel()
-                    with suppress(Exception):
-                        await asyncio.gather(producer, return_exceptions=True)
+                    with suppress(BaseException):
+                        await asyncio.wait_for(
+                            asyncio.gather(producer, return_exceptions=True), timeout=5
+                        )
                     raise _StreamWatchdogTimeout(
-                        "stream watchdog timeout: no upstream line for "
+                        "stream watchdog timeout: no upstream content for "
                         f"{float(limit):.0f}s "
-                        f"({'first-token' if not saw_any else 'idle'} timeout, "
+                        f"({'first-token' if not saw_content else 'idle'} timeout, "
                         f"transport line pending)"
                     )
                 try:
+                    # Poll fast internally; emit client keep-alive only every ~15s
+                    # so a stalled upstream does not look like a live stream.
                     item = await asyncio.wait_for(
-                        queue.get(), timeout=min(float(tick), remaining)
+                        queue.get(), timeout=min(0.25, remaining)
                     )
                     break
                 except (asyncio.TimeoutError, TimeoutError):
-                    yield None
+                    now = time.monotonic()
+                    if now - last_keepalive >= 15.0:
+                        last_keepalive = now
+                        yield None
                     continue
             kind, value = item
             if kind == "done":
                 break
             if kind == "error":
                 raise value
-            saw_any = True
+            # Only content-bearing lines reset the idle deadline: metadata-only
+            # trickle (ad:/a2:/a3: lines, blanks) must not mask a stall.
+            if isinstance(value, str) and value.strip():
+                if value.startswith("a0:") or not re.match(r"a\d+:", value):
+                    saw_content = True
             yield value
     finally:
         if not producer.done():
             producer.cancel()
+
+            def _consume(t: asyncio.Task) -> None:
+                with suppress(BaseException):
+                    t.result()
+
+            producer.add_done_callback(_consume)
 
 # Ephemeral Arena auth cookie captured from browser sessions (not persisted unless enabled).
 EPHEMERAL_ARENA_AUTH_TOKEN: str | None = None
@@ -3142,8 +3384,10 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 _seen_attachment_keys = {
                     (a.get("url"), a.get("name")) for a in experimental_attachments if isinstance(a, dict)
                 }
-                for _earlier in messages[:-1]:
-                    if not isinstance(_earlier, dict) or _earlier.get("role") != "user":
+                # Newest first: under the cap, recent attachments win over stale ones.
+                # Tool messages included: tool_result images ride there (Anthropic path).
+                for _earlier in reversed(messages[:-1]):
+                    if not isinstance(_earlier, dict) or _earlier.get("role") not in ("user", "tool"):
                         continue
                     if len(experimental_attachments) >= _MAX_TOTAL_ATTACHMENTS:
                         debug_print(
@@ -3245,12 +3489,16 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             else:
                 recaptcha_token = await refresh_recaptcha_token(force_new=False)
                 if not recaptcha_token:
-                    debug_print("❌ Cannot proceed, failed to get reCAPTCHA token.")
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Service Unavailable: Failed to acquire reCAPTCHA token. The bridge server may be blocked.",
+                    # Do not hard-fail: browser/userscript transports mint the
+                    # token in-page and accept an empty payload token (same
+                    # fallback the strict-model path uses).
+                    debug_print(
+                        "⚠️ reCAPTCHA mint failed pre-flight; proceeding with empty "
+                        "token and letting transport fallback mint in-page."
                     )
-                debug_print(f"🔑 Using reCAPTCHA v3 token: {recaptcha_token[:20]}...")
+                    recaptcha_token = ""
+                else:
+                    debug_print(f"🔑 Using reCAPTCHA v3 token: {recaptcha_token[:20]}...")
         # -----------------------------------------------
 
         # Generate conversation ID from context (API key + model + FULL system
@@ -3334,7 +3582,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print("📦 Using PUT method for retry")
             http_method = "PUT"
         else:
-            if not session:
+            # If this turn is NOT a follow-up delta (stored history shorter than
+            # incoming, e.g. after a guard reset or client-side compaction),
+            # posting the full-history prompt into the existing Arena session
+            # would duplicate the whole history inside Arena. Force a fresh
+            # Arena session for the full prompt instead.
+            _force_new_arena = bool(
+                session and not is_followup_session and len(non_system_messages) > 1
+            )
+            if not session or _force_new_arena:
                 debug_print("🆕 Creating NEW conversation session")
                 # Generate session_id before message IDs so UUIDv7 timestamps stay monotonic.
                 session_id, _bid = await asyncio.to_thread(
@@ -3352,7 +3608,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             model_msg_id = str(uuid7())
             payload = {
                 "id": conv_id,
-                **({"mode": "direct-battle"} if not session else {}),
+                **({"mode": "direct-battle"} if (not session or _force_new_arena) else {}),
                 "modelAId": model_id,
                 "userMessageId": user_msg_id,
                 "modelAMessageId": model_msg_id,
@@ -4569,6 +4825,28 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         raise TimeoutError(str(_wt)) from _wt
                                     # Nothing emitted yet: fall through to the
                                     # existing no-content-deltas retry below.
+
+                                # EOF without an ad: finish line: flush buffered
+                                # content/tool calls instead of silently dropping them.
+                                if collector.finish_reason is None and (
+                                    collector.text.strip() or collector.reasoning
+                                ):
+                                    for event in collector.finalize():
+                                        if event.kind == StreamEvent.CONTENT:
+                                            yield _sse_chunk({"content": event.value})
+                                        elif event.kind == StreamEvent.TOOL_CALLS:
+                                            yield _sse_chunk(
+                                                {
+                                                    "tool_calls": [
+                                                        {"index": i, **tc}
+                                                        for i, tc in enumerate(event.value)
+                                                    ]
+                                                }
+                                            )
+                                        elif event.kind == StreamEvent.FINISH:
+                                            yield _sse_chunk(
+                                                {}, finish_reason=event.value
+                                            )
 
                                 response_text = collector.text
                                 reasoning_text = collector.reasoning

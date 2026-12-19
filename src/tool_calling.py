@@ -51,6 +51,8 @@ def _coerce_text(content: Any) -> str:
                 parts.append(item)
             elif isinstance(item, dict):
                 btype = item.get("type")
+                if btype in ("reasoning", "thinking"):
+                    continue  # never leak reasoning content into prompts
                 if btype == "text":
                     parts.append(str(item.get("text") or ""))
                 elif btype == "tool_result":
@@ -68,13 +70,21 @@ def _coerce_text(content: Any) -> str:
     return str(content)
 
 
+def _tool_fn(tool: Any) -> dict | None:
+    """Unwrap a tool dict: bare {function:{...}} counts even without type:function."""
+    if not isinstance(tool, dict):
+        return None
+    fn = tool.get("function")
+    if isinstance(fn, dict):
+        return fn
+    return tool
+
+
 def extract_tool_names(tools: list[dict] | None) -> set[str]:
     names: set[str] = set()
     for tool in tools or []:
-        if not isinstance(tool, dict):
-            continue
-        fn = tool.get("function") if tool.get("type") == "function" else tool
-        if isinstance(fn, dict) and fn.get("name"):
+        fn = _tool_fn(tool)
+        if fn is not None and fn.get("name"):
             names.add(str(fn["name"]))
     return names
 
@@ -91,10 +101,8 @@ def format_tools_instructions(
 
     specs: list[dict[str, Any]] = []
     for tool in tools:
-        if not isinstance(tool, dict):
-            continue
-        fn = tool.get("function") if tool.get("type") == "function" else tool
-        if not isinstance(fn, dict) or not fn.get("name"):
+        fn = _tool_fn(tool)
+        if fn is None or not fn.get("name"):
             continue
         spec: dict[str, Any] = {"name": fn["name"]}
         if fn.get("description"):
@@ -166,8 +174,13 @@ def _truncate_middle(text: str, max_length: int, head_ratio: float = 0.65) -> st
     return text[:head] + marker_tmpl.format(n=dropped) + text[-tail:]
 
 
-def _compact_tool_block(prompt: str) -> str:
-    """Shrink the JSON specs inside `Available tools:` (truncate long descriptions)."""
+def _compact_tool_block(prompt: str, level: int = 1) -> str:
+    """Shrink JSON specs inside `Available tools:`.
+
+    Level 1: truncate description strings to 240 chars.
+    Level 2: drop parameter-level description/examples/default keys entirely
+    (structure and names preserved - never cut the JSON array mid-way).
+    """
     idx = prompt.find("Available tools:\n")
     if idx < 0:
         return prompt
@@ -177,15 +190,22 @@ def _compact_tool_block(prompt: str) -> str:
     except Exception:
         return prompt
 
-    def shrink(obj, depth=0, key=None):
+    def shrink(obj, depth=0, key=None, in_params=False):
         if isinstance(obj, str):
             # Only `description` values may be truncated: truncating enum
             # values, names, defaults, etc. would invent invalid values.
-            return obj[:240] + "…" if key == "description" and len(obj) > 240 else obj
+            if key == "description" and len(obj) > 240:
+                return obj[:240] + "…"
+            return obj
         if isinstance(obj, dict):
-            return {k: shrink(v, depth + 1, key=k) for k, v in obj.items()}
+            out = {}
+            for k, v in obj.items():
+                if level >= 2 and in_params and k in ("description", "examples", "default"):
+                    continue
+                out[k] = shrink(v, depth + 1, key=k, in_params=in_params or k == "parameters")
+            return out
         if isinstance(obj, list):
-            return [shrink(v, depth + 1, key=key) for v in obj]
+            return [shrink(v, depth + 1, key=key, in_params=in_params) for v in obj]
         return obj
 
     compact = json.dumps(shrink(specs), ensure_ascii=False, separators=(",", ":"))
@@ -223,14 +243,21 @@ def _compact_skills_catalog(prompt: str) -> str:
 
 
 def _fit_to_limit(prompt: str, max_length: int) -> str:
-    """Guarantee len(prompt) <= max_length: compress catalog/tools first, then middle-out."""
+    """Guarantee len(prompt) <= max_length.
+
+    Stages (each logged at debug level via the marker comment channel):
+    skills-catalog -> tool descriptions (240) -> tool schema keys dropped ->
+    middle-out truncation (head-heavy: preserves tail instruction/choice notes).
+    """
     if len(prompt) <= max_length:
         return prompt
     fitted = _compact_skills_catalog(prompt)
     if len(fitted) > max_length:
-        fitted = _compact_tool_block(fitted)
+        fitted = _compact_tool_block(fitted, level=1)
     if len(fitted) > max_length:
-        fitted = _truncate_middle(fitted, max_length)
+        fitted = _compact_tool_block(fitted, level=2)
+    if len(fitted) > max_length:
+        fitted = _truncate_middle(fitted, max_length, head_ratio=0.55)
     return fitted
 
 
@@ -251,17 +278,34 @@ def build_prompt_from_messages(
     tool_block = format_tools_instructions(tools, tool_choice, mode=tool_mode)
 
     if is_followup_session and non_system:
-        trailing_tools: list[dict] = []
-        if non_system[-1].get("role") == "tool":
-            for m in reversed(non_system):
-                if m.get("role") == "tool":
-                    trailing_tools.append(m)
+        # Trailing unit = consecutive tool results, optionally followed by one
+        # user message (Anthropic conversion puts accompanying text/images
+        # there). Without this, tool-result text is lost on follow-ups.
+        suffix: list[dict] = []
+        idx = len(non_system) - 1
+        if (
+            idx >= 1
+            and str(non_system[idx].get("role") or "").lower() == "user"
+            and str(non_system[idx - 1].get("role") or "").lower() == "tool"
+        ):
+            suffix.append(non_system[idx])
+            idx -= 1
+        while idx >= 0 and str(non_system[idx].get("role") or "").lower() == "tool":
+            suffix.append(non_system[idx])
+            idx -= 1
+        if suffix:
+            suffix.reverse()
+            parts: list[str] = []
+            for m in suffix:
+                if str(m.get("role") or "").lower() == "tool":
+                    parts.append(_format_single_message(m))
                 else:
-                    break
-            trailing_tools.reverse()
-            return _fit_to_limit(
-                "\n\n".join(_format_single_message(m) for m in trailing_tools), max_length
-            )
+                    # Accompanying user text; images ride as attachments (text may be empty).
+                    txt = _coerce_text(m.get("content"))
+                    if txt:
+                        parts.append(f"User:\n{txt}")
+            if parts:
+                return _fit_to_limit("\n\n".join(parts), max_length)
         return _fit_to_limit(last_message_text, max_length)
 
     # Single-turn without tools: keep exact legacy format for full backward compatibility.
@@ -340,8 +384,20 @@ def _normalize_tool_call_item(item: Any, allowed_names: set[str] | None) -> dict
     if not isinstance(item, dict):
         return None
     name = str(item.get("name") or "").strip()
-    if not name or (allowed_names and name not in allowed_names):
+    if not name:
         return None
+    if allowed_names:
+        # Tolerate legacy namespacing (functions.bash, default.bash): match on
+        # the terminal segment and canonicalize to the allowed name.
+        if name not in allowed_names:
+            terminal = name.rsplit(".", 1)[-1]
+            match = next(
+                (a for a in allowed_names if a == terminal or a.rsplit(".", 1)[-1] == terminal),
+                None,
+            )
+            if match is None:
+                return None
+            name = match
     args = item.get("arguments", item.get("input", {}))
     args_str = (
         args
@@ -385,9 +441,12 @@ def _loads_lenient(s: str):
                     break
     seen = set()
     for cand in candidates:
+        no_trailing = re.sub(r",(\s*[}\]])", r"\1", cand)
         variants = [
             cand,
-            re.sub(r",(\s*[}\]])", r"\1", cand),  # trailing commas
+            no_trailing,  # trailing commas
+            # invalid escapes (\d, \s, \w in commands): double the backslash
+            re.sub(r"(?<!\\)\\(?![\"\\/bfnrtu])", r"\\\\", no_trailing),
         ]
         for v in variants:
             if v in seen:
@@ -397,6 +456,16 @@ def _loads_lenient(s: str):
                 return json.loads(v, strict=False)
             except Exception:
                 continue
+    # last resort: python-literal style (single quotes, True/False/None)
+    import ast
+
+    for cand in candidates:
+        try:
+            obj = ast.literal_eval(cand)
+        except Exception:
+            continue
+        if isinstance(obj, (dict, list)):
+            return json.loads(json.dumps(obj, default=str), strict=False)
     return None
 
 
@@ -413,39 +482,55 @@ def parse_tool_calls_from_text(
     found: list[dict] = []
     spans_to_strip: list[tuple[int, int]] = []
 
+    def _accept_items(items, span):
+        named = [it for it in items if isinstance(it, dict) and it.get("name")]
+        parsed = [tc for it in items if (tc := _normalize_tool_call_item(it, allowed_names))]
+        if parsed:
+            found.extend(parsed)
+            # Only strip the block when every named item was accepted;
+            # otherwise keep the text as evidence instead of erasing calls.
+            if len(parsed) == len(named):
+                spans_to_strip.append(span)
+        return parsed
+
+    def _items_of(obj):
+        return (
+            obj.get("tool_calls")
+            if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list)
+            else [obj]
+        )
+
     if mode == "xml":
         for m in _XML_TOOL_CALL_RE.finditer(text):
             obj = _loads_lenient(m.group(1))
             if obj is None:
                 continue
-            items = (
-                obj.get("tool_calls")
-                if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list)
-                else [obj]
-            )
-            parsed = [tc for it in items if (tc := _normalize_tool_call_item(it, allowed_names))]
-            if parsed:
-                found.extend(parsed)
-                spans_to_strip.append(m.span())
+            _accept_items(_items_of(obj), m.span())
+        if not found:
+            # Unclosed <tool_call> (stream truncated / missing close tag)
+            m2 = re.search(r"<tool_call>\s*(.*)$", text, re.DOTALL)
+            if m2:
+                body = re.sub(r"```\s*$", "", m2.group(1).strip())
+                obj = _loads_lenient(body)
+                if obj is not None:
+                    _accept_items(_items_of(obj), m2.span())
+        if not found:
+            # Cross-mode secondary: fenced JSON under xml mode
+            for m in _JSON_FENCE_RE.finditer(text):
+                obj = _loads_lenient(m.group(1))
+                if obj is None:
+                    continue
+                _accept_items(_items_of(obj), m.span())
     else:
         for m in _JSON_FENCE_RE.finditer(text):
             obj = _loads_lenient(m.group(1))
             if obj is None:
                 continue
-            if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
-                parsed = [
-                    tc
-                    for it in obj["tool_calls"]
-                    if (tc := _normalize_tool_call_item(it, allowed_names))
-                ]
-                if parsed:
-                    found.extend(parsed)
-                    spans_to_strip.append(m.span())
-            elif isinstance(obj, dict) and "name" in obj and ("arguments" in obj or "input" in obj):
-                tc = _normalize_tool_call_item(obj, allowed_names)
-                if tc:
-                    found.append(tc)
-                    spans_to_strip.append(m.span())
+            if isinstance(obj, dict) and (
+                isinstance(obj.get("tool_calls"), list)
+                or ("name" in obj and ("arguments" in obj or "input" in obj))
+            ):
+                _accept_items(_items_of(obj), m.span())
 
         if not found:
             stripped = text.strip()
@@ -459,6 +544,13 @@ def parse_tool_calls_from_text(
                     ]
                     if parsed:
                         return "", parsed
+        if not found:
+            # Cross-mode secondary: <tool_call> markup under json mode
+            for m in _XML_TOOL_CALL_RE.finditer(text):
+                obj = _loads_lenient(m.group(1))
+                if obj is None:
+                    continue
+                _accept_items(_items_of(obj), m.span())
 
     if not found:
         return text, []
@@ -507,6 +599,32 @@ def _anthropic_images_to_openai_parts(content: Any) -> list[dict[str, Any]]:
     return parts
 
 
+def _anthropic_document_to_openai_part(block: dict) -> dict[str, Any]:
+    """Anthropic document block -> OpenAI file part (or visible text placeholder for URLs)."""
+    import base64 as _b64
+
+    source = block.get("source") if isinstance(block.get("source"), dict) else {}
+    title = str(block.get("title") or "document")
+    stype = source.get("type")
+    if stype == "base64" and isinstance(source.get("data"), str) and source["data"]:
+        media = source.get("media_type") or "application/pdf"
+        ext = "pdf" if "pdf" in media else "bin"
+        fname = title if "." in title else f"{title}.{ext}"
+        return {
+            "type": "file",
+            "file": {"filename": fname, "file_data": f"data:{media};base64,{source['data']}"},
+        }
+    if stype == "text" and isinstance(source.get("data"), str):
+        data = _b64.b64encode(source["data"].encode("utf-8")).decode()
+        fname = title if "." in title else f"{title}.txt"
+        return {
+            "type": "file",
+            "file": {"filename": fname, "file_data": f"data:text/plain;base64,{data}"},
+        }
+    url = source.get("url") if stype == "url" else None
+    return {"type": "text", "text": f"[document: {url or title}]"}
+
+
 def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
     """Translate an AnthropicMessageRequest into an OpenAI-compatible chat completions body."""
     openai_messages: list[dict[str, Any]] = []
@@ -521,15 +639,22 @@ def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
         content = msg.get("content", "")
         if isinstance(content, list):
             text_parts: list[str] = []
+            ordered_parts: list[dict[str, Any]] = []
             tool_calls: list[dict[str, Any]] = []
             tool_results: list[dict[str, Any]] = []
-            tool_result_images: list[dict[str, Any]] = []
             for block in content:
                 if not isinstance(block, dict):
                     continue
                 btype = block.get("type")
                 if btype == "text":
                     text_parts.append(str(block.get("text") or ""))
+                    ordered_parts.append({"type": "text", "text": str(block.get("text") or "")})
+                elif btype in ("thinking", "reasoning"):
+                    continue  # dropped deliberately: never forwarded as text
+                elif btype == "image":
+                    ordered_parts.extend(_anthropic_images_to_openai_parts([block]))
+                elif btype == "document":
+                    ordered_parts.append(_anthropic_document_to_openai_part(block))
                 elif btype == "tool_use":
                     tool_calls.append(
                         {
@@ -542,26 +667,31 @@ def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
                         }
                     )
                 elif btype == "tool_result":
+                    tr_text = _coerce_text(block.get("content"))
+                    tr_images = _anthropic_images_to_openai_parts(block.get("content"))
+                    # Images ride INSIDE the tool message: a trailing synthetic
+                    # user message breaks follow-up tool-turn detection and
+                    # loses the tool text on that path.
+                    tr_content: Any = (
+                        [{"type": "text", "text": tr_text}] + tr_images if tr_images else tr_text
+                    )
                     tool_results.append(
                         {
                             "role": "tool",
                             "tool_call_id": str(block.get("tool_use_id") or ""),
-                            "content": _coerce_text(block.get("content")),
+                            "content": tr_content,
                         }
-                    )
-                    tool_result_images.extend(
-                        _anthropic_images_to_openai_parts(block.get("content"))
                     )
             if tool_results:
                 openai_messages.extend(tool_results)
                 if text_parts:
                     openai_messages.append({"role": role, "content": "\n".join(text_parts)})
-                if tool_result_images:
-                    # Following user message so downstream process_message_content
-                    # can attach the images; text tool results stay as above.
-                    openai_messages.append({"role": "user", "content": tool_result_images})
             else:
-                entry: dict[str, Any] = {"role": role, "content": "\n".join(text_parts)}
+                has_rich = any(p.get("type") != "text" for p in ordered_parts)
+                entry: dict[str, Any] = {
+                    "role": role,
+                    "content": ordered_parts if has_rich else "\n".join(text_parts),
+                }
                 if tool_calls:
                     entry["tool_calls"] = tool_calls
                 openai_messages.append(entry)

@@ -155,6 +155,65 @@ def _format_single_message(msg: dict, *, override_text: str | None = None) -> st
     return f"User:\n{text}"
 
 
+def _truncate_middle(text: str, max_length: int, head_ratio: float = 0.65) -> str:
+    if len(text) <= max_length:
+        return text
+    marker_tmpl = "\n\n[...proxy truncated {n} characters to fit LMArena limit...]\n\n"
+    budget = max_length - len(marker_tmpl.format(n=len(text)))
+    head = int(budget * head_ratio)
+    tail = budget - head
+    dropped = len(text) - budget
+    return text[:head] + marker_tmpl.format(n=dropped) + text[-tail:]
+
+
+def _compact_tool_block(prompt: str) -> str:
+    """Shrink the JSON specs inside `Available tools:` (truncate long descriptions)."""
+    idx = prompt.find("Available tools:\n")
+    if idx < 0:
+        return prompt
+    start = idx + len("Available tools:\n")
+    try:
+        specs, end = json.JSONDecoder().raw_decode(prompt[start:])
+    except Exception:
+        return prompt
+
+    def shrink(obj, depth=0):
+        if isinstance(obj, str):
+            return obj[:240] + "…" if len(obj) > 240 and depth < 6 else obj
+        if isinstance(obj, dict):
+            return {k: shrink(v, depth + 1) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [shrink(v, depth + 1) for v in obj]
+        return obj
+
+    compact = json.dumps(shrink(specs), ensure_ascii=False, separators=(",", ":"))
+    return prompt[:start] + compact + prompt[start + end:]
+
+
+def _compact_skills_catalog(prompt: str) -> str:
+    """Towa-style system prompts inline a huge skills list; keep name+path, drop prose."""
+    out = []
+    for line in prompt.split("\n"):
+        m = re.match(r"^- ([\w.\-]+): (.+)$", line)
+        if m and len(line) > 200:
+            path_m = re.search(r"(\(/[^)]+SKILL\.md\))", line)
+            line = f"- {m.group(1)}: {path_m.group(1)}" if path_m else f"- {m.group(1)}:"
+        out.append(line)
+    return "\n".join(out)
+
+
+def _fit_to_limit(prompt: str, max_length: int) -> str:
+    """Guarantee len(prompt) <= max_length: compress catalog/tools first, then middle-out."""
+    if len(prompt) <= max_length:
+        return prompt
+    fitted = _compact_skills_catalog(prompt)
+    if len(fitted) > max_length:
+        fitted = _compact_tool_block(fitted)
+    if len(fitted) > max_length:
+        fitted = _truncate_middle(fitted, max_length)
+    return fitted
+
+
 def build_prompt_from_messages(
     messages: list[dict],
     last_message_text: str,
@@ -180,14 +239,16 @@ def build_prompt_from_messages(
                 else:
                     break
             trailing_tools.reverse()
-            return "\n\n".join(_format_single_message(m) for m in trailing_tools)
-        return last_message_text
+            return _fit_to_limit(
+                "\n\n".join(_format_single_message(m) for m in trailing_tools), max_length
+            )
+        return _fit_to_limit(last_message_text, max_length)
 
     # Single-turn without tools: keep exact legacy format for full backward compatibility.
     if len(non_system) <= 1 and not tool_block:
         if system_prompt and last_message_text:
-            return f"{system_prompt}\n\n{last_message_text}"
-        return last_message_text or system_prompt
+            return _fit_to_limit(f"{system_prompt}\n\n{last_message_text}", max_length)
+        return _fit_to_limit(last_message_text or system_prompt, max_length)
 
     header_parts = [p for p in (system_prompt, tool_block) if p]
     header = "\n\n".join(header_parts)
@@ -202,7 +263,7 @@ def build_prompt_from_messages(
                 else ""
             )
         )
-        return f"{header}\n\n{body}".strip() if header else body
+        return _fit_to_limit(f"{header}\n\n{body}".strip() if header else body, max_length)
 
     history_entries = [_format_single_message(m) for m in non_system[:-1]]
     current_entry = _format_single_message(non_system[-1], override_text=last_message_text)
@@ -220,7 +281,7 @@ def build_prompt_from_messages(
     while len(prompt) > max_length and history_entries:
         history_entries.pop(0)
         prompt = _assemble(history_entries)
-    return prompt
+    return _fit_to_limit(prompt, max_length)
 
 
 def _normalize_tool_call_item(item: Any, allowed_names: set[str] | None) -> dict | None:

@@ -652,6 +652,47 @@ def _get_signed_url_expiry(url: str) -> float | None:
         return None
 
 
+def _text_to_simple_pdf(text: str) -> bytes | None:
+    """Minimal multi-page PDF for latin-1 text. Arena rejects .txt attachments (ZodError)
+    but accepts application/pdf and the model reads it; non-latin-1 returns None."""
+    try:
+        text.encode("latin-1")
+    except UnicodeEncodeError:
+        return None
+    import textwrap
+
+    lines: list[str] = []
+    for raw_line in text.splitlines() or [""]:
+        lines.extend(textwrap.wrap(raw_line, 95) or [""])
+    pages = [lines[i : i + 55] for i in range(0, len(lines), 55)] or [[""]]
+    objs: list[bytes] = []
+    kids = " ".join(f"{3 + i * 2} 0 R" for i in range(len(pages)))
+    objs.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    objs.append(f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode())
+    for page_lines in pages:
+        content = "BT /F1 11 Tf 36 800 Td 14 TL "
+        for ln in page_lines:
+            esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            content += f"({esc}) Tj T* "
+        content += "ET"
+        objs.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Contents {len(objs) + 2} 0 R /Resources << /Font << /F1 {len(objs) + 3} 0 R >> >> >>".encode()
+        )
+        objs.append(f"<< /Length {len(content)} >>\nstream\n{content}\nendstream".encode())
+        objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>")
+    out = b"%PDF-1.4\n"
+    offsets = []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + o + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode()
+    return out
+
+
 # Image upload helper functions
 async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: str) -> tuple | None:
     """
@@ -680,7 +721,13 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
                 debug_print(f"📦 Cached image expired for hash {image_hash[:8]}. Re-uploading...")
                 _state_module.IMAGES_CACHE.pop(image_hash, None)
 
-        if not mime_type or not mime_type.startswith("image/"):
+        _allowed_file = mime_type.startswith(("image/", "text/")) or mime_type in (
+            "application/pdf",
+            "application/json",
+            "application/msword",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        if not mime_type or not _allowed_file:
             debug_print(f"❌ Invalid MIME type: {mime_type}")
             return None
 
@@ -840,6 +887,7 @@ async def process_message_content(content, model_capabilities: dict) -> tuple[st
     """
     # Check if model supports image input
     supports_images = model_capabilities.get("inputCapabilities", {}).get("image", False)
+    supports_files = model_capabilities.get("inputCapabilities", {}).get("file", False)
 
     # If content is a string, return it as-is
     if isinstance(content, str):
@@ -856,6 +904,64 @@ async def process_message_content(content, model_capabilities: dict) -> tuple[st
                     text_parts.append(part.get("text", ""))
                 elif "content" in part:
                     text_parts.append(part.get("content", ""))
+
+                elif part.get("type") in ("file", "input_file"):
+                    # OpenAI file parts: {"type":"file","file":{"filename":...,"file_data":"data:...;base64,..."}}
+                    # Feeding files as attachments bypasses Arena's ~113567-char prompt limit.
+                    file_obj = part.get("file") or part.get("input_file") or {}
+                    if not isinstance(file_obj, dict):
+                        file_obj = {}
+                    filename = (
+                        file_obj.get("filename")
+                        or file_obj.get("name")
+                        or part.get("filename")
+                        or "upload.txt"
+                    )
+                    file_data = file_obj.get("file_data") or file_obj.get("data") or ""
+                    mime_type = file_obj.get("mime_type") or file_obj.get("contentType") or ""
+                    raw: bytes | None = None
+                    if isinstance(file_data, str) and file_data.startswith("data:") and "," in file_data:
+                        header, data = file_data.split(",", 1)
+                        if not mime_type:
+                            mime_type = header.split(";")[0].split(":")[-1]
+                        try:
+                            raw = base64.b64decode(data) if ";base64" in header else data.encode()
+                        except Exception:
+                            raw = None
+                    elif isinstance(file_data, str) and file_data:
+                        try:
+                            raw = base64.b64decode(file_data, validate=True)
+                        except Exception:
+                            raw = file_data.encode()
+                    if not mime_type:
+                        mime_type = mimetypes.guess_type(filename)[0] or "text/plain"
+                    if raw and supports_files and mime_type.startswith("text/"):
+                        # Arena's zod schema rejects text attachments; PDF is accepted and read by the model.
+                        converted = _text_to_simple_pdf(raw.decode("utf-8", "replace"))
+                        if converted:
+                            raw = converted
+                            mime_type = "application/pdf"
+                            filename = filename.rsplit(".", 1)[0] + ".pdf"
+                    if raw and supports_files:
+                        if len(raw) > 25 * 1024 * 1024:
+                            debug_print(f"❌ File too large: {filename} ({len(raw)} bytes)")
+                        else:
+                            upload_result = await upload_image_to_lmarena(raw, mime_type, filename)
+                            if upload_result:
+                                key, download_url = upload_result
+                                attachments.append(
+                                    {"name": key, "contentType": mime_type, "url": download_url}
+                                )
+                                text_parts.append(f"[attached file: {filename}]")
+                                debug_print(f"✅ File uploaded as attachment: {filename}")
+                            else:
+                                debug_print(f"⚠️  Failed to upload file {filename}, inlining text fallback")
+                                if mime_type.startswith("text/"):
+                                    text_parts.append(raw.decode("utf-8", "replace"))
+                    elif raw and mime_type.startswith("text/"):
+                        text_parts.append(raw.decode("utf-8", "replace"))
+                    else:
+                        text_parts.append(f"[file attachment not supported by model: {filename}]")
 
                 elif part.get("type") == "image_url" and supports_images:
                     image_url = part.get("image_url", {})
@@ -1605,9 +1711,9 @@ async def startup_event():
         load_usage_stats()
         _warn_on_default_dashboard_password(config)
 
-        # 1. First, get initial data (cookies, models, etc.)
-        # We await this so we have the cookie BEFORE trying reCAPTCHA
-        await get_initial_data()
+        # 1. Get initial data (cookies, models, etc.) in background so the server starts immediately.
+        # This may download camoufox browser on first run; do not block dashboard/API startup.
+        asyncio.create_task(get_initial_data())
 
         # Best-effort: if the user-configured auth cookies are expired base64 sessions, try to refresh one so the
         # Camoufox proxy worker can start with a valid `arena-auth-prod-v1` cookie.

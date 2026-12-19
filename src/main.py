@@ -693,6 +693,89 @@ def _text_to_simple_pdf(text: str) -> bytes | None:
     return out
 
 
+def _ffmpeg_exe() -> str | None:
+    import shutil
+
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _extract_video_frames(raw: bytes, max_frames: int = 8) -> tuple[float | None, list[bytes]]:
+    """Sample evenly spaced JPEG frames from video bytes via ffmpeg (temp file, sync)."""
+    import subprocess
+    import tempfile
+
+    exe = _ffmpeg_exe()
+    if not exe:
+        return None, []
+    frames: list[bytes] = []
+    duration: float | None = None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "in.bin")
+            open(src, "wb").write(raw)
+            probe = subprocess.run(
+                [exe, "-hide_banner", "-i", src],
+                capture_output=True,
+                timeout=60,
+            )
+            m = re.search(
+                rb"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", probe.stderr or b""
+            )
+            if m:
+                duration = (
+                    int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                )
+            if duration and duration > 0:
+                stamps = [duration * (i + 0.5) / max_frames for i in range(max_frames)]
+            else:
+                stamps = [float(i * 5) for i in range(max_frames)]
+            for i, t in enumerate(stamps):
+                out = os.path.join(td, f"f{i}.jpg")
+                r = subprocess.run(
+                    [
+                        exe, "-y", "-v", "error", "-ss", f"{t:.2f}", "-i", src,
+                        "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "3", out,
+                    ],
+                    capture_output=True,
+                    timeout=60,
+                )
+                if r.returncode == 0 and os.path.exists(out):
+                    frames.append(open(out, "rb").read())
+    except Exception as e:
+        debug_print(f"⚠️  Video frame extraction failed: {e}")
+    return duration, frames
+
+
+def _unpack_zip(raw: bytes, max_entries: int = 20) -> list[tuple[str, bytes, str]]:
+    import io
+    import zipfile
+
+    out: list[tuple[str, bytes, str]] = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            for info in z.infolist():
+                if info.is_dir():
+                    continue
+                if len(out) >= max_entries:
+                    break
+                if info.file_size > 25 * 1024 * 1024:
+                    continue
+                name = os.path.basename(info.filename) or "file"
+                mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+                out.append((name, z.read(info.filename), mime))
+    except Exception as e:
+        debug_print(f"⚠️  ZIP unpack failed: {e}")
+    return out
+
+
 # Image upload helper functions
 async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: str) -> tuple | None:
     """
@@ -721,8 +804,9 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
                 debug_print(f"📦 Cached image expired for hash {image_hash[:8]}. Re-uploading...")
                 _state_module.IMAGES_CACHE.pop(image_hash, None)
 
-        _allowed_file = mime_type.startswith(("image/", "text/")) or mime_type in (
+        _allowed_file = mime_type.startswith(("image/", "text/", "video/")) or mime_type in (
             "application/pdf",
+            "application/zip",
             "application/json",
             "application/msword",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -874,6 +958,121 @@ def _coerce_message_content_to_text(content) -> str:
     return str(content)
 
 
+def _derive_conversation_id(api_key: str, model_public_name: str, messages) -> str:
+    """Stable thread id from api_key + model + FULL system text + FULL first user text.
+
+    The old derivation truncated the first user message to 100 chars; agent
+    harnesses (towa) send an identical templated first user message on every
+    thread, so distinct threads collided into one Arena session. System +
+    first-user text are unchanged across turns of a thread, so this stays
+    stable. Fail-safe: any error falls back to the legacy derivation.
+    """
+    try:
+        system_text = "\n\n".join(
+            _coerce_message_content_to_text(m.get("content"))
+            for m in (messages or [])
+            if isinstance(m, dict) and m.get("role") == "system"
+        )
+        first_user_text = ""
+        for m in messages or []:
+            if isinstance(m, dict) and m.get("role") == "user":
+                first_user_text = _coerce_message_content_to_text(m.get("content"))
+                break
+        material = "\x00".join([str(api_key), str(model_public_name), system_text, first_user_text])
+        return hashlib.sha256(material.encode()).hexdigest()[:16]
+    except Exception:
+        try:
+            first_user = str(
+                next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
+            )
+        except Exception:
+            first_user = ""
+        return hashlib.sha256(
+            f"{api_key}_{model_public_name}_{first_user[:100]}".encode()
+        ).hexdigest()[:16]
+
+
+def _raw_last_user_fingerprint(messages) -> str:
+    """Hash of the coerced text of the last incoming *user* message (raw, pre-truncation)."""
+    try:
+        for m in reversed(messages or []):
+            if isinstance(m, dict) and m.get("role") == "user":
+                text = _coerce_message_content_to_text(m.get("content"))
+                return hashlib.sha256(text.encode()).hexdigest()
+    except Exception:
+        pass
+    return ""
+
+
+def _texts_prefix_consistent(stored_text: str, incoming_text: str) -> bool:
+    """Containment-based equality: stored user entries hold the *built* prompt
+    (system/header/history wrappers, possibly middle-truncated), so exact
+    equality with the raw incoming text is too strict. Truncation markers
+    make an index unverifiable -> treat as consistent."""
+    if not stored_text or not incoming_text:
+        return True
+    if stored_text == incoming_text or incoming_text in stored_text or stored_text in incoming_text:
+        return True
+    if "[...proxy truncated" in stored_text or "[...proxy truncated" in incoming_text:
+        return True
+    if len(incoming_text) > 400 and (incoming_text[:200] in stored_text or incoming_text[-200:] in stored_text):
+        return True
+    if len(stored_text) > 400 and (stored_text[:200] in incoming_text or stored_text[-200:] in incoming_text):
+        return True
+    return False
+
+
+def _stored_session_is_prefix_consistent(session, messages) -> bool:
+    """Guard against conversation-id collisions: True iff stored history looks
+    like a prefix of the incoming non-system history. Fail-safe (True) on any
+    doubt/exception so current behaviour is preserved."""
+    try:
+        if not isinstance(session, dict):
+            return True
+        stored = [m for m in (session.get("messages") or []) if isinstance(m, dict)]
+        incoming = [
+            m
+            for m in (messages or [])
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+        ]
+        if not stored or not incoming:
+            return True
+        comparable = [
+            (s, i)
+            for s, i in zip(stored, incoming)
+            if str(s.get("role") or "") == str(i.get("role") or "")
+        ]
+        if not comparable:
+            return True
+        if all(
+            _texts_prefix_consistent(
+                str(s.get("content") or ""), _coerce_message_content_to_text(i.get("content"))
+            )
+            for s, i in comparable
+        ):
+            return True
+        # Index alignment may be off if the client trims/slides its history
+        # window: accept if stored texts match incoming as a subsequence.
+        stored_user_texts = [
+            str(s.get("content") or "") for s in stored if s.get("role") in ("user", "assistant")
+        ]
+        incoming_texts = [_coerce_message_content_to_text(i.get("content")) for i in incoming]
+        pos = 0
+        for stext in stored_user_texts:
+            matched = False
+            while pos < len(incoming_texts):
+                itext = incoming_texts[pos]
+                pos += 1
+                if _texts_prefix_consistent(stext, itext):
+                    matched = True
+                    break
+            if not matched:
+                return False
+        return True
+    except Exception:
+        return True
+
+
 async def process_message_content(content, model_capabilities: dict) -> tuple[str, list[dict]]:
     """
     Process message content, handle images if present and model supports them.
@@ -935,29 +1134,61 @@ async def process_message_content(content, model_capabilities: dict) -> tuple[st
                             raw = file_data.encode()
                     if not mime_type:
                         mime_type = mimetypes.guess_type(filename)[0] or "text/plain"
-                    if raw and supports_files and mime_type.startswith("text/"):
-                        # Arena's zod schema rejects text attachments; PDF is accepted and read by the model.
-                        converted = _text_to_simple_pdf(raw.decode("utf-8", "replace"))
-                        if converted:
-                            raw = converted
-                            mime_type = "application/pdf"
-                            filename = filename.rsplit(".", 1)[0] + ".pdf"
                     if raw and supports_files:
-                        if len(raw) > 25 * 1024 * 1024:
-                            debug_print(f"❌ File too large: {filename} ({len(raw)} bytes)")
-                        else:
-                            upload_result = await upload_image_to_lmarena(raw, mime_type, filename)
+                        # Expand containers Arena/model cannot read directly:
+                        # ZIP -> unpack entries; video -> sampled frames (model has no video input).
+                        expand: list[tuple[str, bytes, str]] = [(filename, raw, mime_type)]
+                        if mime_type == "application/zip" or filename.lower().endswith(".zip"):
+                            unpacked = _unpack_zip(raw)
+                            if unpacked:
+                                expand = unpacked
+                                debug_print(f"📦 Unpacked ZIP {filename}: {[n for n, _, _ in unpacked]}")
+                        for fname, fbytes, fmime in expand:
+                            if len(fbytes) > 25 * 1024 * 1024:
+                                debug_print(f"❌ File too large: {fname} ({len(fbytes)} bytes)")
+                                text_parts.append(f"[file too large, skipped: {fname}]")
+                                continue
+                            if fmime.startswith("video/"):
+                                duration, frames = await asyncio.to_thread(
+                                    _extract_video_frames, fbytes
+                                )
+                                stem = fname.rsplit(".", 1)[0]
+                                for i, frame in enumerate(frames):
+                                    up = await upload_image_to_lmarena(
+                                        frame, "image/jpeg", f"{stem}-frame{i}.jpg"
+                                    )
+                                    if up:
+                                        k, u = up
+                                        attachments.append(
+                                            {"name": k, "contentType": "image/jpeg", "url": u}
+                                        )
+                                dur_txt = f"{duration:.1f}s, " if duration else ""
+                                text_parts.append(
+                                    f"[attached video {fname} ({dur_txt}{len(frames)} sampled frames "
+                                    f"as images; audio is not transcribed)]"
+                                )
+                                debug_print(f"🎬 Video {fname}: attached {len(frames)} frames")
+                                continue
+                            if fmime.startswith("text/"):
+                                # Arena's zod schema rejects text attachments; PDF is accepted and read.
+                                converted = _text_to_simple_pdf(fbytes.decode("utf-8", "replace"))
+                                if converted:
+                                    fbytes, fmime = converted, "application/pdf"
+                                    fname = fname.rsplit(".", 1)[0] + ".pdf"
+                            upload_result = await upload_image_to_lmarena(fbytes, fmime, fname)
                             if upload_result:
                                 key, download_url = upload_result
                                 attachments.append(
-                                    {"name": key, "contentType": mime_type, "url": download_url}
+                                    {"name": key, "contentType": fmime, "url": download_url}
                                 )
-                                text_parts.append(f"[attached file: {filename}]")
-                                debug_print(f"✅ File uploaded as attachment: {filename}")
+                                text_parts.append(f"[attached file: {fname}]")
+                                debug_print(f"✅ File uploaded as attachment: {fname}")
                             else:
-                                debug_print(f"⚠️  Failed to upload file {filename}, inlining text fallback")
-                                if mime_type.startswith("text/"):
-                                    text_parts.append(raw.decode("utf-8", "replace"))
+                                debug_print(f"⚠️  Failed to upload file {fname}, inlining text fallback")
+                                if fmime.startswith("text/"):
+                                    text_parts.append(fbytes.decode("utf-8", "replace"))
+                                else:
+                                    text_parts.append(f"[file could not be attached: {fname}]")
                     elif raw and mime_type.startswith("text/"):
                         text_parts.append(raw.decode("utf-8", "replace"))
                     else:
@@ -1138,6 +1369,182 @@ _LAST_CONFIG_FILE: str | None = None
 conversation_tokens: dict[str, str] = {}
 # Track failed tokens per request to avoid retrying with same token
 request_failed_tokens: dict[str, set] = {}
+
+# --- Auth-token 401 cooldown -------------------------------------------------
+# A token that got a 401 is skipped (for all requests) for a cooldown window
+# instead of being retried as round-robin attempt #1 on every new request.
+# Keyed by sha256(token) so raw tokens are not kept in another structure.
+# Single-loop asyncio: plain dict ops are atomic enough here.
+_TOKEN_401_COOLDOWN_UNTIL: dict[str, float] = {}
+_TOKEN_401_COOLDOWN_DEFAULT_SECONDS = 600.0
+
+
+def _token_401_cooldown_seconds() -> float:
+    try:
+        v = float(os.environ.get("LM_TOKEN_401_COOLDOWN_SECONDS") or "")
+    except Exception:
+        return _TOKEN_401_COOLDOWN_DEFAULT_SECONDS
+    return v if v > 0 else _TOKEN_401_COOLDOWN_DEFAULT_SECONDS
+
+
+def _token_cooldown_key(token: str) -> str:
+    return hashlib.sha256(str(token or "").encode("utf-8", "ignore")).hexdigest()
+
+
+def _prune_token_cooldowns(now: float) -> None:
+    for k in [k for k, until in _TOKEN_401_COOLDOWN_UNTIL.items() if until <= now]:
+        _TOKEN_401_COOLDOWN_UNTIL.pop(k, None)
+
+
+def _is_token_in_cooldown(token: str) -> bool:
+    if not token:
+        return False
+    until = _TOKEN_401_COOLDOWN_UNTIL.get(_token_cooldown_key(token))
+    return bool(until and until > time.monotonic())
+
+
+def _mark_token_auth_failed(token: str) -> None:
+    """Record a 401/expiry failure: skip this token for the cooldown window."""
+    if not token:
+        return
+    _TOKEN_401_COOLDOWN_UNTIL[_token_cooldown_key(token)] = (
+        time.monotonic() + _token_401_cooldown_seconds()
+    )
+
+
+def _clear_token_auth_cooldown(token: str) -> None:
+    """Successful use clears the cooldown for this token."""
+    if token:
+        _TOKEN_401_COOLDOWN_UNTIL.pop(_token_cooldown_key(token), None)
+
+
+def _get_next_healthy_auth_token(
+    exclude_tokens: set | None = None, *, allow_ephemeral_fallback: bool = True
+) -> str:
+    """get_next_auth_token() that also excludes tokens in 401-cooldown.
+
+    Falls back to the plain exclude set when every remaining token is in
+    cooldown (or excluded), so a cooldown can never lock out all tokens.
+    """
+    now = time.monotonic()
+    _prune_token_cooldowns(now)
+    base_exclude = set(exclude_tokens or set())
+    cooldown_exclude = set(base_exclude)
+    # Build exclusion by token value from the configured token list.
+    try:
+        cfg_tokens = get_config().get("auth_tokens", []) or []
+    except Exception:
+        cfg_tokens = []
+    if isinstance(cfg_tokens, list):
+        cooldown_exclude |= {
+            str(t).strip()
+            for t in cfg_tokens
+            if str(t or "").strip() and _is_token_in_cooldown(str(t).strip())
+        }
+    if not cooldown_exclude or cooldown_exclude == base_exclude:
+        return get_next_auth_token(
+            exclude_tokens=base_exclude or None,
+            allow_ephemeral_fallback=allow_ephemeral_fallback,
+        )
+    try:
+        return get_next_auth_token(
+            exclude_tokens=cooldown_exclude,
+            allow_ephemeral_fallback=allow_ephemeral_fallback,
+        )
+    except HTTPException:
+        # All non-excluded tokens are in cooldown (or none healthy left):
+        # use them anyway rather than failing the request outright.
+        return get_next_auth_token(
+            exclude_tokens=base_exclude or None,
+            allow_ephemeral_fallback=allow_ephemeral_fallback,
+        )
+
+
+# --- Stream watchdog -----------------------------------------------------------
+
+_DEFAULT_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS = 120.0
+_DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 180.0
+
+
+class _StreamWatchdogTimeout(TimeoutError):
+    """Upstream opened the stream but produced no line within the budget."""
+
+
+def _stream_watchdog_timeout(env_name: str, default: float) -> float:
+    try:
+        v = float(os.environ.get(env_name) or "")
+    except Exception:
+        return default
+    # Non-positive / non-finite env values fall back to the default (no
+    # effectively-instant timeouts from a misconfigured env).
+    return v if (v > 0 and v == v and v not in (float("inf"), float("-inf"))) else default
+
+
+async def _aiter_with_stream_watchdog(
+    iterator,
+    *,
+    first_token_timeout: float,
+    idle_timeout: float,
+    tick: float = 1.0,
+):
+    """Yield upstream lines, ``None`` keep-alive ticks, or time out.
+
+    A producer task owns the upstream iterator and feeds a bounded queue;
+    the consumer applies wait_for() to queue.get(), never to the iterator's
+    __anext__ directly. On timeout the producer (and thus the iterator) is
+    cancelled and abandoned -- safe because this attempt never reuses it
+    (the surrounding ``async with stream_context`` closes the response).
+    ``None`` ticks preserve the old aiter_with_keepalive semantics.
+    """
+    queue: asyncio.Queue = asyncio.Queue(maxsize=32)
+
+    async def _produce() -> None:
+        try:
+            async for item in iterator:
+                await queue.put(("item", item))
+            await queue.put(("done", None))
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # relayed to the consumer below
+            await queue.put(("error", exc))
+
+    producer = asyncio.create_task(_produce())
+    saw_any = False
+    try:
+        while True:
+            limit = idle_timeout if saw_any else first_token_timeout
+            deadline = time.monotonic() + float(limit)
+            item: tuple[str, Any]
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    producer.cancel()
+                    with suppress(Exception):
+                        await asyncio.gather(producer, return_exceptions=True)
+                    raise _StreamWatchdogTimeout(
+                        "stream watchdog timeout: no upstream line for "
+                        f"{float(limit):.0f}s "
+                        f"({'first-token' if not saw_any else 'idle'} timeout, "
+                        f"transport line pending)"
+                    )
+                try:
+                    item = await asyncio.wait_for(
+                        queue.get(), timeout=min(float(tick), remaining)
+                    )
+                    break
+                except (asyncio.TimeoutError, TimeoutError):
+                    yield None
+                    continue
+            kind, value = item
+            if kind == "done":
+                break
+            if kind == "error":
+                raise value
+            saw_any = True
+            yield value
+    finally:
+        if not producer.done():
+            producer.cancel()
 
 # Ephemeral Arena auth cookie captured from browser sessions (not persisted unless enabled).
 EPHEMERAL_ARENA_AUTH_TOKEN: str | None = None
@@ -2629,11 +3036,23 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # switch variants (e.g. image-edit <-> text-only) while upstream keeps
         # one evaluation session. Must happen before process_message_content so
         # attachment processing uses the same capabilities as the payload.
-        conversation_id = hashlib.sha256(
-            f"{api_key['key']}_{model_public_name}_{str(next((m.get('content', '') for m in messages if m.get('role') == 'user'), ''))[:100]}".encode()
-        ).hexdigest()[:16]
+        conversation_id = _derive_conversation_id(api_key["key"], model_public_name, messages)
+        # Fingerprint of the raw last user message, stored on the session user
+        # entries at save time; lets retry detection survive prompt truncation.
+        raw_last_user_fingerprint = _raw_last_user_fingerprint(messages)
         per_key_sessions = chat_sessions.setdefault(api_key["key"], {})
         session = per_key_sessions.get(conversation_id)
+        # Prefix-consistency guard: if a different thread collided into this
+        # conversation_id, its stored history will not match the incoming
+        # history. Drop the session so we create a fresh Arena conversation
+        # (full history is then sent in the prompt) instead of posting into
+        # the wrong Arena session. The stale entry is overwritten at save.
+        if session and not _stored_session_is_prefix_consistent(session, messages):
+            debug_print(
+                f"⚠️  Session {conversation_id} history is not prefix-consistent with "
+                "incoming messages (possible conversation-id collision); treating as new session"
+            )
+            session = None
         if session and session.get("model") == model_public_name and session.get("model_id"):
             _saved_caps = session.get("model_capabilities") or {}
             if num_images and not (_saved_caps.get("inputCapabilities") or {}).get("image"):
@@ -2685,6 +3104,18 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         tool_names = extract_tool_names(tools)
         tools_active = bool(tools) and tool_mode in ("json", "xml") and tool_choice != "none"
 
+        # Compute follow-up state BEFORE processing content: on a follow-up
+        # Arena already holds earlier-turn files, so earlier attachments are
+        # only collected for new sessions (below).
+        non_system_messages = [m for m in messages if m.get("role") != "system"]
+        stored_count = len(session.get("messages", [])) if isinstance(session, dict) else 0
+        # Only treat as an Arena follow-up when Arena already holds the prior turns.
+        is_followup_session = (
+            bool(session)
+            and len(non_system_messages) > 1
+            and stored_count >= len(non_system_messages) - 1
+        )
+
         # Process last message content (may include images)
         try:
             last_message_content = messages[-1].get("content", "")
@@ -2698,14 +3129,48 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     status_code=400, detail=f"Invalid message content: {str(e)}"
                 ) from e
 
-            non_system_messages = [m for m in messages if m.get("role") != "system"]
-            stored_count = len(session.get("messages", [])) if isinstance(session, dict) else 0
-            # Only treat as an Arena follow-up when Arena already holds the prior turns.
-            is_followup_session = (
-                bool(session)
-                and len(non_system_messages) > 1
-                and stored_count >= len(non_system_messages) - 1
-            )
+            # Attachments from ALL user messages, not just the last one: earlier
+            # file/image parts were previously flattened to text by
+            # _coerce_text and silently dropped. Only for new sessions (on a
+            # follow-up Arena already has the earlier files; re-attaching is
+            # wasteful). Last-message text/prompt building is unchanged --
+            # earlier texts returned here are discarded, only attachments kept.
+            # Identical re-uploads are deduped by the MD5 cache in the upload
+            # helper; identical attachment dicts are also deduped here.
+            if not is_followup_session:
+                _MAX_TOTAL_ATTACHMENTS = 12
+                _seen_attachment_keys = {
+                    (a.get("url"), a.get("name")) for a in experimental_attachments if isinstance(a, dict)
+                }
+                for _earlier in messages[:-1]:
+                    if not isinstance(_earlier, dict) or _earlier.get("role") != "user":
+                        continue
+                    if len(experimental_attachments) >= _MAX_TOTAL_ATTACHMENTS:
+                        debug_print(
+                            f"📎 Attachment cap reached ({_MAX_TOTAL_ATTACHMENTS}); "
+                            "skipping attachments from earlier messages"
+                        )
+                        break
+                    try:
+                        _earlier_text, _earlier_attachments = await process_message_content(
+                            _earlier.get("content", ""), model_capabilities
+                        )
+                    except Exception as _e:
+                        debug_print(f"⚠️  Failed to process earlier message attachments: {_e}")
+                        continue
+                    for _att in _earlier_attachments:
+                        _key = (_att.get("url"), _att.get("name")) if isinstance(_att, dict) else None
+                        if _key is not None and _key in _seen_attachment_keys:
+                            continue
+                        if len(experimental_attachments) >= _MAX_TOTAL_ATTACHMENTS:
+                            debug_print(
+                                f"📎 Attachment cap reached ({_MAX_TOTAL_ATTACHMENTS}); "
+                                "dropping remaining earlier-message attachments"
+                            )
+                            break
+                        if _key is not None:
+                            _seen_attachment_keys.add(_key)
+                        experimental_attachments.append(_att)
             prompt = build_prompt_from_messages(
                 messages,
                 last_message_text,
@@ -2788,19 +3253,13 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 debug_print(f"🔑 Using reCAPTCHA v3 token: {recaptcha_token[:20]}...")
         # -----------------------------------------------
 
-        # Generate conversation ID from context (API key + model + first user message)
-        first_user_message = next(
-            (m.get("content", "") for m in messages if m.get("role") == "user"), ""
-        )
-        if isinstance(first_user_message, list):
-            # Handle array content format
-            first_user_message = str(first_user_message)
-        conversation_key = f"{api_key_str}_{model_public_name}_{first_user_message[:100]}"
-        conversation_id = hashlib.sha256(conversation_key.encode()).hexdigest()[:16]
+        # Generate conversation ID from context (API key + model + FULL system
+        # prompt + FULL first user message). Must match the early derivation
+        # above, which looks the session up before attachment processing.
+        conversation_id = _derive_conversation_id(api_key_str, model_public_name, messages)
 
         debug_print(f"🔑 API Key: {api_key_str[:20]}...")
         debug_print(f"💭 Auto-generated Conversation ID: {conversation_id}")
-        debug_print(f"🔑 Conversation key: {conversation_key[:100]}...")
 
         # Headers are prepared after selecting an auth token (or when falling back to browser-only transports).
         headers: dict[str, str] = {}
@@ -2812,8 +3271,26 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
         if session and len(session.get("messages", [])) >= 2:
             stored_messages = session["messages"]
-            # Check if last stored message is from user with same content
-            if stored_messages[-1]["role"] == "user" and stored_messages[-1]["content"] == prompt:
+            # Check if last stored message is from user with same content.
+            # Prompt equality alone misses retries after prompt-fit truncation
+            # (stored truncated prompt != client-resent full prompt), so also
+            # compare the fingerprint of the raw last user message. Old
+            # sessions without the field simply skip the fingerprint check.
+            _last_stored = stored_messages[-1] if isinstance(stored_messages[-1], dict) else {}
+            # Fingerprint alone is not enough: identical raw user text with a
+            # changed built prompt (e.g. tool mode toggled between attempts)
+            # is a new request, not a retry. Require the built-prompt head to
+            # match too (truncation preserves the head, mode changes don't).
+            _fp_match_last = (
+                bool(raw_last_user_fingerprint)
+                and _last_stored.get("role") == "user"
+                and _last_stored.get("raw_last_user_fingerprint") == raw_last_user_fingerprint
+                and str(_last_stored.get("content", ""))[:200] == prompt[:200]
+            )
+            if (
+                stored_messages[-1]["role"] == "user"
+                and stored_messages[-1]["content"] == prompt
+            ) or _fp_match_last:
                 # This is a retry - client sent same message again without assistant response
                 is_retry = True
                 retry_message_id = stored_messages[-1]["id"]
@@ -2824,6 +3301,28 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     debug_print(
                         f"🔁 RETRY DETECTED - Regenerating assistant message {retry_message_id}"
                     )
+            elif (
+                _last_stored.get("role") == "assistant"
+                and len(stored_messages) >= 2
+                and isinstance(stored_messages[-2], dict)
+                and stored_messages[-2].get("role") == "user"
+                and bool(raw_last_user_fingerprint)
+                and stored_messages[-2].get("raw_last_user_fingerprint")
+                == raw_last_user_fingerprint
+                and str(stored_messages[-2].get("content", ""))[:200] == prompt[:200]
+                and len(non_system_messages) <= len(stored_messages)
+            ):
+                # Client resent the same final user turn (e.g. never saw the
+                # reply) and stored history ends with its assistant reply. The
+                # stored user prompt may have been truncated, so the raw-text
+                # fingerprint -- not prompt equality -- identifies the retry.
+                # The length guard prevents a genuinely new identical turn
+                # (which would make incoming longer than stored) matching.
+                is_retry = True
+                retry_message_id = _last_stored.get("id")
+                debug_print(
+                    f"🔁 RETRY DETECTED (fingerprint) - Regenerating assistant message {retry_message_id}"
+                )
 
         if is_retry and retry_message_id:
             debug_print("🔁 Using RETRY endpoint")
@@ -2879,7 +3378,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # Get initial auth token using round-robin (excluding any failed ones)
         current_token = ""
         try:
-            current_token = get_next_auth_token(exclude_tokens=failed_tokens)
+            current_token = _get_next_healthy_auth_token(exclude_tokens=failed_tokens)
         except HTTPException:
             debug_print("⚠️ No auth token configured; enabling browser/proxy transports.")
             current_token = ""
@@ -2902,7 +3401,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             better = ""
             for cand in tokens_now:
                 cand = str(cand or "").strip()
-                if not cand or cand == current_token or cand in failed_tokens:
+                if (
+                    not cand
+                    or cand == current_token
+                    or cand in failed_tokens
+                    or _is_token_in_cooldown(cand)
+                ):
                     continue
                 if is_probably_valid_arena_auth_token(cand):
                     better = cand
@@ -2943,7 +3447,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 debug_print("🔄 Refreshed arena-auth-prod-v1 session after 401. Retrying...")
                 return True
             try:
-                current_token = get_next_auth_token(exclude_tokens=failed_tokens)
+                current_token = _get_next_healthy_auth_token(exclude_tokens=failed_tokens)
                 headers = get_request_headers_with_token(current_token, recaptcha_token)
                 debug_print(f"🔄 Retrying with next token: {current_token[:20]}...")
                 return True
@@ -2977,7 +3481,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                         if attempt < max_retries - 1:
                             try:
-                                current_token = get_next_auth_token(exclude_tokens=failed_tokens)
+                                current_token = _get_next_healthy_auth_token(
+                                    exclude_tokens=failed_tokens
+                                )
                                 headers = get_request_headers_with_token(
                                     current_token, recaptcha_token
                                 )
@@ -3016,6 +3522,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             f"🔒 Attempt {attempt + 1}/{max_retries} - Auth failed with token {current_token[:20]}..."
                         )
                         failed_tokens.add(current_token)
+                        _mark_token_auth_failed(current_token)
                         debug_print(f"📝 Failed tokens so far: {len(failed_tokens)}")
 
                         if attempt < max_retries - 1:
@@ -3025,6 +3532,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             response.raise_for_status()
 
                     response.raise_for_status()
+                    _clear_token_auth_cooldown(current_token)
                     return response
 
                 except requests.exceptions.HTTPError:
@@ -3084,7 +3592,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             rotation_exclude = set(failed_tokens)
                             if current_token:
                                 rotation_exclude.add(current_token)
-                            current_token = get_next_auth_token(
+                            current_token = _get_next_healthy_auth_token(
                                 exclude_tokens=rotation_exclude, allow_ephemeral_fallback=False
                             )
                             headers = get_request_headers_with_token(current_token, recaptcha_token)
@@ -3974,6 +4482,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     debug_print("🔒 Stream token expired")
                                     # Add current token to failed set
                                     failed_tokens.add(current_token)
+                                    _mark_token_auth_failed(current_token)
 
                                     if await _refresh_or_rotate_auth_token(clear_recaptcha=True):
                                         async for ka in wait_with_keepalive(1.0):
@@ -3996,36 +4505,70 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 log_http_status(response.status_code, "Stream Connection")
                                 response.raise_for_status()
 
-                                # Wrapped iterator to yield keep-alives while waiting for upstream lines.
-                                # NOTE: Avoid asyncio.wait_for() here; cancelling __anext__ can break the iterator.
+                                # Stream watchdog: producer task + queue (see
+                                # _aiter_with_stream_watchdog). wait_for() is applied to
+                                # queue.get(), never to the iterator's __anext__; on
+                                # timeout the producer/iterator is cancelled and this
+                                # attempt abandoned (response closed by the async-with).
                                 collector = ArenaStreamCollector(
                                     tools_active=tools_active,
                                     tool_mode=tool_mode,
                                     tool_names=tool_names,
                                 )
-                                async for maybe_line in aiter_with_keepalive(
-                                    response.aiter_lines().__aiter__()
-                                ):
-                                    if maybe_line is None:
-                                        yield ": keep-alive\n\n"
-                                        continue
+                                _first_token_timeout = _stream_watchdog_timeout(
+                                    "LM_STREAM_FIRST_TOKEN_TIMEOUT",
+                                    _DEFAULT_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS,
+                                )
+                                _idle_timeout = _stream_watchdog_timeout(
+                                    "LM_STREAM_IDLE_TIMEOUT",
+                                    _DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+                                )
+                                try:
+                                    async for maybe_line in _aiter_with_stream_watchdog(
+                                        response.aiter_lines().__aiter__(),
+                                        first_token_timeout=_first_token_timeout,
+                                        idle_timeout=_idle_timeout,
+                                    ):
+                                        if maybe_line is None:
+                                            yield ": keep-alive\n\n"
+                                            continue
 
-                                    for event in collector.feed(maybe_line):
-                                        if event.kind == StreamEvent.CONTENT:
-                                            yield _sse_chunk({"content": event.value})
-                                        elif event.kind == StreamEvent.REASONING:
-                                            yield _sse_chunk({"reasoning_content": event.value})
-                                        elif event.kind == StreamEvent.TOOL_CALLS:
-                                            yield _sse_chunk(
-                                                {
-                                                    "tool_calls": [
-                                                        {"index": i, **tc}
-                                                        for i, tc in enumerate(event.value)
-                                                    ]
-                                                }
-                                            )
-                                        elif event.kind == StreamEvent.FINISH:
-                                            yield _sse_chunk({}, finish_reason=event.value)
+                                        for event in collector.feed(maybe_line):
+                                            if event.kind == StreamEvent.CONTENT:
+                                                yield _sse_chunk({"content": event.value})
+                                            elif event.kind == StreamEvent.REASONING:
+                                                yield _sse_chunk(
+                                                    {"reasoning_content": event.value}
+                                                )
+                                            elif event.kind == StreamEvent.TOOL_CALLS:
+                                                yield _sse_chunk(
+                                                    {
+                                                        "tool_calls": [
+                                                            {"index": i, **tc}
+                                                            for i, tc in enumerate(event.value)
+                                                        ]
+                                                    }
+                                                )
+                                            elif event.kind == StreamEvent.FINISH:
+                                                yield _sse_chunk(
+                                                    {}, finish_reason=event.value
+                                                )
+                                except _StreamWatchdogTimeout as _wt:
+                                    debug_print(
+                                        f"⏱️ stream watchdog timeout (attempt {attempt}, "
+                                        f"transport={transport_used}): {_wt}"
+                                    )
+                                    if (
+                                        collector.text
+                                        or collector.reasoning
+                                        or collector.citations
+                                    ):
+                                        # Partial content already sent to the client;
+                                        # retrying would duplicate it. Surface through
+                                        # the existing generic stream-error handler.
+                                        raise TimeoutError(str(_wt)) from _wt
+                                    # Nothing emitted yet: fall through to the
+                                    # existing no-content-deltas retry below.
 
                                 response_text = collector.text
                                 reasoning_text = collector.reasoning
@@ -4122,8 +4665,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             "🔒 Userscript proxy upstream 401. Rotating auth token..."
                                         )
                                         failed_tokens.add(current_token)
+                                        _mark_token_auth_failed(current_token)
                                         try:
-                                            current_token = get_next_auth_token(
+                                            current_token = _get_next_healthy_auth_token(
                                                 exclude_tokens=failed_tokens
                                             )
                                             headers = get_request_headers_with_token(
@@ -4247,7 +4791,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     "model_id": model_id,
                                     "model_capabilities": model_capabilities,
                                     "messages": [
-                                        {"id": user_msg_id, "role": "user", "content": prompt},
+                                        {"id": user_msg_id, "role": "user", "content": prompt, "raw_last_user_fingerprint": raw_last_user_fingerprint},
                                         assistant_message,
                                     ],
                                 }
@@ -4257,7 +4801,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             else:
                                 # Append new messages to history
                                 chat_sessions[api_key_str][conversation_id]["messages"].append(
-                                    {"id": user_msg_id, "role": "user", "content": prompt}
+                                    {"id": user_msg_id, "role": "user", "content": prompt, "raw_last_user_fingerprint": raw_last_user_fingerprint}
                                 )
                                 chat_sessions[api_key_str][conversation_id]["messages"].append(
                                     assistant_message
@@ -4266,6 +4810,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     f"💾 Updated existing session for conversation {conversation_id}"
                                 )
 
+                            _clear_token_auth_cooldown(current_token)
                             yield "data: [DONE]\n\n"
                             debug_print(f"✅ Stream completed - {len(response_text)} chars sent")
                             return  # Success, exit retry loop
@@ -4363,6 +4908,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 yield ka
                             continue
                         elif e.response.status_code == 401:
+                            _mark_token_auth_failed(current_token)
                             current_retry_attempt += 1
                             if current_retry_attempt > max_retries:
                                 error_msg = "LMArena API error 401: Unauthorized. Max retries exceeded. Terminating stream."
@@ -4456,6 +5002,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 f"🔒 Token {current_token[:20]}... expired in Chrome fetch (attempt {chrome_attempt + 1})"
                             )
                             failed_tokens.add(current_token)
+                            _mark_token_auth_failed(current_token)
                             # (Pruning disabled)
                             if chrome_attempt < max_chrome_retries - 1:
                                 if await _refresh_or_rotate_auth_token():
@@ -4515,6 +5062,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 response, "raise_for_status"
             ):
                 response.raise_for_status()
+            _clear_token_auth_cooldown(current_token)
 
             # Buffer the body: async streaming responses expose aread(), while
             # cloudscraper/requests responses already hold the body in .content.
@@ -4615,7 +5163,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     "model_id": model_id,
                     "model_capabilities": model_capabilities,
                     "messages": [
-                        {"id": user_msg_id, "role": "user", "content": prompt},
+                        {"id": user_msg_id, "role": "user", "content": prompt, "raw_last_user_fingerprint": raw_last_user_fingerprint},
                         assistant_message,
                     ],
                 }
@@ -4623,7 +5171,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             else:
                 # Append new messages to history
                 chat_sessions[api_key_str][conversation_id]["messages"].append(
-                    {"id": user_msg_id, "role": "user", "content": prompt}
+                    {"id": user_msg_id, "role": "user", "content": prompt, "raw_last_user_fingerprint": raw_last_user_fingerprint}
                 )
                 chat_sessions[api_key_str][conversation_id]["messages"].append(assistant_message)
                 debug_print(f"💾 Updated existing session for conversation {conversation_id}")

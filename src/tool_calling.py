@@ -177,13 +177,15 @@ def _compact_tool_block(prompt: str) -> str:
     except Exception:
         return prompt
 
-    def shrink(obj, depth=0):
+    def shrink(obj, depth=0, key=None):
         if isinstance(obj, str):
-            return obj[:240] + "…" if len(obj) > 240 and depth < 6 else obj
+            # Only `description` values may be truncated: truncating enum
+            # values, names, defaults, etc. would invent invalid values.
+            return obj[:240] + "…" if key == "description" and len(obj) > 240 else obj
         if isinstance(obj, dict):
-            return {k: shrink(v, depth + 1) for k, v in obj.items()}
+            return {k: shrink(v, depth + 1, key=k) for k, v in obj.items()}
         if isinstance(obj, list):
-            return [shrink(v, depth + 1) for v in obj]
+            return [shrink(v, depth + 1, key=key) for v in obj]
         return obj
 
     compact = json.dumps(shrink(specs), ensure_ascii=False, separators=(",", ":"))
@@ -191,13 +193,31 @@ def _compact_tool_block(prompt: str) -> str:
 
 
 def _compact_skills_catalog(prompt: str) -> str:
-    """Towa-style system prompts inline a huge skills list; keep name+path, drop prose."""
+    """Towa-style system prompts inline a huge skills list; keep name+path, drop prose.
+
+    Only lines inside a ``<skills>...</skills>`` section are compressed. Without
+    such a section, look-alike lines elsewhere are real content, not a catalog,
+    so the prompt is returned unchanged (callers fall through to other fitting).
+    """
+    if not re.search(r"<skills\b[^>]*>", prompt, re.IGNORECASE):
+        return prompt
     out = []
+    in_skills = False
     for line in prompt.split("\n"):
-        m = re.match(r"^- ([\w.\-]+): (.+)$", line)
-        if m and len(line) > 200:
-            path_m = re.search(r"(\(/[^)]+SKILL\.md\))", line)
-            line = f"- {m.group(1)}: {path_m.group(1)}" if path_m else f"- {m.group(1)}:"
+        lower = line.lower()
+        if re.search(r"</skills\s*>", lower):
+            in_skills = False
+            out.append(line)
+            continue
+        if re.search(r"<skills\b[^>]*>", lower):
+            in_skills = True
+            out.append(line)
+            continue
+        if in_skills:
+            m = re.match(r"^- ([\w.\-]+): (.+)$", line)
+            if m and len(line) > 200:
+                path_m = re.search(r"(\(/[^)]+SKILL\.md\))", line)
+                line = f"- {m.group(1)}: {path_m.group(1)}" if path_m else f"- {m.group(1)}:"
         out.append(line)
     return "\n".join(out)
 
@@ -265,10 +285,36 @@ def build_prompt_from_messages(
         )
         return _fit_to_limit(f"{header}\n\n{body}".strip() if header else body, max_length)
 
-    history_entries = [_format_single_message(m) for m in non_system[:-1]]
+    history_msgs = non_system[:-1]
+    history_entries = [_format_single_message(m) for m in history_msgs]
     current_entry = _format_single_message(non_system[-1], override_text=last_message_text)
 
-    def _assemble(hist: list[str]) -> str:
+    def _has_tool_calls(msg: dict, entry: str) -> bool:
+        if str(msg.get("role") or "").lower() != "assistant":
+            return False
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            return True
+        # Fallback for content-based tool_use blocks already rendered into the entry.
+        return '"tool_calls"' in entry
+
+    # Group history into atomic turns: an assistant entry carrying tool_calls
+    # plus all immediately following Tool entries is one unit, so truncation
+    # never orphans a tool result or strands a tool_call without its results.
+    # Consecutive orphan Tool entries (no preceding tool-calling assistant)
+    # form their own unit.
+    history_units: list[list[str]] = []
+    unit_open_for_tools: bool = False
+    for msg, entry in zip(history_msgs, history_entries):
+        is_tool = str(msg.get("role") or "").lower() == "tool" or entry.startswith("Tool (")
+        if is_tool and history_units and unit_open_for_tools:
+            history_units[-1].append(entry)
+            continue
+        history_units.append([entry])
+        unit_open_for_tools = False if is_tool else _has_tool_calls(msg, entry)
+
+    def _assemble(units: list[list[str]]) -> str:
+        hist = [entry for unit in units for entry in unit]
         sections: list[str] = []
         if header:
             sections.append(header)
@@ -277,10 +323,16 @@ def build_prompt_from_messages(
         sections.append(current_entry)
         return "\n\n".join(sections)
 
-    prompt = _assemble(history_entries)
-    while len(prompt) > max_length and history_entries:
-        history_entries.pop(0)
-        prompt = _assemble(history_entries)
+    prompt = _assemble(history_units)
+    while len(prompt) > max_length and history_units:
+        history_units.pop(0)
+        # Never leave the remaining history starting with a Tool result:
+        # drop whole leading units that begin with a Tool entry.
+        while history_units and (
+            history_units[0][0].startswith("Tool (")
+        ):
+            history_units.pop(0)
+        prompt = _assemble(history_units)
     return _fit_to_limit(prompt, max_length)
 
 
@@ -381,6 +433,40 @@ def parse_tool_calls_from_text(
     return remaining, found
 
 
+def _anthropic_images_to_openai_parts(content: Any) -> list[dict[str, Any]]:
+    """Collect Anthropic ``image`` blocks (base64/url sources) as OpenAI image_url parts."""
+    blocks: list[Any] = []
+    if isinstance(content, list):
+        blocks = content
+    elif isinstance(content, dict):
+        blocks = [content]
+    parts: list[dict[str, Any]] = []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "image":
+            continue
+        url: str | None = None
+        source = block.get("source")
+        if isinstance(source, dict):
+            data = source.get("data")
+            if isinstance(data, str) and data:
+                if data.startswith("data:"):
+                    url = data
+                else:
+                    media_type = (
+                        source.get("media_type") or source.get("mime_type") or "image/png"
+                    )
+                    url = f"data:{media_type};base64,{data}"
+            elif isinstance(source.get("url"), str) and source.get("url"):
+                url = str(source["url"])
+        elif isinstance(source, str) and source:
+            url = source
+        if not url and isinstance(block.get("url"), str) and block.get("url"):
+            url = str(block["url"])
+        if url:
+            parts.append({"type": "image_url", "image_url": {"url": url}})
+    return parts
+
+
 def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
     """Translate an AnthropicMessageRequest into an OpenAI-compatible chat completions body."""
     openai_messages: list[dict[str, Any]] = []
@@ -397,6 +483,7 @@ def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
             text_parts: list[str] = []
             tool_calls: list[dict[str, Any]] = []
             tool_results: list[dict[str, Any]] = []
+            tool_result_images: list[dict[str, Any]] = []
             for block in content:
                 if not isinstance(block, dict):
                     continue
@@ -422,10 +509,17 @@ def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
                             "content": _coerce_text(block.get("content")),
                         }
                     )
+                    tool_result_images.extend(
+                        _anthropic_images_to_openai_parts(block.get("content"))
+                    )
             if tool_results:
                 openai_messages.extend(tool_results)
                 if text_parts:
                     openai_messages.append({"role": role, "content": "\n".join(text_parts)})
+                if tool_result_images:
+                    # Following user message so downstream process_message_content
+                    # can attach the images; text tool results stay as above.
+                    openai_messages.append({"role": "user", "content": tool_result_images})
             else:
                 entry: dict[str, Any] = {"role": role, "content": "\n".join(text_parts)}
                 if tool_calls:

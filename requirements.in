@@ -8,3 +8,6 @@ httpx[socks]
 cloudscraper
 requests[socks]
 python-multipart
+
+# Video frame extraction for file attachments (falls back to system ffmpeg if present)
+imageio-ffmpeg

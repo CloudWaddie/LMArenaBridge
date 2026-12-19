@@ -1864,6 +1864,16 @@ async def push_proxy_chunk(jid, d) -> None:
             _m().debug_print(f"🦊 Camoufox proxy job {job_id[:8]} done")
 
 
+_WORKER_BACKOFF_RESET_SECONDS = 600.0
+_WORKER_BACKOFF_MAX_SECONDS = 300.0
+
+
+def _worker_backoff_seconds(consecutive_failures: int) -> float:
+    """Bounded exponential delay between Camoufox worker relaunch attempts."""
+    failures = max(0, int(consecutive_failures))
+    return min(5.0 * (2 ** failures), _WORKER_BACKOFF_MAX_SECONDS)
+
+
 async def camoufox_proxy_worker():
     """
     Internal Userscript-Proxy client backed by Camoufox.
@@ -1884,6 +1894,8 @@ async def camoufox_proxy_worker():
     launched_proxy_url = ""
 
     queue = _get_userscript_proxy_queue()
+    consecutive_worker_failures = 0
+    last_worker_failure_at = 0.0
 
     while True:
         try:
@@ -2558,8 +2570,19 @@ async def camoufox_proxy_worker():
                 _mark_userscript_proxy_inactive()
                 _m().debug_print(f"⚠️ Camoufox proxy worker disabled ({type(e).__name__}): {e}")
                 return
-            _m().debug_print(f"⚠️ Camoufox proxy worker exception: {e}")
-            await asyncio.sleep(5.0)
+            now_mono = time.monotonic()
+            # A worker that stayed healthy for a while starts a fresh backoff cycle,
+            # so one-off failures keep the familiar short delay.
+            if now_mono - last_worker_failure_at > _WORKER_BACKOFF_RESET_SECONDS:
+                consecutive_worker_failures = 0
+            last_worker_failure_at = now_mono
+            retry_delay = _worker_backoff_seconds(consecutive_worker_failures)
+            consecutive_worker_failures += 1
+            _m().debug_print(
+                f"⚠️ Camoufox proxy worker exception: {e}. "
+                f"Retrying in {retry_delay:.0f}s (consecutive failures: {consecutive_worker_failures})."
+            )
+            await asyncio.sleep(retry_delay)
             # Mark for relaunch
             browser = None
             page = None

@@ -835,9 +835,26 @@ async def get_recaptcha_v3_token() -> str | None:
         return None
 
 
-async def refresh_recaptcha_token(force_new: bool = False):
-    """Checks if the global reCAPTCHA token is expired and refreshes it if necessary."""
+_REFRESH_LOCK = asyncio.Lock()
 
+
+async def refresh_recaptcha_token(force_new: bool = False):
+    """Checks if the global reCAPTCHA token is expired and refreshes it if necessary.
+
+    Singleflight: concurrent requests share one mint (all mints use the same
+    persistent Chrome profile, so parallel launches collide). The mint itself
+    is bounded by an overall wait_for timeout.
+    """
+    # Fast path: valid cached token, no lock needed.
+    if not force_new and not os.environ.get("PYTEST_CURRENT_TEST"):
+        cached = get_cached_recaptcha_token()
+        if cached:
+            return cached
+    async with _REFRESH_LOCK:
+        return await _refresh_recaptcha_token_locked(force_new=force_new)
+
+
+async def _refresh_recaptcha_token_locked(force_new: bool = False):
     current_time = datetime.now(timezone.utc)
     if force_new:
         _m().RECAPTCHA_TOKEN = None
@@ -849,7 +866,11 @@ async def refresh_recaptcha_token(force_new: bool = False):
     # Check if token is expired (set a refresh margin of 10 seconds)
     if _m().RECAPTCHA_TOKEN is None or current_time > _m().RECAPTCHA_EXPIRY - timedelta(seconds=10):
         _m().debug_print("🔄 Recaptcha token expired or missing. Refreshing...")
-        new_token = await get_recaptcha_v3_token()
+        try:
+            new_token = await asyncio.wait_for(get_recaptcha_v3_token(), timeout=180)
+        except Exception as e:
+            _m().debug_print(f"❌ Recaptcha mint timed out/failed: {type(e).__name__}: {e}")
+            new_token = None
         if new_token:
             _m().RECAPTCHA_TOKEN = new_token
             # reCAPTCHA v3 tokens typically last 120 seconds (2 minutes)
@@ -860,7 +881,9 @@ async def refresh_recaptcha_token(force_new: bool = False):
             return new_token
         else:
             _m().debug_print("❌ Failed to refresh recaptcha token.")
-            # Set a short retry delay if refresh fails
+            # Clear the stale token so it can never be served as "cached";
+            # EXPIRY=+10s acts purely as a retry-after backoff marker.
+            _m().RECAPTCHA_TOKEN = None
             _m().RECAPTCHA_EXPIRY = current_time + timedelta(seconds=10)
             return None
 

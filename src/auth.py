@@ -17,6 +17,7 @@ test patches on main.X continue to work.
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -1337,6 +1338,145 @@ async def maybe_refresh_expired_auth_tokens(exclude_tokens: set | None = None) -
                     return new_token
 
     return None
+
+
+AUTH_TOKEN_REFRESH_MIN_VALIDITY_SECONDS = 900
+
+# Fingerprints (sha256) of sessions already found to carry no refresh_token, so the
+# periodic refresher does not retry them forever. In-memory only, never persisted.
+_AUTH_TOKENS_WITHOUT_REFRESH: set[str] = set()
+
+
+def _auth_token_fingerprint(token: str) -> str:
+    """Stable in-memory key for a token; never logged or persisted."""
+    return hashlib.sha256(str(token or "").encode("utf-8", "replace")).hexdigest()
+
+
+def _arena_auth_session_user_key(token: str) -> str:
+    """Per-account key for a base64 session ('' when the payload carries no user id)."""
+    session = _decode_arena_auth_session_token(token)
+    if not isinstance(session, dict):
+        return ""
+    user = session.get("user")
+    if not isinstance(user, dict):
+        return ""
+    return str(user.get("id") or "").strip()
+
+
+def _arena_auth_session_refresh_token(token: str) -> str:
+    session = _decode_arena_auth_session_token(token)
+    if not isinstance(session, dict):
+        return ""
+    return str(session.get("refresh_token") or "").strip()
+
+
+async def _refresh_one_auth_token(old_token: str, cfg: dict) -> str | None:
+    """Refresh one session: embedded refresh_token grant first, then LMArena Set-Cookie."""
+    try:
+        new_token = await _m().refresh_arena_auth_token_via_supabase(old_token)
+    except Exception:
+        new_token = None
+    if new_token:
+        return new_token
+    try:
+        return await _m().refresh_arena_auth_token_via_lmarena_http(old_token, cfg)
+    except Exception:
+        return None
+
+
+async def refresh_expiring_auth_tokens(
+    *,
+    min_validity_seconds: int = AUTH_TOKEN_REFRESH_MIN_VALIDITY_SECONDS,
+    exclude_tokens: set | None = None,
+    prefer_token: str | None = None,
+    timeout_seconds: float | None = None,
+) -> list[str]:
+    """
+    Refresh every configured session that is expired or expires within the window.
+
+    Unlike `maybe_refresh_expired_auth_tokens` (one token, only once nothing valid is left),
+    this walks the whole pool so round-robin never silently drains to expired sessions.
+    Refreshed sessions are persisted via `_persist_refreshed_auth_token` (which also keeps
+    the legacy single `auth_token` and a matching browser cookie in sync).
+
+    Only the newest session per account is refreshed while any session of that account
+    is still alive: an older session usually holds an already-rotated refresh_token, and
+    replaying it can revoke the live session. Older ones are tried only after every
+    session of the account has expired and the newest refresh failed. Sessions without a
+    refresh_token are remembered and skipped on later passes.
+    """
+    excluded = set(exclude_tokens or set())
+    prefer = str(prefer_token or "").strip()
+    refreshed: list[str] = []
+    deadline = (
+        time.monotonic() + float(timeout_seconds) if timeout_seconds is not None else None
+    )
+
+    def _expiry(token: str) -> int:
+        try:
+            return int(get_arena_auth_token_expiry_epoch(token) or 0)
+        except Exception:
+            return 0
+
+    async with ARENA_AUTH_REFRESH_LOCK:
+        cfg = _m().get_config()
+        candidates: list[str] = []
+        for t in canonicalize_auth_tokens(cfg.get("auth_tokens")):
+            if t and t not in candidates:
+                candidates.append(t)
+        single = str(cfg.get("auth_token") or "").strip()
+        if single and single not in candidates:
+            candidates.append(single)
+
+        # Newest sessions first, so an ancestor is only reached after its descendant.
+        candidates.sort(key=_expiry, reverse=True)
+        if prefer and prefer in candidates:
+            candidates.remove(prefer)
+            candidates.insert(0, prefer)
+
+        # Accounts that still have a live session must not have an older session refreshed:
+        # replaying an ancestor's already-rotated refresh_token can revoke the whole session
+        # family on Supabase. Older sessions are only tried once every session has expired.
+        live_sessions: dict[str, list[str]] = {}
+        for t in candidates:
+            user_key = _arena_auth_session_user_key(t)
+            if user_key and not is_arena_auth_token_expired(t, skew_seconds=0):
+                live_sessions.setdefault(user_key, []).append(t)
+
+        for old in candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                _m().debug_print(
+                    "⏱️  Auth refresh time budget reached; remaining sessions refresh on the next pass."
+                )
+                break
+            if old in excluded or not old.startswith("base64-"):
+                continue
+            if not is_arena_auth_token_expired(old, skew_seconds=min_validity_seconds):
+                continue
+            user_key = _arena_auth_session_user_key(old)
+            if user_key and any(x != old for x in live_sessions.get(user_key, [])):
+                continue
+            fingerprint = _auth_token_fingerprint(old)
+            if fingerprint in _AUTH_TOKENS_WITHOUT_REFRESH:
+                continue
+            if not _arena_auth_session_refresh_token(old):
+                _AUTH_TOKENS_WITHOUT_REFRESH.add(fingerprint)
+                _m().debug_print(
+                    "🔐 Auth session has no refresh_token; skipping it until it is replaced."
+                )
+                continue
+            new_token = await _refresh_one_auth_token(old, cfg)
+            if not new_token or new_token == old or new_token in excluded:
+                continue
+            _persist_refreshed_auth_token(cfg, old, new_token)
+            _m().EPHEMERAL_ARENA_AUTH_TOKEN = new_token
+            refreshed.append(new_token)
+            if user_key:
+                live_sessions.setdefault(user_key, []).append(new_token)
+            _m().debug_print("🔄 Proactively refreshed an expiring Arena session.")
+            cfg = _m().get_config()
+
+    return refreshed
 
 
 async def try_refresh_arena_auth_token(

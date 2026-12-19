@@ -72,6 +72,7 @@ from .auth import (
     normalize_user_agent_value,
     refresh_arena_auth_token_via_lmarena_http,
     refresh_arena_auth_token_via_supabase,
+    refresh_expiring_auth_tokens,
     remove_auth_token,
     sign_in_arena_email_via_http,
     try_refresh_arena_auth_token,
@@ -884,27 +885,42 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
         # Step 1: Request upload URL via Arena's storage REST API
         debug_print(f"📤 Step 1: Requesting upload URL for {filename}")
 
-        request_headers = get_request_headers()
-        request_headers.update(
-            {
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "Referer": "https://arena.ai/?mode=direct",
-            }
-        )
-
-        try:
+        async def _request_upload_url() -> tuple[httpx.Response, dict]:
+            headers = get_request_headers()
+            headers.update(
+                {
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "Referer": "https://arena.ai/?mode=direct",
+                }
+            )
             async with httpx.AsyncClient(**get_httpx_proxy_kwargs(get_config())) as client:
-                response = await client.post(
+                resp = await client.post(
                     f"https://arena.ai{constants.STORAGE_GENERATE_UPLOAD_URL_PATH}",
-                    headers=request_headers,
+                    headers=headers,
                     json={"fileName": filename, "contentType": mime_type},
                     timeout=30.0,
                 )
-                response.raise_for_status()
+                resp.raise_for_status()
+                return resp, headers
+
+        try:
+            response, request_headers = await _request_upload_url()
         except httpx.TimeoutException:
             debug_print("❌ Timeout while requesting upload URL")
             return None
+        except httpx.HTTPStatusError as e:
+            if e.response is None or e.response.status_code != 401:
+                debug_print(f"❌ Error while requesting upload URL: {e}")
+                return None
+            # The pooled session was stale: refresh it once, then retry with a live token.
+            debug_print("🔒 Upload URL request got 401; refreshing Arena session and retrying...")
+            try:
+                await refresh_expiring_auth_tokens(min_validity_seconds=60)
+                response, request_headers = await _request_upload_url()
+            except Exception as retry_error:
+                debug_print(f"❌ Error while requesting upload URL: {retry_error}")
+                return None
         except httpx.HTTPError as e:
             debug_print(f"❌ Error while requesting upload URL: {e}")
             return None
@@ -1555,8 +1571,12 @@ API_KEY_HEADER = APIKeyHeader(name="Authorization", auto_error=False)
 # In-memory stores
 # { "api_key": { "conversation_id": session_data } }
 chat_sessions: dict[str, dict[str, dict]] = defaultdict(dict)
-# { "session_id": "username" }
+# Bounds so a long-running server cannot accumulate chat history forever.
+MAX_CHAT_SESSIONS_PER_KEY = 200
+MAX_MESSAGES_PER_SESSION = 400
+# { "session_id": {"user", "csrf", "created"} }
 dashboard_sessions = {}
+DASHBOARD_SESSION_TTL_SECONDS = 86400  # 24 hours
 # { "api_key": [timestamp1, timestamp2, ...] }
 api_key_usage = defaultdict(list)
 # { "model_id": count }
@@ -1885,7 +1905,14 @@ def get_request_headers():
     # Try to get token from auth_tokens first, then fallback to single token
     auth_tokens = config.get("auth_tokens", [])
     if auth_tokens:
-        token = auth_tokens[0]  # Just use first token for non-API requests
+        # auth_tokens[0] can be an expired session kept around for refresh; a stale
+        # cookie only produces 401s, so prefer a live one when the pool has any.
+        token = str(auth_tokens[0])
+        for candidate in auth_tokens:
+            candidate = str(candidate or "").strip()
+            if candidate and not is_arena_auth_token_expired(candidate):
+                token = candidate
+                break
     else:
         token = config.get("auth_token", "").strip()
         if not token:
@@ -1904,7 +1931,42 @@ def get_request_headers():
 # --- Dashboard Authentication ---
 
 
+def _prune_chat_sessions(per_key_sessions: dict) -> None:
+    """Bound in-memory chat history so a long-running server cannot grow without limit.
+
+    Oldest conversations are evicted first (dicts keep insertion order; updating an
+    existing conversation does not move it). Very long conversations keep only their
+    most recent messages: the prefix-consistency guard already falls back to aligning
+    from the end, so a trimmed history is not mistaken for a colliding conversation.
+    """
+    max_sessions = max(0, int(MAX_CHAT_SESSIONS_PER_KEY))
+    max_messages = max(1, int(MAX_MESSAGES_PER_SESSION))
+    while len(per_key_sessions) > max_sessions:
+        per_key_sessions.pop(next(iter(per_key_sessions)), None)
+    for session_data in per_key_sessions.values():
+        stored_messages = session_data.get("messages") if isinstance(session_data, dict) else None
+        if isinstance(stored_messages, list) and len(stored_messages) > max_messages:
+            del stored_messages[:-max_messages]
+
+
+def _prune_dashboard_sessions(now: float | None = None) -> None:
+    """Drop dashboard logins older than the TTL so the session store cannot grow forever."""
+    current = time.time() if now is None else float(now)
+    ttl = max(1, int(DASHBOARD_SESSION_TTL_SECONDS))
+    for session_id, session_data in list(dashboard_sessions.items()):
+        if not isinstance(session_data, dict):
+            # Legacy/test entries without a timestamp are left alone.
+            continue
+        try:
+            created = float(session_data.get("created") or 0)
+        except (TypeError, ValueError):
+            created = 0.0
+        if created and current - created > ttl:
+            dashboard_sessions.pop(session_id, None)
+
+
 async def get_current_session(request: Request):
+    _prune_dashboard_sessions()
     session_id = request.cookies.get("session_id")
     if session_id and session_id in dashboard_sessions:
         return dashboard_sessions[session_id]
@@ -2308,6 +2370,31 @@ async def periodic_refresh_task():
             continue
 
 
+AUTH_TOKEN_REFRESH_INTERVAL_SECONDS = 600.0
+AUTH_TOKEN_REFRESH_MIN_VALIDITY_SECONDS = 900
+AUTH_TOKEN_STARTUP_REFRESH_TIMEOUT_SECONDS = 90.0
+
+
+async def auth_token_refresh_task():
+    """Refresh Arena sessions before they expire, every ~10 minutes.
+
+    periodic_refresh_task only renews cf_clearance/models; without this the token pool
+    silently drains to expired sessions and requests start returning 401.
+    """
+    while True:
+        try:
+            await asyncio.sleep(AUTH_TOKEN_REFRESH_INTERVAL_SECONDS)
+            refreshed = await refresh_expiring_auth_tokens(
+                min_validity_seconds=AUTH_TOKEN_REFRESH_MIN_VALIDITY_SECONDS,
+            )
+            if refreshed:
+                debug_print(f"🔄 Proactively refreshed {len(refreshed)} Arena session(s).")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            debug_print(f"❌ Error in auth token refresh task: {e}")
+
+
 def _warn_on_default_dashboard_password(config: dict) -> None:
     """Warn when the dashboard is reachable off-host with the shipped default password."""
     password = str(config.get("password") or "")
@@ -2364,14 +2451,17 @@ async def startup_event():
         # This may download camoufox browser on first run; do not block dashboard/API startup.
         asyncio.create_task(get_initial_data())
 
-        # Best-effort: if the user-configured auth cookies are expired base64 sessions, try to refresh one so the
-        # Camoufox proxy worker can start with a valid `arena-auth-prod-v1` cookie.
+        # Best-effort: refresh every configured Arena session that is expired or about to expire, so
+        # the token pool (and the Camoufox proxy worker) starts healthy. Bounded by a time budget so
+        # a slow upstream cannot hang startup.
         try:
-            refreshed = await maybe_refresh_expired_auth_tokens()
+            refreshed_tokens = await refresh_expiring_auth_tokens(
+                timeout_seconds=AUTH_TOKEN_STARTUP_REFRESH_TIMEOUT_SECONDS,
+            )
         except Exception:
-            refreshed = None
-        if refreshed:
-            debug_print("🔄 Refreshed arena-auth-prod-v1 session (startup).")
+            refreshed_tokens = []
+        if refreshed_tokens:
+            debug_print(f"🔄 Refreshed {len(refreshed_tokens)} Arena session(s) (startup).")
 
         # 2. Do not prefetch reCAPTCHA at startup.
         # The internal Camoufox userscript-proxy mints tokens in-page for strict models, and non-strict
@@ -2379,6 +2469,7 @@ async def startup_event():
 
         # 3. Start background tasks
         asyncio.create_task(periodic_refresh_task())
+        asyncio.create_task(auth_token_refresh_task())
 
         # Mark userscript proxy as active at startup to allow immediate delegation
         # to the internal Camoufox proxy worker.
@@ -3283,6 +3374,10 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # entries at save time; lets retry detection survive prompt truncation.
         raw_last_user_fingerprint = _raw_last_user_fingerprint(messages)
         per_key_sessions = chat_sessions.setdefault(api_key["key"], {})
+        # Touch the conversation in use so FIFO eviction never drops it, then enforce bounds.
+        if conversation_id in per_key_sessions:
+            per_key_sessions[conversation_id] = per_key_sessions.pop(conversation_id)
+        _prune_chat_sessions(per_key_sessions)
         session = per_key_sessions.get(conversation_id)
         # Prefix-consistency guard: if a different thread collided into this
         # conversation_id, its stored history will not match the incoming
@@ -3702,6 +3797,16 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     payload["recaptchaV3Token"] = ""
                 debug_print("🔄 Refreshed arena-auth-prod-v1 session after 401. Retrying...")
                 return True
+            # Refreshing the failed token did not work. Other pooled sessions may be
+            # expired too, and rotation filters those out before ever trying them, so
+            # refresh them (bounded) to give rotation a healthy pool.
+            try:
+                await refresh_expiring_auth_tokens(
+                    exclude_tokens=failed_tokens,
+                    timeout_seconds=45,
+                )
+            except Exception:
+                pass
             try:
                 current_token = _get_next_healthy_auth_token(exclude_tokens=failed_tokens)
                 headers = get_request_headers_with_token(current_token, recaptcha_token)
@@ -3837,7 +3942,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         err["code"] = code
                     return f"data: {json.dumps({'error': err})}\n\ndata: [DONE]\n\n"
 
-                def _prepare_429_backoff(retry_after, attempt_num: int, label: str) -> float:
+                async def _prepare_429_backoff(retry_after, attempt_num: int, label: str) -> float:
                     nonlocal current_token, headers
                     sleep_seconds = get_rate_limit_sleep_seconds(retry_after, attempt_num)
                     debug_print(f"⏱️  {label} - Upstream rate limited. Waiting {sleep_seconds}s...")
@@ -3857,9 +3962,33 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 f"🔄 Retrying stream with next token: {current_token[:20]}..."
                             )
                         except HTTPException:
-                            debug_print(
-                                "⚠️ No alternative token available; retrying with same token after backoff."
-                            )
+                            # No healthy token left: some configured tokens may be expired
+                            # sessions that rotation filters out before ever trying them.
+                            # Refresh one of those (via its refresh_token) before backing off,
+                            # so a rate limit does not silently hold the stream for an hour.
+                            refreshed = None
+                            try:
+                                refreshed = await asyncio.wait_for(
+                                    maybe_refresh_expired_auth_tokens(
+                                        exclude_tokens=rotation_exclude
+                                    ),
+                                    timeout=45,
+                                )
+                            except Exception:
+                                refreshed = None
+                            if refreshed:
+                                current_token = refreshed
+                                headers = get_request_headers_with_token(
+                                    current_token, recaptcha_token
+                                )
+                                token_rotated = True
+                                debug_print(
+                                    "🔄 Refreshed an expired arena session; retrying stream with it..."
+                                )
+                            else:
+                                debug_print(
+                                    "⚠️ No alternative token available; retrying with same token after backoff."
+                                )
                     if isinstance(payload, dict):
                         payload["recaptchaV3Token"] = ""
                     if token_rotated and current_token and current_token != old_token:
@@ -4551,9 +4680,18 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         retry_after = response.headers.get(
                                             "Retry-After"
                                         ) or response.headers.get("retry-after")
-                                    sleep_seconds = _prepare_429_backoff(
+                                    sleep_seconds = await _prepare_429_backoff(
                                         retry_after, attempt, f"Stream attempt {attempt}"
                                     )
+                                    if (
+                                        time.monotonic() - stream_started_at + float(sleep_seconds)
+                                    ) > stream_total_timeout_seconds:
+                                        yield _sse_error(
+                                            f"Upstream rate limit (429) would exceed stream deadline ({int(sleep_seconds)}s backoff).",
+                                            "rate_limit_error",
+                                            HTTPStatus.TOO_MANY_REQUESTS,
+                                        )
+                                        return
                                     async for ka in wait_with_keepalive(sleep_seconds):
                                         yield ka
                                     continue
@@ -4998,7 +5136,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         if isinstance(proxy_headers, dict)
                                         else None
                                     )
-                                    sleep_seconds = _prepare_429_backoff(
+                                    sleep_seconds = await _prepare_429_backoff(
                                         retry_after, attempt, "Userscript proxy upstream 429"
                                     )
                                     if (

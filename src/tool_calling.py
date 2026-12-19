@@ -355,6 +355,51 @@ def _normalize_tool_call_item(item: Any, allowed_names: set[str] | None) -> dict
     }
 
 
+def _loads_lenient(s: str):
+    """json.loads tolerant to model sloppiness: literal control chars in strings
+    (astra frequently emits multi-line bash commands with raw newlines inside
+    JSON string values), trailing commas, surrounding prose/fences."""
+    candidates = [s]
+    stripped = s.strip()
+    if stripped.startswith("{"):
+        # balanced-brace substring from first { to its matching }
+        depth = 0
+        in_str = False
+        esc = False
+        for i, ch in enumerate(stripped):
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    candidates.append(stripped[: i + 1])
+                    break
+    seen = set()
+    for cand in candidates:
+        variants = [
+            cand,
+            re.sub(r",(\s*[}\]])", r"\1", cand),  # trailing commas
+        ]
+        for v in variants:
+            if v in seen:
+                continue
+            seen.add(v)
+            try:
+                return json.loads(v, strict=False)
+            except Exception:
+                continue
+    return None
+
+
 def parse_tool_calls_from_text(
     text: str,
     *,
@@ -370,9 +415,8 @@ def parse_tool_calls_from_text(
 
     if mode == "xml":
         for m in _XML_TOOL_CALL_RE.finditer(text):
-            try:
-                obj = json.loads(m.group(1))
-            except Exception:
+            obj = _loads_lenient(m.group(1))
+            if obj is None:
                 continue
             items = (
                 obj.get("tool_calls")
@@ -385,9 +429,8 @@ def parse_tool_calls_from_text(
                 spans_to_strip.append(m.span())
     else:
         for m in _JSON_FENCE_RE.finditer(text):
-            try:
-                obj = json.loads(m.group(1))
-            except Exception:
+            obj = _loads_lenient(m.group(1))
+            if obj is None:
                 continue
             if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
                 parsed = [
@@ -407,10 +450,7 @@ def parse_tool_calls_from_text(
         if not found:
             stripped = text.strip()
             if stripped.startswith("{") and stripped.endswith("}"):
-                try:
-                    obj = json.loads(stripped)
-                except Exception:
-                    obj = None
+                obj = _loads_lenient(stripped)
                 if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
                     parsed = [
                         tc

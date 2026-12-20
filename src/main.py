@@ -667,7 +667,7 @@ def _text_to_simple_pdf(text: str) -> bytes | None:
         lines.extend(textwrap.wrap(raw_line, 95) or [""])
     pages = [lines[i : i + 55] for i in range(0, len(lines), 55)] or [[""]]
     objs: list[bytes] = []
-    kids = " ".join(f"{3 + i * 2} 0 R" for i in range(len(pages)))
+    kids = " ".join(f"{3 + i * 3} 0 R" for i in range(len(pages)))
     objs.append(b"<< /Type /Catalog /Pages 2 0 R >>")
     objs.append(f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode())
     for page_lines in pages:

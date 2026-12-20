@@ -126,6 +126,7 @@ class ArenaStreamCollector:
         self.citations: list[dict] = []
         self.finish_reason: str | None = None
         self.unhandled_preview: list[str] = []
+        self.raw_tail: list[str] = []
         self.errors: list[Any] = []
         self.lines_seen = 0
         self.text_chunks = 0
@@ -142,6 +143,10 @@ class ArenaStreamCollector:
         line = normalize_line(raw_line)
         if not line:
             return []
+        # Bounded raw tail for diagnosing empty/odd upstream completions.
+        self.raw_tail.append(line[:300])
+        if len(self.raw_tail) > 40:
+            del self.raw_tail[:-40]
 
         if line.startswith("ag:"):
             try:

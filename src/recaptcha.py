@@ -15,6 +15,8 @@ accessed via _m() late-import of main so test patches remain effective.
 
 import asyncio
 import contextlib
+import contextvars
+import hashlib
 import os
 import re
 import shutil
@@ -463,49 +465,23 @@ def find_chrome_executable() -> str | None:
 
 async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
     try:
-        from playwright.async_api import async_playwright  # type: ignore
+        from playwright.async_api import async_playwright  # type: ignore  # noqa: F401
     except Exception:
         return None
 
-    chrome_path = find_chrome_executable()
-    if not chrome_path:
+    if not find_chrome_executable():
         return None
 
-    profile_dir = Path(_m().CONFIG_FILE).with_name("chrome_grecaptcha")
-
-    cf_clearance = str(config.get("cf_clearance") or "").strip()
-    cf_bm = str(config.get("cf_bm") or "").strip()
-    cfuvid = str(config.get("cfuvid") or "").strip()
-    provisional_user_id = str(config.get("provisional_user_id") or "").strip()
     user_agent = _m().normalize_user_agent_value(config.get("user_agent"))
     recaptcha_sitekey, recaptcha_action = get_recaptcha_settings(config)
 
-    cookies = []
-    # When using domain, do NOT include path - they're mutually exclusive in Playwright
-    if cf_clearance:
-        cookies.append({"name": "cf_clearance", "value": cf_clearance, "domain": ".arena.ai"})
-    if cf_bm:
-        cookies.append({"name": "__cf_bm", "value": cf_bm, "domain": ".arena.ai"})
-    if cfuvid:
-        cookies.append({"name": "_cfuvid", "value": cfuvid, "domain": ".arena.ai"})
-    if provisional_user_id:
-        cookies.append(
-            {"name": "provisional_user_id", "value": provisional_user_id, "domain": ".arena.ai"}
-        )
-    async with async_playwright() as p:
-        context = await p.chromium.launch_persistent_context(
-            user_data_dir=str(profile_dir),
-            executable_path=chrome_path,
-            headless=False,  # Headful for better reCAPTCHA score/warmup
-            user_agent=user_agent or None,
-            **(await _m().browser_proxy_kwargs(config)),
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-first-run",
-                "--no-default-browser-check",
-            ],
-        )
-        try:
+    # Mirror the arena session the upstream request runs in (auth cookie,
+    # cf cookies, _GRECAPTCHA) instead of minting from a bare profile.
+    cookies = await _mint_browser_cookies(config)
+    try:
+        # One long-lived hidden Chrome: the tab is reused across mints, so no
+        # new window is ever created (see src/chrome_pool.py).
+        async with _m().chrome_pool.page("mint") as (page, context):
             # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.
             with contextlib.suppress(Exception):
                 await context.add_init_script(
@@ -524,19 +500,25 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                     except Exception:
                         existing_names = set()
 
+                    # One holder: Chrome stores the auth cookie as
+                    # `arena-auth-prod-v1` + `.N` chunks (a single cookie value is
+                    # capped at 4096 bytes). Collect every auth spec, drop the
+                    # stale copies already in the profile, then write them back -
+                    # otherwise the mint page keeps an OLD session and Arena
+                    # answers 403 recaptcha validation failed.
+                    auth_cookie_specs: list[dict] = []
                     cookies_to_add: list[dict] = []
                     for c in cookies:
                         name = str(c.get("name") or "")
                         if not name:
                             continue
-                        # Always ensure the auth cookie matches the selected upstream token.
-                        if name == "arena-auth-prod-v1":
-                            cookies_to_add.append(c)
+                        if name.startswith("arena-auth-prod-v1"):
+                            auth_cookie_specs.append(c)
                             continue
 
-                        # Do NOT overwrite/inject Cloudflare or reCAPTCHA cookies in the persistent profile.
+                        # Do NOT overwrite/inject Cloudflare cookies in the persistent profile.
                         # The profile manages these itself; injecting stale ones from config causes 403s.
-                        if name in ("cf_clearance", "__cf_bm", "_GRECAPTCHA"):
+                        if name in ("cf_clearance", "__cf_bm"):
                             continue
 
                         # Avoid overwriting existing Cloudflare/session cookies in the persistent profile.
@@ -544,12 +526,56 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                             continue
                         cookies_to_add.append(c)
 
+                    for c in existing or []:
+                        name = str(c.get("name") or "")
+                        if name.startswith("arena-auth-prod-v1"):
+                            with contextlib.suppress(Exception):
+                                await context.clear_cookies(name=name, domain=c.get("domain"))
+                    cookies_to_add.extend(auth_cookie_specs)
+
                     if cookies_to_add:
                         await context.add_cookies(cookies_to_add)
+
+                    # Verify what the browser actually holds (fingerprint only).
+                    try:
+                        expected_token = ""
+                        for c in auth_cookie_specs:
+                            expected_token += str(c.get("value") or "")
+                        jar = await _m()._get_arena_context_cookies(context)
+                        groups: dict[str, dict] = {}
+                        for c in jar:
+                            cname = str(c.get("name") or "")
+                            if not cname.startswith("arena-auth-prod-v1"):
+                                continue
+                            dom = str(c.get("domain") or "")
+                            if "arena.ai" not in dom:
+                                continue
+                            group = groups.setdefault(dom, {"base": "", "chunks": {}})
+                            if cname == "arena-auth-prod-v1":
+                                group["base"] = str(c.get("value") or "")
+                            else:
+                                suffix = cname.rsplit(".", 1)[-1]
+                                if suffix.isdigit():
+                                    group["chunks"][int(suffix)] = str(c.get("value") or "")
+                        actual_token = ""
+                        for group in groups.values():
+                            joined = group["base"] + "".join(
+                                group["chunks"][k] for k in sorted(group["chunks"]))
+                            if len(joined) > len(actual_token):
+                                actual_token = joined
+
+                        def _fp(value: str) -> str:
+                            return hashlib.sha256(value.encode()).hexdigest()[:12] if value else "-"
+
+                        _m().debug_print(
+                            f"🔐 Chrome pool session fp={_fp(actual_token)} "
+                            f"(expected {_fp(expected_token)})"
+                        )
+                    except Exception:
+                        pass
                 except Exception:
                     pass
 
-            page = await context.new_page()
             await _m()._maybe_apply_camoufox_window_mode(
                 page,
                 config,
@@ -557,80 +583,193 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                 marker="LMArenaBridge Chrome Fetch",
                 headless=False,
             )
-            await page.goto(
-                "https://arena.ai/?mode=direct", wait_until="domcontentloaded", timeout=120000
-            )
-
-            # Best-effort: if we land on a Cloudflare challenge page, try clicking Turnstile.
-            try:
-                for _ in range(5):
-                    title = await page.title()
-                    if "Just a moment" not in title:
-                        break
-                    await _m().click_turnstile(page)
-                    await asyncio.sleep(2)
-            except Exception:
-                pass
-
-            # Light warm-up (often improves reCAPTCHA v3 score vs firing immediately).
-            try:
-                await page.mouse.move(100, 100)
-                await page.mouse.wheel(0, 200)
-                await asyncio.sleep(1)
-                await page.mouse.move(200, 300)
-                await page.mouse.wheel(0, 300)
-                await asyncio.sleep(3)  # Increased "Human" pause
-            except Exception:
-                pass
-
-            # Persist updated cookies/UA from this real browser context (often refreshes arena-auth-prod-v1).
-            try:
-                fresh_cookies = await _m()._get_arena_context_cookies(
-                    context, page_url=str(getattr(page, "url", "") or "")
-                )
+            # One retry on the same tab: a reCAPTCHA timeout is usually a slow or
+            # half-loaded page, not a dead browser, so reload instead of letting
+            # the pool relaunch Chrome.
+            for attempt in range(2):
                 try:
-                    ua_now = await page.evaluate("() => navigator.userAgent")
-                except Exception:
-                    ua_now = user_agent
-                _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now)
-                # Apply to the current on-disk config: `config` was loaded before browser I/O and
-                # may predate dashboard edits (credentials, proxy) made while we awaited.
-                disk_cfg = _m().get_config()
-                if _m()._upsert_browser_session_into_config(
-                    disk_cfg, fresh_cookies, user_agent=ua_now
-                ):
-                    _m().save_config(disk_cfg)
-            except Exception:
-                pass
+                    await page.goto(
+                        "https://arena.ai/?mode=direct",
+                        wait_until="domcontentloaded",
+                        timeout=120000,
+                    )
 
-            await page.wait_for_function(
-                "window.grecaptcha && ("
-                "(window.grecaptcha.enterprise && typeof window.grecaptcha.enterprise.execute === 'function') || "
-                "typeof window.grecaptcha.execute === 'function'"
-                ")",
-                timeout=60000,
-            )
+                    # Best-effort: if we land on a Cloudflare challenge page, try clicking Turnstile.
+                    try:
+                        for _ in range(5):
+                            title = await page.title()
+                            if "Just a moment" not in title:
+                                break
+                            await _m().click_turnstile(page)
+                            await asyncio.sleep(2)
+                    except Exception:
+                        pass
 
-            token = await page.evaluate(
-                """({sitekey, action}) => new Promise((resolve, reject) => {
-                  const g = (window.grecaptcha?.enterprise && typeof window.grecaptcha.enterprise.execute === 'function')
-                    ? window.grecaptcha.enterprise
-                    : window.grecaptcha;
-                  if (!g || typeof g.execute !== 'function') return reject('NO_GRECAPTCHA');
-                  try {
-                    g.execute(sitekey, { action }).then(resolve).catch((err) => reject(String(err)));
-                  } catch (e) { reject(String(e)); }
-                })""",
-                {"sitekey": recaptcha_sitekey, "action": recaptcha_action},
-            )
-            if isinstance(token, str) and token:
-                return token
+                    # Light warm-up (often improves reCAPTCHA v3 score vs firing immediately).
+                    try:
+                        await page.mouse.move(100, 100)
+                        await page.mouse.wheel(0, 200)
+                        await asyncio.sleep(1)
+                        await page.mouse.move(200, 300)
+                        await page.mouse.wheel(0, 300)
+                        await asyncio.sleep(3)  # Increased "Human" pause
+                    except Exception:
+                        pass
+
+                    # Persist updated cookies/UA from this real browser context (often refreshes arena-auth-prod-v1).
+                    try:
+                        fresh_cookies = await _m()._get_arena_context_cookies(
+                            context, page_url=str(getattr(page, "url", "") or "")
+                        )
+                        try:
+                            ua_now = await page.evaluate("() => navigator.userAgent")
+                        except Exception:
+                            ua_now = user_agent
+                        _m()._upsert_browser_session_into_config(
+                            config, fresh_cookies, user_agent=ua_now
+                        )
+                        # Apply to the current on-disk config: `config` was loaded before browser I/O and
+                        # may predate dashboard edits (credentials, proxy) made while we awaited.
+                        disk_cfg = _m().get_config()
+                        if _m()._upsert_browser_session_into_config(
+                            disk_cfg, fresh_cookies, user_agent=ua_now
+                        ):
+                            _m().save_config(disk_cfg)
+                    except Exception:
+                        pass
+
+                    await page.wait_for_function(
+                        "window.grecaptcha && ("
+                        "(window.grecaptcha.enterprise && typeof window.grecaptcha.enterprise.execute === 'function') || "
+                        "typeof window.grecaptcha.execute === 'function'"
+                        ")",
+                        timeout=60000,
+                    )
+
+                    token = await page.evaluate(
+                        """({sitekey, action}) => new Promise((resolve, reject) => {
+                          const g = (window.grecaptcha?.enterprise && typeof window.grecaptcha.enterprise.execute === 'function')
+                            ? window.grecaptcha.enterprise
+                            : window.grecaptcha;
+                          if (!g || typeof g.execute !== 'function') return reject('NO_GRECAPTCHA');
+                          try {
+                            g.execute(sitekey, { action }).then(resolve).catch((err) => reject(String(err)));
+                          } catch (e) { reject(String(e)); }
+                        })""",
+                        {"sitekey": recaptcha_sitekey, "action": recaptcha_action},
+                    )
+                    if isinstance(token, str) and token:
+                        return token
+                    return None
+                except Exception as e:
+                    is_timeout = "Timeout" in type(e).__name__ or "Timeout" in str(e)
+                    try:
+                        page_closed = bool(page.is_closed())
+                    except Exception:
+                        page_closed = True
+                    _m().debug_print(
+                        f"⚠️ Chrome reCAPTCHA attempt {attempt + 1}/2 failed: "
+                        f"{type(e).__name__}: {e}"
+                    )
+                    if attempt > 0:
+                        raise
+                    if page_closed:
+                        # Tab died: recreate it in the same context (no browser restart
+                        # unless CDP is really dead - recover_page invalidates then).
+                        page = await _m().chrome_pool.recover_page("mint")
+                        continue
+                    if is_timeout:
+                        with contextlib.suppress(Exception):
+                            await page.reload(wait_until="domcontentloaded", timeout=60000)
+                        continue
+                    raise
             return None
-        except Exception as e:
-            _m().debug_print(f"⚠️ Chrome reCAPTCHA retrieval failed: {e}")
-            return None
-        finally:
-            await context.close()
+    except Exception as e:
+        _m().debug_print(f"⚠️ Chrome reCAPTCHA retrieval failed: {e}")
+        return None
+
+
+_REQUEST_SESSION_TOKEN: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "lm_recaptcha_request_session", default=""
+)
+# token -> fingerprint of the arena session it was minted in (bounded).
+_TOKEN_SESSION_FP: deque[tuple[str, str]] = deque(maxlen=64)
+_LAST_MINT_SESSION_TOKEN = ""
+
+
+def bind_recaptcha_session_token(token: str) -> None:
+    """Pin the arena session of the current request for mint/send correlation."""
+    _REQUEST_SESSION_TOKEN.set(str(token or ""))
+
+
+def session_fingerprint(token: str) -> str:
+    """Short sha256 prefix used to correlate log lines without exposing tokens."""
+    return hashlib.sha256(str(token or "").encode()).hexdigest()[:12]
+
+
+def _remember_token_session(token: str, session_token: str) -> None:
+    token = str(token or "").strip()
+    if token:
+        _TOKEN_SESSION_FP.append((token, session_fingerprint(session_token)))
+
+
+def token_session_fingerprint(token: str) -> str:
+    """Fingerprint of the arena session a reCAPTCHA token was minted in, if known."""
+    token = str(token or "").strip()
+    if not token:
+        return ""
+    for known_token, fp in reversed(_TOKEN_SESSION_FP):
+        if known_token == token:
+            return fp
+    return ""
+
+
+def _mint_session_auth_token(config: dict) -> str:
+    """The arena-auth session the upstream request will use, for the mint browser.
+
+    The request handler pins its session with ``bind_recaptcha_session_token``
+    before minting, so the token is minted in exactly the session that will
+    send it - even if the shared token pool is refreshed or rotated meanwhile.
+    """
+    token = _REQUEST_SESSION_TOKEN.get().strip()
+    if not token:
+        try:
+            token = str(_m().EPHEMERAL_ARENA_AUTH_TOKEN or "").strip()
+        except Exception:
+            token = ""
+    if not token:
+        tokens = config.get("auth_tokens")
+        if isinstance(tokens, list):
+            for candidate in tokens:
+                candidate = str(candidate or "").strip()
+                if candidate:
+                    token = candidate
+                    break
+    if not token:
+        store = config.get("browser_cookies")
+        if isinstance(store, dict):
+            token = str(store.get("arena-auth-prod-v1") or "").strip()
+    if token:
+        # Correlate with 'Persisting refreshed session <fp>' in the log: the mint
+        # must use the same session the upstream request sends.
+        global _LAST_MINT_SESSION_TOKEN
+        _LAST_MINT_SESSION_TOKEN = token
+        _m().debug_print(f"🔐 reCAPTCHA mint session fp={session_fingerprint(token)}")
+    return token
+
+
+async def _mint_browser_cookies(config: dict) -> list[dict]:
+    """Cookie specs mirroring the browser session the upstream request runs in.
+
+    Minting in a bare anonymous context produced tokens Arena rejected with
+    ``403 recaptcha validation failed``: the token must come from the same
+    arena session (auth cookie, cf cookies, ``_GRECAPTCHA``) as the request.
+    """
+    from .transport import _build_desired_arena_cookies  # local import: avoid a cycle
+
+    return _build_desired_arena_cookies(
+        config, _mint_session_auth_token(config), include_grecaptcha=True
+    )
 
 
 async def get_recaptcha_v3_token() -> str | None:
@@ -642,16 +781,38 @@ async def get_recaptcha_v3_token() -> str | None:
     _m().debug_print("🔐 Starting reCAPTCHA v3 token retrieval (Side-Channel Mode)...")
 
     config = _m().get_config()
-    cf_clearance = config.get("cf_clearance", "")
     recaptcha_sitekey, recaptcha_action = get_recaptcha_settings(config)
     _m().debug_print(f"  🔑 Using sitekey: {recaptcha_sitekey[:20]}..., action: {recaptcha_action}")
 
     try:
+        # Prefer minting in the real Chrome pool: it is the only browser whose
+        # fingerprint matches the upstream session, and Arena rejects tokens
+        # minted in the Camoufox proxy browser with ``403 recaptcha validation
+        # failed`` (Google scores a Firefox automation browser far lower).
         chrome_token = await _m().get_recaptcha_v3_token_with_chrome(config)
         if chrome_token:
             _m().RECAPTCHA_TOKEN = chrome_token
             _m().RECAPTCHA_EXPIRY = datetime.now(timezone.utc) + timedelta(seconds=110)
+            _m().debug_print(
+                f"✅ Token captured in Chrome pool ({len(chrome_token)} chars)"
+            )
             return chrome_token
+
+        # Fallback: mint inside the long-lived proxy browser (same arena session).
+        proxy_mint_token = ""
+        try:
+            proxy_mint_token = await _m().mint_recaptcha_via_proxy_browser(
+                timeout_seconds=30.0
+            ) or ""
+        except Exception as e:
+            _m().debug_print(f"  ⚠️ Proxy-browser mint failed: {e}")
+        if proxy_mint_token:
+            _m().RECAPTCHA_TOKEN = proxy_mint_token
+            _m().RECAPTCHA_EXPIRY = datetime.now(timezone.utc) + timedelta(seconds=110)
+            _m().debug_print(
+                f"✅ Token captured in proxy browser session ({len(proxy_mint_token)} chars)"
+            )
+            return proxy_mint_token
 
         # Use main world (main_world_eval=True) to access wrappedJSObject properly.
         # This bypasses Firefox's Xray wrapper for cross-origin reCAPTCHA objects.
@@ -660,18 +821,13 @@ async def get_recaptcha_v3_token() -> str | None:
                 headless=True, main_world_eval=True, **(await _m().browser_proxy_kwargs(config))
             )
         ) as browser:
-            context = await browser.new_context()
-            if cf_clearance:
-                await context.add_cookies(
-                    [
-                        {
-                            "name": "cf_clearance",
-                            "value": cf_clearance,
-                            "domain": ".arena.ai",
-                            "path": "/",
-                        }
-                    ]
-                )
+            context = await browser.new_context(
+                user_agent=_m().normalize_user_agent_value(config.get("user_agent")) or None
+            )
+            mint_cookies = await _mint_browser_cookies(config)
+            if mint_cookies:
+                with contextlib.suppress(Exception):
+                    await context.add_cookies(mint_cookies)
 
             page = await context.new_page()
 
@@ -842,6 +998,7 @@ async def get_recaptcha_v3_token() -> str | None:
 
 
 _REFRESH_LOCK = asyncio.Lock()
+_REFRESH_LOCK_WAIT_SECONDS = 15.0
 
 # Failure backoff: a failed mint must not be retried by the next queued request
 # immediately (each retry launches a full Camoufox/Chrome browser).
@@ -851,6 +1008,10 @@ _RECAPTCHA_FAILURE_BACKOFF_MAX_SECONDS = 300.0
 # ask for force_new after an upstream rejection, and minting again just because
 # several of them queued on the lock is what caused the launch storm.
 _RECAPTCHA_FRESH_TOKEN_REUSE_SECONDS = 20.0
+
+# Hard deadline for one mint (browser launch + page + grecaptcha). Overridable
+# with the `recaptcha_mint_timeout_seconds` config key.
+RECAPTCHA_MINT_TIMEOUT_SECONDS = 45.0
 
 _recaptcha_consecutive_failures = 0
 _recaptcha_retry_not_before = 0.0  # time.monotonic()
@@ -891,8 +1052,17 @@ async def refresh_recaptcha_token(force_new: bool = False):
         cached = claim_cached_recaptcha_token()
         if cached:
             return cached
-    async with _REFRESH_LOCK:
+    # Bounded wait: under heavy traffic many requests queue on the lock while
+    # one mint runs; never block a caller for minutes.
+    try:
+        await asyncio.wait_for(_REFRESH_LOCK.acquire(), timeout=_REFRESH_LOCK_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        _m().debug_print("⏳ reCAPTCHA refresh lock busy; skipping this mint.")
+        return None
+    try:
         return await _refresh_recaptcha_token_locked(force_new=force_new)
+    finally:
+        _REFRESH_LOCK.release()
 
 
 async def _refresh_recaptcha_token_locked(force_new: bool = False):
@@ -933,15 +1103,33 @@ async def _refresh_recaptcha_token_locked(force_new: bool = False):
 
     _m().debug_print("🔄 Recaptcha token expired or missing. Refreshing...")
     try:
-        new_token = await asyncio.wait_for(get_recaptcha_v3_token(), timeout=180)
+        # Hard deadline: a mint is Camoufox/Chrome launch + page + grecaptcha and can
+        # otherwise hang for minutes while the client waits on keep-alives.
+        mint_timeout = RECAPTCHA_MINT_TIMEOUT_SECONDS
+        try:
+            mint_timeout = float(
+                _m().get_config().get("recaptcha_mint_timeout_seconds", mint_timeout)
+            )
+        except Exception:
+            pass
+        mint_timeout = max(10.0, min(mint_timeout, 120.0))
+        new_token = await asyncio.wait_for(get_recaptcha_v3_token(), timeout=mint_timeout)
+    except asyncio.TimeoutError:
+        _m().debug_print(
+            f"❌ Recaptcha mint timed out after {mint_timeout:.0f}s; giving up on this mint."
+        )
+        new_token = None
     except Exception as e:
-        _m().debug_print(f"❌ Recaptcha mint timed out/failed: {type(e).__name__}: {e}")
+        _m().debug_print(f"❌ Recaptcha mint failed: {type(e).__name__}: {e}")
         new_token = None
     if new_token:
         _recaptcha_consecutive_failures = 0
         _recaptcha_retry_not_before = 0.0
         _recaptcha_minted_at = time.monotonic()
         _claimed_recaptcha_tokens.append(str(new_token))
+        _remember_token_session(
+            str(new_token), _REQUEST_SESSION_TOKEN.get() or _LAST_MINT_SESSION_TOKEN
+        )
         _m().RECAPTCHA_TOKEN = new_token
         # reCAPTCHA v3 tokens typically last 120 seconds (2 minutes)
         _m().RECAPTCHA_EXPIRY = current_time + timedelta(seconds=120)

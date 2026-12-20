@@ -41,6 +41,7 @@ from .auth import (
     ARENA_AUTH_COOKIE_CHUNK_SIZE,
     ARENA_AUTH_REFRESH_LOCK,
     _capture_ephemeral_arena_auth_token_from_cookies,
+    _close_cloudscraper_session,
     _combine_split_arena_auth_cookies,
     _decode_arena_auth_session_token,
     _decode_jwt_payload,
@@ -87,10 +88,13 @@ from .browser_utils import (
     _maybe_apply_camoufox_window_mode,
     _normalize_camoufox_window_mode,
     _windows_apply_window_mode_by_title_substring,
+    chrome_window_launch_args,
     click_turnstile,
+    hide_chrome_window_if_needed,
     is_execution_context_destroyed_error,
     safe_page_evaluate,
 )
+from .chrome_pool import chrome_pool
 from .config import get_models, save_models
 from .recaptcha import (
     _camoufox_proxy_signup_anonymous_user,
@@ -105,8 +109,12 @@ from .recaptcha import (
     get_recaptcha_v3_token,
     get_recaptcha_v3_token_with_chrome,
     refresh_recaptcha_token,
+    bind_recaptcha_session_token,
+    session_fingerprint,
+    token_session_fingerprint,
 )
 from .retry_budget import StreamRetryBudget
+from .rate_limiter import account_key_for_token, arena_rate_limiter
 from .stream_parse import (
     ArenaStreamCollector,
     StreamEvent,
@@ -147,6 +155,7 @@ from .transport import (
     fetch_lmarena_stream_via_chrome,
     fetch_lmarena_stream_via_userscript_proxy,
     fetch_via_proxy_queue,
+    mint_recaptcha_via_proxy_browser,
     push_proxy_chunk,
     wait_userscript_proxy_recovery,
 )
@@ -227,13 +236,28 @@ def _cloudscraper_request(
     headers: dict,
     proxies,
 ):
-    """Perform one LMArena request through cloudscraper (runs in a worker thread)."""
+    """Perform one LMArena request through cloudscraper (runs in a worker thread).
+
+    The scraper owns a requests Session (and its connection pool). Always close it:
+    otherwise every call leaves its socket open forever, which shows up as a growing
+    pile of CLOSED fds in the long-running bridge. The body is buffered first so the
+    returned response is still usable afterwards (``.content``/``.text``/``.json()``).
+    """
     scraper = cloudscraper.create_scraper()
-    if proxies and hasattr(scraper, "proxies"):
-        scraper.proxies.update(proxies)
-    if http_method == "PUT":
-        return scraper.put(url, json=payload, headers=headers, timeout=120)
-    return scraper.post(url, json=payload, headers=headers, timeout=120)
+    try:
+        if proxies and hasattr(scraper, "proxies"):
+            scraper.proxies.update(proxies)
+        if http_method == "PUT":
+            response = scraper.put(url, json=payload, headers=headers, timeout=120)
+        else:
+            response = scraper.post(url, json=payload, headers=headers, timeout=120)
+        # requests has already buffered the body; touching .content makes that
+        # explicit and keeps the response usable after the session closes below.
+        if isinstance(response, requests.Response):
+            _ = response.content
+        return response
+    finally:
+        _close_cloudscraper_session(scraper)
 
 
 async def _post_stream_stop(
@@ -670,7 +694,7 @@ def _text_to_simple_pdf(text: str) -> bytes | None:
         lines.extend(textwrap.wrap(raw_line, 95) or [""])
     pages = [lines[i : i + 55] for i in range(0, len(lines), 55)] or [[""]]
     objs: list[bytes] = []
-    kids = " ".join(f"{3 + i * 3} 0 R" for i in range(len(pages)))
+    kids = " ".join(f"{3 + i * 2} 0 R" for i in range(len(pages)))
     objs.append(b"<< /Type /Catalog /Pages 2 0 R >>")
     objs.append(f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode())
     for page_lines in pages:
@@ -1510,7 +1534,11 @@ async def lifespan(app: FastAPI):
         await startup_event()
     except Exception as e:
         debug_print(f"❌ Error during startup: {e}")
-    yield
+    try:
+        yield
+    finally:
+        with suppress(Exception):
+            await chrome_pool.close()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -1709,17 +1737,56 @@ def _get_next_healthy_auth_token(
 _DEFAULT_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS = 120.0
 _DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 180.0
 
+# Upstream lines that carry model output. Metadata-only trickle (``a1:``
+# session info, ``: keep-alive`` SSE comments, blanks) must never look like
+# progress, otherwise a stalled upstream can keep a request alive forever.
+_STREAM_CONTENT_PREFIXES = ("a0:", "ag:", "a2:", "ak:", "ac:", "a3:", "ad:")
+
 
 class _StreamWatchdogTimeout(TimeoutError):
     """Upstream opened the stream but produced no line within the budget."""
 
 
-def _stream_watchdog_timeout(env_name: str, default: float) -> float:
+def _is_stream_content_line(value: object) -> bool:
+    """True when an upstream line is real model output, not a keep-alive."""
+    if not isinstance(value, str):
+        return False
+    line = value.strip()
+    if not line or line.startswith(":"):
+        return False
+    if line.startswith("{"):
+        # OpenAI-style JSON chunk.
+        return True
+    for prefix in _STREAM_CONTENT_PREFIXES:
+        if not line.startswith(prefix):
+            continue
+        payload = line[len(prefix):].strip()
+        if not payload:
+            return False
+        if prefix in ("a0:", "ag:"):
+            try:
+                return bool(json.loads(payload))
+            except Exception:
+                # Malformed but non-empty: still a sign of an upstream alive.
+                return True
+        return True
+    return False
+
+
+def _stream_watchdog_timeout(
+    env_name: str, default: float, config_key: str = ""
+) -> float:
+    raw: object = os.environ.get(env_name)
+    if (raw is None or str(raw).strip() == "") and config_key:
+        try:
+            raw = get_config().get(config_key)
+        except Exception:
+            raw = None
     try:
-        v = float(os.environ.get(env_name) or "")
+        v = float(raw or "")
     except Exception:
         return default
-    # Non-positive / non-finite env values fall back to the default; finite
+    # Non-positive / non-finite values fall back to the default; finite
     # values are clamped to [5, 600] so a typo can neither trip instantly
     # nor effectively disable the watchdog.
     if v != v or v in (float("inf"), float("-inf")) or v <= 0:
@@ -1733,6 +1800,7 @@ async def _aiter_with_stream_watchdog(
     first_token_timeout: float,
     idle_timeout: float,
     tick: float = 1.0,
+    overall_deadline: float | None = None,
 ):
     """Yield upstream lines, ``None`` keep-alive ticks, or time out.
 
@@ -1742,6 +1810,12 @@ async def _aiter_with_stream_watchdog(
     cancelled and abandoned -- safe because this attempt never reuses it
     (the surrounding ``async with stream_context`` closes the response).
     ``None`` ticks preserve the old aiter_with_keepalive semantics.
+
+    ``overall_deadline`` (monotonic) is the request-wide deadline for the
+    wait *before any content*: once real model output has arrived, only the
+    idle timeout applies, so a legitimately long answer is never cut. It
+    keeps a retry loop from overshooting its total budget by a whole
+    attempt while the upstream trickles metadata.
     """
     queue: asyncio.Queue = asyncio.Queue(maxsize=32)
 
@@ -1757,11 +1831,22 @@ async def _aiter_with_stream_watchdog(
 
     producer = asyncio.create_task(_produce())
     saw_content = False
-    last_keepalive = time.monotonic()
+    last_activity = time.monotonic()
+    last_keepalive = last_activity
     try:
         while True:
             limit = idle_timeout if saw_content else first_token_timeout
-            deadline = time.monotonic() + float(limit)
+            # The deadline is anchored to the last *content-bearing* line, so
+            # keep-alive/metadata trickle cannot mask a stalled upstream.
+            deadline = last_activity + float(limit)
+            reason = "idle timeout" if saw_content else "first-token timeout"
+            if (
+                overall_deadline is not None
+                and not saw_content
+                and float(overall_deadline) < deadline
+            ):
+                deadline = float(overall_deadline)
+                reason = "stream deadline"
             item: tuple[str, Any]
             while True:
                 remaining = deadline - time.monotonic()
@@ -1774,8 +1859,7 @@ async def _aiter_with_stream_watchdog(
                     raise _StreamWatchdogTimeout(
                         "stream watchdog timeout: no upstream content for "
                         f"{float(limit):.0f}s "
-                        f"({'first-token' if not saw_content else 'idle'} timeout, "
-                        f"transport line pending)"
+                        f"({reason}, transport line pending)"
                     )
                 try:
                     # Poll fast internally; emit client keep-alive only every ~15s
@@ -1795,11 +1879,9 @@ async def _aiter_with_stream_watchdog(
                 break
             if kind == "error":
                 raise value
-            # Only content-bearing lines reset the idle deadline: metadata-only
-            # trickle (ad:/a2:/a3: lines, blanks) must not mask a stall.
-            if isinstance(value, str) and value.strip():
-                if value.startswith("a0:") or not re.match(r"a\d+:", value):
-                    saw_content = True
+            if _is_stream_content_line(value):
+                saw_content = True
+                last_activity = time.monotonic()
             yield value
     finally:
         if not producer.done():
@@ -1821,6 +1903,37 @@ SUPABASE_ANON_KEY: str | None = None
 RECAPTCHA_TOKEN: str | None = None
 # Initialize expiry far in the past to force a refresh on startup
 RECAPTCHA_EXPIRY: datetime = datetime.now(timezone.utc) - timedelta(days=365)
+
+# Serializes Arena session mutations with upstream sends. A reCAPTCHA token is
+# bound to the Arena session it was minted in, so the session must not rotate
+# between mint and send. Held by the send guard and by the background refresher.
+ARENA_SESSION_LOCK: asyncio.Lock = asyncio.Lock()
+
+
+class SessionSendGuard:
+    """Keep the Arena session stable while an upstream request is dispatched.
+
+    Holds ``ARENA_SESSION_LOCK`` across ``before_enter`` (fingerprint check and,
+    when needed, re-minting) and the transport's ``__aenter__``, then releases
+    as soon as the request is in flight. ``__aexit__`` only delegates, so the
+    response body is consumed without holding the lock.
+    """
+
+    def __init__(self, cm, *, before_enter=None):
+        self._cm = cm
+        self._before_enter = before_enter
+
+    async def __aenter__(self):
+        await ARENA_SESSION_LOCK.acquire()
+        try:
+            if self._before_enter is not None:
+                await self._before_enter()
+            return await self._cm.__aenter__()
+        finally:
+            ARENA_SESSION_LOCK.release()
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return await self._cm.__aexit__(exc_type, exc, tb)
 # --------------------------------------
 
 # --- Helper Functions ---
@@ -2387,9 +2500,12 @@ async def auth_token_refresh_task():
     while True:
         try:
             await asyncio.sleep(AUTH_TOKEN_REFRESH_INTERVAL_SECONDS)
-            refreshed = await refresh_expiring_auth_tokens(
-                min_validity_seconds=AUTH_TOKEN_REFRESH_MIN_VALIDITY_SECONDS,
-            )
+            # Never rotate a session while a request is being minted/sent: the
+            # reCAPTCHA token is bound to the session.
+            async with ARENA_SESSION_LOCK:
+                refreshed = await refresh_expiring_auth_tokens(
+                    min_validity_seconds=AUTH_TOKEN_REFRESH_MIN_VALIDITY_SECONDS,
+                )
             if refreshed:
                 debug_print(f"🔄 Proactively refreshed {len(refreshed)} Arena session(s).")
         except asyncio.CancelledError:
@@ -2455,16 +2571,22 @@ async def startup_event():
         asyncio.create_task(get_initial_data())
 
         # Best-effort: refresh every configured Arena session that is expired or about to expire, so
-        # the token pool (and the Camoufox proxy worker) starts healthy. Bounded by a time budget so
-        # a slow upstream cannot hang startup.
-        try:
-            refreshed_tokens = await refresh_expiring_auth_tokens(
-                timeout_seconds=AUTH_TOKEN_STARTUP_REFRESH_TIMEOUT_SECONDS,
-            )
-        except Exception:
-            refreshed_tokens = []
-        if refreshed_tokens:
-            debug_print(f"🔄 Refreshed {len(refreshed_tokens)} Arena session(s) (startup).")
+        # the token pool (and the Camoufox proxy worker) starts healthy. Runs in the BACKGROUND:
+        # uvicorn only binds the port after this lifespan startup returns, so awaiting Arena
+        # round-trips here turns every restart into a multi-second connection-refused window.
+        # get_initial_data() (above) also refreshes tokens, and per-request 401 handling covers
+        # anything still stale in the meantime.
+        async def _startup_token_refresh():
+            try:
+                refreshed_tokens = await refresh_expiring_auth_tokens(
+                    timeout_seconds=AUTH_TOKEN_STARTUP_REFRESH_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                refreshed_tokens = []
+            if refreshed_tokens:
+                debug_print(f"🔄 Refreshed {len(refreshed_tokens)} Arena session(s) (startup).")
+
+        asyncio.create_task(_startup_token_refresh())
 
         # 2. Do not prefetch reCAPTCHA at startup.
         # The internal Camoufox userscript-proxy mints tokens in-page for strict models, and non-strict
@@ -3560,6 +3682,16 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         api_key_str = api_key["key"]
 
         # --- NEW: Get reCAPTCHA v3 Token for Payload ---
+        # Keep the session the mint and the upstream request use identical:
+        # refresh expiring sessions BEFORE minting. Otherwise a rotation lands
+        # between mint and send (Arena tokens live ~20 min and the proactive
+        # refresher fires at 15 min left), and Arena answers 403 recaptcha
+        # validation failed for a token minted on the previous session.
+        try:
+            async with ARENA_SESSION_LOCK:
+                await refresh_expiring_auth_tokens(min_validity_seconds=900, timeout_seconds=60)
+        except Exception:
+            pass
         # For strict models, we defer token minting to the in-browser fetch transport to avoid extra
         # automation-driven token requests (which can lower scores and increase flakiness).
         use_browser_fetch_for_model = model_public_name in STRICT_BROWSER_FETCH_MODELS
@@ -3583,22 +3715,21 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         "🔐 Strict model: reCAPTCHA token will be minted in the Chrome fetch session."
                     )
         else:
-            # reCAPTCHA v3 tokens are single-use and get consumed by the upstream
-            # request, so mint one BEFORE the payload is assembled: an empty
-            # recaptchaV3Token is commonly rejected with 403/429. If minting fails,
-            # browser transports still mint in-page as a fallback.
-            recaptcha_token = await refresh_recaptcha_token(force_new=False)
-            if not recaptcha_token:
-                # Do not hard-fail: browser/userscript transports mint the
-                # token in-page and accept an empty payload token (same
-                # fallback the strict-model path uses).
+            # reCAPTCHA v3 tokens are single-use and session-bound: for streams the
+            # token is minted inside generate_stream right before each send (the
+            # guard there pins the arena session and never sends an empty token).
+            recaptcha_token = ""
+            if not stream:
+                recaptcha_token = await refresh_recaptcha_token(force_new=False) or ""
+            if recaptcha_token:
+                debug_print(f"🔑 Using reCAPTCHA v3 token: {recaptcha_token[:20]}...")
+            elif not stream:
+                # Do not hard-fail: browser/userscript transports mint the token
+                # in-page and accept an empty payload token.
                 debug_print(
                     "⚠️ reCAPTCHA mint failed pre-flight; proceeding with empty "
                     "token and letting transport fallback mint in-page."
                 )
-                recaptcha_token = ""
-            else:
-                debug_print(f"🔑 Using reCAPTCHA v3 token: {recaptcha_token[:20]}...")
         # -----------------------------------------------
 
         # Generate conversation ID from context (API key + model + FULL system
@@ -3786,6 +3917,44 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 debug_print("🔄 Refreshed arena-auth-prod-v1 session.")
                 current_token = refreshed
                 force_browser_transports_in_stream = False
+        # Pin this request's arena session: the reCAPTCHA token must be minted in
+        # (and sent with) exactly this session, even if the shared token pool is
+        # refreshed or rotated by another request meanwhile.
+        bind_recaptcha_session_token(current_token)
+
+        async def _ensure_mint_matches_session() -> None:
+            """Log mint/send fingerprints; re-mint instead of sending a stale token."""
+            nonlocal recaptcha_token, headers
+            if strict_chrome_fetch_model or not isinstance(payload, dict):
+                return
+            payload_token = str(payload.get("recaptchaV3Token") or "").strip()
+            mint_fp = token_session_fingerprint(payload_token)
+            send_fp = session_fingerprint(current_token)
+            debug_print(f"🔐 session fingerprint mint={mint_fp or '-'} send={send_fp}")
+            if not payload_token or not mint_fp or mint_fp == send_fp:
+                return
+            debug_print(
+                f"♻️ Session changed between mint and send ({mint_fp} -> {send_fp}); "
+                "re-minting reCAPTCHA..."
+            )
+            try:
+                new_token = await refresh_recaptcha_token(force_new=True)
+            except Exception as exc:
+                new_token = None
+                debug_print(f"⚠️ Re-mint failed: {exc}")
+            if new_token:
+                recaptcha_token = new_token
+                payload["recaptchaV3Token"] = new_token
+                headers = get_request_headers_with_token(current_token, new_token)
+                debug_print(
+                    "🔁 Re-minted reCAPTCHA for session "
+                    f"fp={token_session_fingerprint(new_token) or '?'}"
+                )
+            else:
+                payload["recaptchaV3Token"] = ""
+
+        await _ensure_mint_matches_session()
+
         headers = get_request_headers_with_token(current_token, recaptcha_token)
         if current_token:
             debug_print(f"🔑 Using token (round-robin): {current_token[:20]}...")
@@ -3847,14 +4016,26 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
             for attempt in range(max_retries):
                 try:
-                    response = await asyncio.to_thread(
-                        _cloudscraper_request,
-                        url,
-                        http_method=http_method,
-                        payload=payload,
-                        headers=dict(headers),
-                        proxies=get_requests_proxies(config),
+                    await arena_rate_limiter.acquire(
+                        account_key_for_token(current_token)
                     )
+                    await ARENA_SESSION_LOCK.acquire()
+                    try:
+                        await _ensure_mint_matches_session()
+                        response = await asyncio.to_thread(
+                            _cloudscraper_request,
+                            url,
+                            http_method=http_method,
+                            payload=payload,
+                            headers=dict(headers),
+                            proxies=get_requests_proxies(config),
+                        )
+                    finally:
+                        ARENA_SESSION_LOCK.release()
+                    if 200 <= int(response.status_code) < 300:
+                        arena_rate_limiter.note_success(
+                            account_key_for_token(current_token)
+                        )
 
                     log_http_status(response.status_code, "LMArena API")
 
@@ -3864,6 +4045,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         )
                         retry_after = response.headers.get("Retry-After")
                         sleep_seconds = get_rate_limit_sleep_seconds(retry_after, attempt)
+                        arena_rate_limiter.note_429(
+                            account_key_for_token(current_token), retry_after
+                        )
                         debug_print(f"  Retry-After header: {retry_after!r}")
 
                         if attempt < max_retries - 1:
@@ -4062,7 +4246,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     or (model_public_name in STRICT_BROWSER_FETCH_MODELS)
                     or (proxy_active_at_start and not has_valid_auth_token)
                 )
-                prefer_chrome_transport = False
+                # The real Chrome transport is the most trustworthy browser
+                # environment for this account, so prefer it when Chrome exists.
+                prefer_chrome_transport = bool(find_chrome_executable())
                 if use_browser_transports and (model_public_name in STRICT_BROWSER_FETCH_MODELS):
                     debug_print(
                         f"🔐 Strict model detected ({model_public_name}), enabling browser fetch transport."
@@ -4107,6 +4293,13 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 while True:
                     attempt += 1
 
+                    # Per-account upstream limiter: a burst over Arena's rolling
+                    # window turns every attempt into 429 and burns the retry
+                    # budget. Wait for a slot instead (config: upstream_rate_limit).
+                    await arena_rate_limiter.acquire(
+                        account_key_for_token(current_token)
+                    )
+
                     # Abort if the client disconnects.
                     try:
                         if await request.is_disconnected():
@@ -4128,11 +4321,60 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         yield f"data: {json.dumps(error_chunk)}\n\n"
                         yield "data: [DONE]\n\n"
                         return
+
+                    # Never hand Arena an empty reCAPTCHA token on transports that do
+                    # not mint in-page, and never send a token minted in a different
+                    # arena session than the one this attempt uses: either we have a
+                    # matching token or we fail honestly.
+                    if (
+                        not use_browser_transports
+                        and isinstance(payload, dict)
+                        and "recaptchaV3Token" in payload
+                    ):
+                        bind_recaptcha_session_token(current_token)
+                        send_fp = session_fingerprint(current_token)
+                        payload_token = str(payload.get("recaptchaV3Token") or "").strip()
+                        if payload_token:
+                            mint_fp = token_session_fingerprint(payload_token)
+                            if mint_fp and mint_fp != send_fp:
+                                debug_print(
+                                    f"♻️ reCAPTCHA token session {mint_fp} != request "
+                                    f"session {send_fp}; re-minting..."
+                                )
+                                payload["recaptchaV3Token"] = ""
+                                payload_token = ""
+                        if not payload_token:
+                            try:
+                                minted = await refresh_recaptcha_token(force_new=True)
+                            except Exception:
+                                minted = None
+                            if minted:
+                                recaptcha_token = minted
+                                payload["recaptchaV3Token"] = minted
+                                headers = get_request_headers_with_token(
+                                    current_token, recaptcha_token
+                                )
+                            else:
+                                yield _sse_error(
+                                    "reCAPTCHA token unavailable; refusing to send an empty token to LMArena.",
+                                    "recaptcha_error",
+                                    HTTPStatus.SERVICE_UNAVAILABLE,
+                                )
+                                return
+                        debug_print(
+                            "📡 reCAPTCHA/session check: "
+                            f"mint={token_session_fingerprint(str(payload.get('recaptchaV3Token') or ''))} "
+                            f"send={send_fp}"
+                        )
                     # Reset response data for each attempt
                     response_text = ""
                     reasoning_text = ""
                     citations = []
                     unhandled_preview: list[str] = []
+                    finish_reason = None
+                    # Pin this attempt's arena session: any mint below (guard, 403
+                    # recovery, 429 backoff) must use the session that sends.
+                    bind_recaptcha_session_token(current_token)
 
                     try:
                         async with AsyncExitStack() as stack:
@@ -4662,9 +4904,19 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             yield ka
                                         continue
 
-                            async with stream_context as response:
+                            async with SessionSendGuard(
+                                stream_context,
+                                before_enter=_ensure_mint_matches_session,
+                            ) as response:
                                 # Log status with human-readable message
                                 log_http_status(response.status_code, "LMArena API Stream")
+                                try:
+                                    if 200 <= int(response.status_code) < 300:
+                                        arena_rate_limiter.note_success(
+                                            account_key_for_token(current_token)
+                                        )
+                                except Exception:
+                                    pass
 
                                 # Redirects break SSE streaming and usually indicate an origin change (arena.ai vs
                                 # lmarena.ai) or bot-mitigation. Switch to browser transports (userscript proxy when
@@ -4706,6 +4958,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         retry_after = response.headers.get(
                                             "Retry-After"
                                         ) or response.headers.get("retry-after")
+                                    arena_rate_limiter.note_429(
+                                        account_key_for_token(current_token), retry_after
+                                    )
                                     sleep_seconds = await _prepare_429_backoff(
                                         retry_after, attempt, f"Stream attempt {attempt}"
                                     )
@@ -4905,6 +5160,21 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     _mark_token_auth_failed(current_token)
 
                                     if await _refresh_or_rotate_auth_token(clear_recaptcha=True):
+                                        if retry_budget.note_401():
+                                            # Every pooled token is an expired session:
+                                            # rotation keeps "succeeding" while all of them
+                                            # 401. Fail the stream instead of cycling until
+                                            # the overall deadline with keep-alives.
+                                            debug_print(
+                                                "🛑 401 budget exhausted: no usable Arena session left."
+                                            )
+                                            yield _sse_error(
+                                                "Unauthorized: every LMArena session in the pool is expired or invalid. "
+                                                "Reconnect an Arena account or paste a fresh token in the bridge dashboard.",
+                                                "authentication_error",
+                                                HTTPStatus.UNAUTHORIZED,
+                                            )
+                                            return
                                         async for ka in wait_with_keepalive(1.0):
                                             yield ka
                                         continue
@@ -4938,16 +5208,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 _first_token_timeout = _stream_watchdog_timeout(
                                     "LM_STREAM_FIRST_TOKEN_TIMEOUT",
                                     _DEFAULT_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS,
+                                    config_key="stream_first_delta_timeout_seconds",
                                 )
                                 _idle_timeout = _stream_watchdog_timeout(
                                     "LM_STREAM_IDLE_TIMEOUT",
                                     _DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+                                    config_key="stream_idle_timeout_seconds",
                                 )
                                 try:
                                     async for maybe_line in _aiter_with_stream_watchdog(
                                         response.aiter_lines().__aiter__(),
                                         first_token_timeout=_first_token_timeout,
                                         idle_timeout=_idle_timeout,
+                                        overall_deadline=(
+                                            stream_started_at
+                                            + float(stream_total_timeout_seconds)
+                                        ),
                                     ):
                                         if maybe_line is None:
                                             yield ": keep-alive\n\n"
@@ -5067,6 +5343,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 debug_print(
                                     f"⚠️ Stream produced no content deltas (transport={transport_used}, attempt {attempt}). Retrying..."
                                 )
+                                if getattr(collector, "raw_tail", None):
+                                    debug_print(
+                                        "   Raw upstream tail: "
+                                        + " | ".join(collector.raw_tail[-8:])
+                                    )
                                 if upstream_hint:
                                     debug_print(f"   Upstream hint: {upstream_hint[:200]}")
                                     if (
@@ -5246,6 +5527,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 debug_print(
                                     f"💾 Updated existing session for conversation {conversation_id}"
                                 )
+
+                            if (
+                                not str(response_text or "").strip()
+                                and not str(reasoning_text or "").strip()
+                                and not citations
+                                and str(finish_reason or "") != "tool_calls"
+                            ):
+                                debug_print(
+                                    "❌ Upstream completed with an empty response; not masking it as success."
+                                )
+                                yield _sse_error(
+                                    "Upstream returned an empty completion (no content, no tool calls).",
+                                    "upstream_error",
+                                    HTTPStatus.BAD_GATEWAY,
+                                )
+                                return
 
                             _clear_token_auth_cooldown(current_token)
                             yield "data: [DONE]\n\n"
@@ -5560,25 +5857,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 if error_message:
                     error_detail = f"LMArena API error: {error_message}"
                     print(f"❌ {error_detail}")
-                    # Return OpenAI-compatible error response
-                    return {
-                        "error": {
-                            "message": error_detail,
-                            "type": "upstream_error",
-                            "code": "lmarena_error",
-                        }
-                    }
                 else:
-                    error_detail = "LMArena API returned empty response. This could be due to: invalid auth token, expired cf_clearance, model unavailable, or API rate limiting."
+                    error_detail = "LMArena API returned an empty completion (no content, no tool calls). This could be due to: invalid auth token, expired cf_clearance, model unavailable, or API rate limiting."
                     debug_print(f"❌ {error_detail}")
-                    # Return OpenAI-compatible error response
-                    return {
-                        "error": {
-                            "message": error_detail,
-                            "type": "upstream_error",
-                            "code": "empty_response",
-                        }
-                    }
+                # A dict with an "error" key would be serialized as HTTP 200, which
+                # clients (and users) read as an empty success. Surface it properly.
+                raise HTTPException(
+                    status_code=HTTPStatus.BAD_GATEWAY,
+                    detail=error_detail,
+                )
             else:
                 debug_print(f"✅ Response text preview: {response_text[:200]}...")
 
@@ -5674,6 +5961,21 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             }
             if reasoning_tokens > 0:
                 usage_obj["reasoning_tokens"] = reasoning_tokens
+
+            # Never mask an empty upstream completion as a successful response.
+            if (
+                not str(message_obj.get("content") or "").strip()
+                and not message_obj.get("tool_calls")
+                and not str(message_obj.get("reasoning_content") or "").strip()
+                and not message_obj.get("citations")
+            ):
+                debug_print(
+                    "❌ Upstream returned an empty completion; surfacing an error instead of an empty success."
+                )
+                raise HTTPException(
+                    status_code=HTTPStatus.BAD_GATEWAY,
+                    detail="Upstream returned an empty completion (no content, no tool calls).",
+                )
 
             final_response = {
                 "id": f"chatcmpl-{uuid.uuid4()}",
@@ -5772,6 +6074,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     "code": "request_timeout",
                 }
             }
+
+        except HTTPException:
+            raise
 
         except Exception as e:
             print("\n❌ UNEXPECTED ERROR IN HTTP CLIENT")
@@ -5979,6 +6284,7 @@ if __name__ == "__main__":
         pass
 
     HOST = os.environ.get("HOST", "localhost")
+    SHUTDOWN_GRACE_SECONDS = 3
     print("=" * 60)
     print("🚀 LMArena Bridge Server Starting...")
     print("=" * 60)
@@ -5986,4 +6292,11 @@ if __name__ == "__main__":
     print(f"🔐 Login: http://{HOST}:{PORT}/login")
     print(f"📚 API Base URL: http://{HOST}:{PORT}/api/v1")
     print("=" * 60)
-    uvicorn.run(app, host=HOST, port=PORT)
+    # Bound graceful shutdown: with open SSE streams uvicorn otherwise waits forever
+    # for connections to close, and launchd has to SIGKILL the job (restart window).
+    uvicorn.run(
+        app,
+        host=HOST,
+        port=PORT,
+        timeout_graceful_shutdown=SHUTDOWN_GRACE_SECONDS,
+    )

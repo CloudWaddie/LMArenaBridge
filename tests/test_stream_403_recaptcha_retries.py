@@ -87,12 +87,9 @@ class TestStream403RecaptchaRetries(BaseBridgeTest):
         self.assertEqual(payload_tokens[0], "recaptcha-1")
         self.assertEqual(payload_tokens[1], "recaptcha-2")
         self.assertGreaterEqual(refresh_mock.await_count, 2)
-        first_call = refresh_mock.await_args_list[0]
-        # Pre-flight mint (before the payload is assembled) may reuse an unclaimed token...
-        self.assertFalse(first_call.kwargs.get("force_new"), first_call)
-        # ...while the 403 recovery path must mint a forced fresh one.
+        # Both the pre-send guard and the 403 recovery mint a forced fresh token.
         self.assertTrue(
-            any(call.kwargs.get("force_new") for call in refresh_mock.await_args_list[1:]),
+            all(call.kwargs.get("force_new") for call in refresh_mock.await_args_list),
             refresh_mock.await_args_list,
         )
         sleep_mock.assert_awaited()

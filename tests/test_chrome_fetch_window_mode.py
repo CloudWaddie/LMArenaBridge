@@ -25,6 +25,7 @@ class TestChromeFetchWindowMode(BaseBridgeTest):
 
         with (
             patch("playwright.async_api.async_playwright", return_value=mock_playwright),
+            patch("src.browser_utils._is_windows", return_value=False),
             patch.object(self.main, "find_chrome_executable", return_value="C:/chrome.exe"),
             patch.object(self.main, "get_recaptcha_settings", return_value=("key", "action")),
             patch.object(self.main, "click_turnstile", AsyncMock(return_value=True)),
@@ -44,6 +45,9 @@ class TestChromeFetchWindowMode(BaseBridgeTest):
         self.assertEqual(
             window_mode_mock.await_args.kwargs.get("mode_key"), "chrome_fetch_window_mode"
         )
+        launch_args = mock_playwright.chromium.launch_persistent_context.await_args.kwargs["args"]
+        self.assertIn("--window-position=-10000,-10000", launch_args)
+        self.assertIn("--window-size=800,600", launch_args)
 
 
 if __name__ == "__main__":

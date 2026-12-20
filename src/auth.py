@@ -17,6 +17,7 @@ test patches on main.X continue to work.
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -636,6 +637,19 @@ AUTO_RELOGIN_BROWSER_TIMEOUT_SECONDS = 90.0
 _AUTO_RELOGIN_LAST_FAILED_AT: float = 0.0
 
 
+def _close_cloudscraper_session(scraper) -> None:
+    """Close a cloudscraper/requests session, ignoring teardown errors.
+
+    A per-call session keeps its connection pool - and therefore its sockets - alive
+    until it is closed. Leaving it to the garbage collector leaks one fd per call in
+    the long-running bridge process, so every cloudscraper call site must close it.
+    """
+    close = getattr(scraper, "close", None)
+    if callable(close):
+        with contextlib.suppress(Exception):
+            close()
+
+
 def _extract_set_cookie_headers(resp) -> list[str]:
     """Extract individual Set-Cookie header strings from a requests/cloudscraper/httpx response."""
     set_cookie_headers: list[str] = []
@@ -902,16 +916,23 @@ async def sign_in_arena_email_via_http(
 
         def _cs_post():
             scraper = _cs.create_scraper()
-            if proxies and hasattr(scraper, "proxies"):
-                scraper.proxies.update(proxies)
-            return scraper.post(
-                "https://arena.ai/nextjs-api/sign-in/email",
-                json=payload,
-                headers=headers,
-                cookies=cookies or None,
-                timeout=30,
-                allow_redirects=True,
-            )
+            try:
+                if proxies and hasattr(scraper, "proxies"):
+                    scraper.proxies.update(proxies)
+                resp = scraper.post(
+                    "https://arena.ai/nextjs-api/sign-in/email",
+                    json=payload,
+                    headers=headers,
+                    cookies=cookies or None,
+                    timeout=30,
+                    allow_redirects=True,
+                )
+                # Buffer the body so the response stays usable after the session
+                # (and its connection pool) is closed below.
+                _ = resp.content
+                return resp
+            finally:
+                _close_cloudscraper_session(scraper)
 
         resp = await asyncio.to_thread(_cs_post)
     except Exception as exc:
@@ -1021,12 +1042,19 @@ async def refresh_arena_auth_token_via_lmarena_http(
 
         def _cs_get():
             scraper = _cs.create_scraper()
-            if proxies and hasattr(scraper, "proxies"):
-                scraper.proxies.update(proxies)
-            scraper.headers.update({"User-Agent": ua})
-            return scraper.get(
-                "https://arena.ai/", cookies=cookies, timeout=30, allow_redirects=True
-            )
+            try:
+                if proxies and hasattr(scraper, "proxies"):
+                    scraper.proxies.update(proxies)
+                scraper.headers.update({"User-Agent": ua})
+                resp = scraper.get(
+                    "https://arena.ai/", cookies=cookies, timeout=30, allow_redirects=True
+                )
+                # Buffer the body so the response stays usable after the session
+                # (and its connection pool) is closed below.
+                _ = resp.content
+                return resp
+            finally:
+                _close_cloudscraper_session(scraper)
 
         import asyncio as _aio
 
@@ -1217,6 +1245,9 @@ def _persist_refreshed_auth_token(
 ) -> None:
     """Save a refreshed session token and any newly created managed account."""
     try:
+        _m().debug_print(
+            f"🔐 Persisting refreshed session {token_fp(old_token)} -> {token_fp(new_token)}"
+        )
         # Re-read the on-disk config and apply the swap to it: writing back the stale
         # in-memory cfg would erase credentials added via the dashboard mid-request,
         # while save_config's default merge would restore the expired token over ours.
@@ -1335,25 +1366,59 @@ async def relogin_arena_account(
             email, password = get_arena_email_credentials(config)
             if email and password:
                 cfg = config
-        if not email or not password:
-            _m().debug_print(
-                "🔐 Auto re-login unavailable: no Arena email/password configured. "
-                "Add them in the dashboard (Arena account) or set "
-                "LM_ARENA_EMAIL/LM_ARENA_PASSWORD."
-            )
-            return None
 
-        _m().debug_print(
-            f"🔐 Refresh chain is dead after {reason}; attempting a full Arena sign-in..."
-        )
+        # The shared Arena vault (built by the `arena-login` skill) is the durable
+        # credential store for Google-only accounts; it is optional and lives
+        # outside this repo.
+        login_via_vault = None
+        vault_ready = False
+        try:
+            from .arena_vault import login_via_vault as _login_via_vault
+            from .arena_vault import vault_available
+
+            vault_ready = vault_available()
+            login_via_vault = _login_via_vault
+        except Exception:
+            vault_ready = False
+
+        if not email or not password:
+            if not vault_ready:
+                _m().debug_print(
+                    "🔐 Auto re-login unavailable: no Arena email/password configured. "
+                    "Add them in the dashboard (Arena account) or set "
+                    "LM_ARENA_EMAIL/LM_ARENA_PASSWORD."
+                )
+                return None
+            _m().debug_print(
+                "🔐 Auto re-login: no Arena email/password configured; using the shared Arena vault."
+            )
+        else:
+            _m().debug_print(
+                f"🔐 Refresh chain is dead after {reason}; attempting a full Arena sign-in..."
+            )
 
         token: str | None = None
-        try:
-            token = await _m().sign_in_arena_email_via_http(email, password, cfg)
-        except Exception as exc:
-            _m().debug_print(f"⚠️ Arena HTTP sign-in failed: {type(exc).__name__}: {exc}")
+        if email and password:
+            try:
+                token = await _m().sign_in_arena_email_via_http(email, password, cfg)
+            except Exception as exc:
+                _m().debug_print(f"⚠️ Arena HTTP sign-in failed: {type(exc).__name__}: {exc}")
 
-        if not token:
+        # Vault browser login replaces the legacy browser recovery: both drive
+        # Chrome, and running them back to back would open two windows.
+        if not token and vault_ready and login_via_vault is not None:
+            try:
+                _m().debug_print("🔐 Trying a full browser sign-in from the shared Arena vault...")
+                token = await login_via_vault(
+                    cfg,
+                    old_token=old_token,
+                    exclude_tokens=excluded,
+                    reason=reason,
+                )
+            except Exception as exc:
+                _m().debug_print(f"⚠️ Arena vault sign-in failed: {type(exc).__name__}: {exc}")
+                token = None
+        elif not token and not vault_ready:
             try:
                 from .account_recovery import login_arena_email_account
 
@@ -1468,6 +1533,11 @@ _AUTH_TOKENS_WITHOUT_REFRESH: set[str] = set()
 def _auth_token_fingerprint(token: str) -> str:
     """Stable in-memory key for a token; never logged or persisted."""
     return hashlib.sha256(str(token or "").encode("utf-8", "replace")).hexdigest()
+
+
+def token_fp(token: str) -> str:
+    """Short sha256 prefix so logs can correlate a token without holding its value."""
+    return _auth_token_fingerprint(token)[:12]
 
 
 def _arena_auth_session_user_key(token: str) -> str:

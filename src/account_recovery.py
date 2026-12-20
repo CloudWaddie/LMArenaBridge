@@ -26,6 +26,7 @@ from .auth import (
     is_arena_auth_token_expired,
     sign_in_arena_email_via_http,
 )
+from .browser_utils import chrome_window_launch_args
 from .recaptcha import find_chrome_executable
 
 _ACCOUNT_RECOVERY_LOCK: asyncio.Lock = asyncio.Lock()
@@ -84,7 +85,12 @@ async def _arena_email_page(address: str, headless: bool, cfg: dict[str, Any] | 
     """Launch Chrome, open Arena's email dialog, submit `address`, and yield `(page, context)`."""
     launch_kwargs: dict[str, Any] = {
         "headless": bool(headless),
-        "args": ["--disable-blink-features=AutomationControlled", "--window-position=-2400,-2400"],
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            *chrome_window_launch_args(
+                cfg or {}, mode_key="chrome_fetch_window_mode", headless=bool(headless)
+            ),
+        ],
     }
     launch_kwargs.update(await browser_proxy_kwargs(cfg))
     chrome_exe = find_chrome_executable()

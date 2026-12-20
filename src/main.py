@@ -94,6 +94,7 @@ from .recaptcha import (
     _maybe_inject_arena_auth_cookie_from_localstorage,
     _mint_recaptcha_v3_token_in_page,
     _set_provisional_user_id_in_browser,
+    discard_rejected_recaptcha_token,
     extract_recaptcha_params_from_text,
     find_chrome_executable,
     get_cached_recaptcha_token,
@@ -2891,6 +2892,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             isinstance(error_body, dict)
                             and error_body.get("error") == "recaptcha validation failed"
                         ):
+                            if attempt == max_retries - 1:
+                                discard_rejected_recaptcha_token(recaptcha_token)
+                                response.raise_for_status()
                             debug_print(
                                 f"🤖 Attempt {attempt + 1}/{max_retries} - reCAPTCHA validation failed. Refreshing token..."
                             )
@@ -2898,12 +2902,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             if new_token and isinstance(payload, dict):
                                 payload["recaptchaV3Token"] = new_token
                                 recaptcha_token = new_token
-                            if attempt < max_retries - 1:
-                                headers = get_request_headers_with_token(
-                                    current_token, recaptcha_token
-                                )
-                                await asyncio.sleep(1)
-                                continue
+                            headers = get_request_headers_with_token(current_token, recaptcha_token)
+                            await asyncio.sleep(1)
+                            continue
 
                     elif response.status_code == HTTPStatus.UNAUTHORIZED:
                         debug_print(
@@ -4292,6 +4293,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             return StreamingResponse(generate_stream(), media_type="text/event-stream")
 
         # Handle non-streaming mode with retry
+        direct_recaptcha_failed = False
         try:
             response = None
             if time.time() - last_userscript_poll < 15:
@@ -4380,17 +4382,29 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             debug_print(
                                 "🌐 Direct HTTP hit reCAPTCHA 403; falling back to Chrome fetch..."
                             )
-                            if isinstance(payload, dict):
-                                payload["recaptchaV3Token"] = ""
-                            response = await fetch_lmarena_stream_via_chrome(
-                                http_method=http_method,
-                                url=url,
-                                payload=payload if isinstance(payload, dict) else {},
-                                auth_token=current_token,
-                                timeout_seconds=120,
-                            )
+                            direct_recaptcha_failed = True
+
+                            async def fetch_fallback(token):
+                                return await fetch_lmarena_stream_via_chrome(
+                                    http_method=http_method,
+                                    url=url,
+                                    payload={**payload, "recaptchaV3Token": ""},
+                                    auth_token=token,
+                                    timeout_seconds=120,
+                                )
+
+                            response = await fetch_fallback(current_token)
                             if response is None:
                                 raise
+                            if response.status_code == HTTPStatus.UNAUTHORIZED:
+                                refreshed = await try_refresh_arena_auth_token(
+                                    current_token, same_account_only=True
+                                )
+                                if refreshed and refreshed != current_token:
+                                    retry = await fetch_fallback(refreshed)
+                                    if retry is not None:
+                                        current_token = refreshed
+                                        response = retry
                         else:
                             raise
 
@@ -4614,15 +4628,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 error_type = "rate_limit_error"
             elif e.response.status_code == HTTPStatus.UNAUTHORIZED:
                 prefix = f"Unauthorized: {lmarena_error}." if lmarena_error else "Unauthorized:"
-                truncated_hint = (
-                    " Your token appears to be a truncated arena-auth-prod-v1.0 chunk missing arena-auth-prod-v1.1."
-                    if is_truncated_arena_auth_token(current_token)
-                    else ""
-                )
-                error_detail = (
-                    f"{prefix} Your LMArena auth token has expired or is invalid.{truncated_hint} "
-                    "Please combine both .0 and .1 chunks or configure email/password auto-refresh in the dashboard."
-                )
+                error_detail = f"{prefix} Arena did not accept the session."
+                if direct_recaptcha_failed:
+                    error_detail += (
+                        " Direct HTTP returned 403 (reCAPTCHA); the browser fallback returned 401."
+                    )
+                if is_truncated_arena_auth_token(current_token):
+                    error_detail += " The token looks incomplete. Combine arena-auth-prod-v1.0 and arena-auth-prod-v1.1."
+                else:
+                    error_detail += " Check the signed-in Arena session in the dashboard."
                 error_type = "authentication_error"
             elif e.response.status_code == HTTPStatus.FORBIDDEN:
                 error_detail = f"Forbidden: Access to this resource is denied. {e.response.text}"

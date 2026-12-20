@@ -296,6 +296,7 @@ def build_debug_report(main_module: Any) -> str:
         f"config_file_exists: {os.path.exists(main_module.CONFIG_FILE)}",
         "",
         "[auth]",
+        "auth_token_checks: local only; valid does not confirm Arena accepts the session",
         f"auth_tokens_total: {len(tokens)}",
         f"auth_tokens_valid: {counts['valid']}",
         f"auth_tokens_expired: {counts['expired']}",

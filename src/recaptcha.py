@@ -835,6 +835,11 @@ async def get_recaptcha_v3_token() -> str | None:
         return None
 
 
+def discard_rejected_recaptcha_token(token: str) -> None:
+    if token and token == _m().RECAPTCHA_TOKEN:
+        _m().RECAPTCHA_TOKEN = None
+
+
 async def refresh_recaptcha_token(force_new: bool = False):
     """Checks if the global reCAPTCHA token is expired and refreshes it if necessary."""
 

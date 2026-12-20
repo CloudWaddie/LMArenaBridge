@@ -18,8 +18,12 @@ import contextlib
 import os
 import re
 import shutil
+import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from .browser_utils import bounded_camoufox
 
 
 def _m():
@@ -651,8 +655,10 @@ async def get_recaptcha_v3_token() -> str | None:
 
         # Use main world (main_world_eval=True) to access wrappedJSObject properly.
         # This bypasses Firefox's Xray wrapper for cross-origin reCAPTCHA objects.
-        async with _m().AsyncCamoufox(
-            headless=True, main_world_eval=True, **(await _m().browser_proxy_kwargs(config))
+        async with bounded_camoufox(
+            _m().AsyncCamoufox(
+                headless=True, main_world_eval=True, **(await _m().browser_proxy_kwargs(config))
+            )
         ) as browser:
             context = await browser.new_context()
             if cf_clearance:
@@ -837,6 +843,41 @@ async def get_recaptcha_v3_token() -> str | None:
 
 _REFRESH_LOCK = asyncio.Lock()
 
+# Failure backoff: a failed mint must not be retried by the next queued request
+# immediately (each retry launches a full Camoufox/Chrome browser).
+_RECAPTCHA_FAILURE_BACKOFF_BASE_SECONDS = 30.0
+_RECAPTCHA_FAILURE_BACKOFF_MAX_SECONDS = 300.0
+# A token minted this recently is reused even for force_new requests: callers
+# ask for force_new after an upstream rejection, and minting again just because
+# several of them queued on the lock is what caused the launch storm.
+_RECAPTCHA_FRESH_TOKEN_REUSE_SECONDS = 20.0
+
+_recaptcha_consecutive_failures = 0
+_recaptcha_retry_not_before = 0.0  # time.monotonic()
+_recaptcha_minted_at = 0.0  # time.monotonic()
+
+# reCAPTCHA v3 tokens are single-use: once a token has been sent upstream it must
+# never be handed to another request. Keep a bounded history of handed-out tokens.
+_CLAIMED_RECAPTCHA_TOKENS_MAX = 64
+_claimed_recaptcha_tokens: deque[str] = deque(maxlen=_CLAIMED_RECAPTCHA_TOKENS_MAX)
+
+
+def claim_cached_recaptcha_token() -> str:
+    """Return the cached token only if no other request has claimed it yet."""
+    token = str(get_cached_recaptcha_token() or "").strip()
+    if not token or token in _claimed_recaptcha_tokens:
+        return ""
+    _claimed_recaptcha_tokens.append(token)
+    return token
+
+
+def _recaptcha_backoff_seconds(consecutive_failures: int) -> float:
+    failures = max(0, int(consecutive_failures) - 1)
+    return min(
+        _RECAPTCHA_FAILURE_BACKOFF_BASE_SECONDS * (2**failures),
+        _RECAPTCHA_FAILURE_BACKOFF_MAX_SECONDS,
+    )
+
 
 async def refresh_recaptcha_token(force_new: bool = False):
     """Checks if the global reCAPTCHA token is expired and refreshes it if necessary.
@@ -845,9 +886,9 @@ async def refresh_recaptcha_token(force_new: bool = False):
     persistent Chrome profile, so parallel launches collide). The mint itself
     is bounded by an overall wait_for timeout.
     """
-    # Fast path: valid cached token, no lock needed.
+    # Fast path: valid cached token that no other request has claimed yet.
     if not force_new and not os.environ.get("PYTEST_CURRENT_TEST"):
-        cached = get_cached_recaptcha_token()
+        cached = claim_cached_recaptcha_token()
         if cached:
             return cached
     async with _REFRESH_LOCK:
@@ -855,39 +896,73 @@ async def refresh_recaptcha_token(force_new: bool = False):
 
 
 async def _refresh_recaptcha_token_locked(force_new: bool = False):
+    global _recaptcha_consecutive_failures, _recaptcha_retry_not_before, _recaptcha_minted_at
+
     current_time = datetime.now(timezone.utc)
     if force_new:
-        _m().RECAPTCHA_TOKEN = None
-        _m().RECAPTCHA_EXPIRY = current_time - timedelta(days=365)
+        cached = get_cached_recaptcha_token()
+        is_fresh = (
+            bool(cached)
+            and cached not in _claimed_recaptcha_tokens
+            and (time.monotonic() - _recaptcha_minted_at < _RECAPTCHA_FRESH_TOKEN_REUSE_SECONDS)
+        )
+        if not is_fresh:
+            _m().RECAPTCHA_TOKEN = None
+            _m().RECAPTCHA_EXPIRY = current_time - timedelta(days=365)
     # Unit tests should never launch real browser automation. Tests that need a token patch
     # `refresh_recaptcha_token` / `get_recaptcha_v3_token` explicitly.
     if os.environ.get("PYTEST_CURRENT_TEST"):
-        return get_cached_recaptcha_token() or None
-    # Check if token is expired (set a refresh margin of 10 seconds)
-    if _m().RECAPTCHA_TOKEN is None or current_time > _m().RECAPTCHA_EXPIRY - timedelta(seconds=10):
-        _m().debug_print("🔄 Recaptcha token expired or missing. Refreshing...")
-        try:
-            new_token = await asyncio.wait_for(get_recaptcha_v3_token(), timeout=180)
-        except Exception as e:
-            _m().debug_print(f"❌ Recaptcha mint timed out/failed: {type(e).__name__}: {e}")
-            new_token = None
-        if new_token:
-            _m().RECAPTCHA_TOKEN = new_token
-            # reCAPTCHA v3 tokens typically last 120 seconds (2 minutes)
-            _m().RECAPTCHA_EXPIRY = current_time + timedelta(seconds=120)
-            _m().debug_print(
-                f"✅ Recaptcha token refreshed, expires at {_m().RECAPTCHA_EXPIRY.isoformat()}"
-            )
-            return new_token
-        else:
-            _m().debug_print("❌ Failed to refresh recaptcha token.")
-            # Clear the stale token so it can never be served as "cached";
-            # EXPIRY=+10s acts purely as a retry-after backoff marker.
-            _m().RECAPTCHA_TOKEN = None
-            _m().RECAPTCHA_EXPIRY = current_time + timedelta(seconds=10)
-            return None
+        return claim_cached_recaptcha_token() or None
+    # Recent mint failed: don't launch another browser just to fail again.
+    if time.monotonic() < _recaptcha_retry_not_before:
+        return claim_cached_recaptcha_token() or None
 
-    return _m().RECAPTCHA_TOKEN
+    token_is_valid = False
+    if _m().RECAPTCHA_TOKEN is not None:
+        try:
+            token_is_valid = current_time <= _m().RECAPTCHA_EXPIRY - timedelta(seconds=10)
+        except TypeError:
+            token_is_valid = False
+    if token_is_valid:
+        claimed = claim_cached_recaptcha_token()
+        if claimed:
+            return claimed
+        # The cached token is already in flight in another request; single-use
+        # v3 tokens must not be shared, so mint a replacement below.
+        _m().debug_print("🔁 Cached reCAPTCHA token already in use; minting a fresh one...")
+
+    _m().debug_print("🔄 Recaptcha token expired or missing. Refreshing...")
+    try:
+        new_token = await asyncio.wait_for(get_recaptcha_v3_token(), timeout=180)
+    except Exception as e:
+        _m().debug_print(f"❌ Recaptcha mint timed out/failed: {type(e).__name__}: {e}")
+        new_token = None
+    if new_token:
+        _recaptcha_consecutive_failures = 0
+        _recaptcha_retry_not_before = 0.0
+        _recaptcha_minted_at = time.monotonic()
+        _claimed_recaptcha_tokens.append(str(new_token))
+        _m().RECAPTCHA_TOKEN = new_token
+        # reCAPTCHA v3 tokens typically last 120 seconds (2 minutes)
+        _m().RECAPTCHA_EXPIRY = current_time + timedelta(seconds=120)
+        _m().debug_print(
+            f"✅ Recaptcha token refreshed, expires at {_m().RECAPTCHA_EXPIRY.isoformat()}"
+        )
+        return new_token
+    else:
+        _recaptcha_consecutive_failures += 1
+        backoff = _recaptcha_backoff_seconds(_recaptcha_consecutive_failures)
+        _recaptcha_retry_not_before = time.monotonic() + backoff
+        _m().debug_print(
+            f"❌ Failed to refresh recaptcha token. "
+            f"Next mint attempt in {backoff:.0f}s "
+            f"(consecutive failures: {_recaptcha_consecutive_failures})."
+        )
+        # Clear the stale token so it can never be served as "cached";
+        # EXPIRY=+10s acts purely as a retry-after backoff marker.
+        _m().RECAPTCHA_TOKEN = None
+        _m().RECAPTCHA_EXPIRY = current_time + timedelta(seconds=10)
+        return None
 
 
 def get_cached_recaptcha_token() -> str:

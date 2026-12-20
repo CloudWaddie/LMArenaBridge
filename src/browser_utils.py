@@ -407,3 +407,53 @@ async def _cancel_background_task(
     else:
         with contextlib.suppress(Exception):
             task.add_done_callback(_consume_background_task_exception)
+
+
+async def close_camoufox_cm(camoufox_cm) -> None:
+    """Tear down a Camoufox context manager even when the caller is cancelled.
+
+    A plain ``async with`` runs its ``__aexit__`` inside an already-cancelled
+    task, so the first await of the teardown can be interrupted and leave the
+    Camoufox browser plus its Playwright node driver running. Running the
+    teardown as its own shielded task guarantees it completes (or fails)
+    independently of the caller.
+    """
+    if camoufox_cm is None:
+        return
+    cleanup = asyncio.ensure_future(camoufox_cm.__aexit__(None, None, None))
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        # Keep the teardown running in the background, then propagate cancellation.
+        cleanup.add_done_callback(lambda t: t.cancelled() or t.exception())
+        raise
+    except Exception:
+        pass
+
+
+@contextlib.asynccontextmanager
+async def bounded_camoufox(camoufox_cm):
+    """Yield one Camoufox browser under the shared launch limit, closing it reliably.
+
+    Each Camoufox instance is a full Firefox process tree, so concurrent
+    launches are capped by ``state.camoufox_launch_semaphore`` and teardown is
+    guaranteed even if the surrounding request is cancelled.
+    """
+    from .state import camoufox_launch_semaphore
+
+    await camoufox_launch_semaphore.acquire()
+    try:
+        browser = await camoufox_cm.__aenter__()
+    except BaseException:
+        try:
+            await close_camoufox_cm(camoufox_cm)
+        finally:
+            camoufox_launch_semaphore.release()
+        raise
+    try:
+        yield browser
+    finally:
+        try:
+            await close_camoufox_cm(camoufox_cm)
+        finally:
+            camoufox_launch_semaphore.release()

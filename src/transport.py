@@ -22,6 +22,7 @@ import httpx
 from fastapi import HTTPException, Request
 
 from . import constants as _constants
+from .browser_utils import bounded_camoufox
 
 HTTPStatus = _constants.HTTPStatus
 
@@ -1316,8 +1317,12 @@ async def fetch_lmarena_stream_via_camoufox(
         except Exception:
             headless = True
 
-        async with _m().AsyncCamoufox(
-            headless=headless, main_world_eval=True, **(await _m().browser_proxy_kwargs(config))
+        # Bound simultaneous Camoufox instances across all transports; each one
+        # is a full Firefox process tree, and unbounded launches melt the host.
+        async with bounded_camoufox(
+            _m().AsyncCamoufox(
+                headless=headless, main_world_eval=True, **(await _m().browser_proxy_kwargs(config))
+            )
         ) as browser:
             context = await browser.new_context(user_agent=user_agent or None)
             # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.

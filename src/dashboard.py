@@ -692,6 +692,7 @@ def render_dashboard_html(
 
     arena_email, arena_pw = get_arena_email_credentials(config)
     email_configured = bool(arena_email and arena_pw)
+    auto_relogin_checked = "checked" if config.get("auto_relogin", True) else ""
     cf_clearance = str(config.get("cf_clearance") or "").strip()
     deployment_id = str(config.get("arena_web_deployment") or "").strip()
     api_keys = config.get("api_keys") if isinstance(config.get("api_keys"), list) else []
@@ -937,6 +938,7 @@ def render_dashboard_html(
                 <input type="password" id="arena_password" name="arena_password" placeholder="{pw_placeholder}" autocomplete="current-password">
               </div>
             </div>
+            <label class="checkbox"><input type="hidden" name="auto_relogin" value="0"><input type="checkbox" name="auto_relogin" value="1" {auto_relogin_checked}> Auto re-login when the session expires</label>
             <div class="actions">
               <button type="submit" name="action" value="save_and_login" class="btn btn-primary">Save and sign in</button>
               <button type="submit" name="action" value="save" class="btn">Save</button>

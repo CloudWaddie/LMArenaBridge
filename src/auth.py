@@ -627,6 +627,14 @@ def is_probably_valid_arena_auth_token(token: str) -> bool:
 
 ARENA_AUTH_REFRESH_LOCK: asyncio.Lock = asyncio.Lock()
 
+# Full re-login (email/password) is the last resort after refresh and rotation failed.
+# One attempt at a time, and a failed attempt is not repeated for a while so a dead
+# credential cannot turn every request into a browser launch.
+AUTO_RELOGIN_LOCK: asyncio.Lock = asyncio.Lock()
+AUTO_RELOGIN_FAILURE_COOLDOWN_SECONDS = 120.0
+AUTO_RELOGIN_BROWSER_TIMEOUT_SECONDS = 90.0
+_AUTO_RELOGIN_LAST_FAILED_AT: float = 0.0
+
 
 def _extract_set_cookie_headers(resp) -> list[str]:
     """Extract individual Set-Cookie header strings from a requests/cloudscraper/httpx response."""
@@ -819,6 +827,18 @@ def get_arena_email_credentials(config: dict | None = None) -> tuple[str, str]:
         if email and password:
             return email, password
     return "", ""
+
+
+def auto_relogin_enabled(config: dict | None = None) -> bool:
+    """Whether a failed refresh may fall back to a full Arena email/password sign-in.
+
+    Defaults to True; `auto_relogin: false` turns the fallback off.
+    """
+    cfg = config if isinstance(config, dict) else {}
+    value = cfg.get("auto_relogin", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
 
 
 async def sign_in_arena_email_via_http(
@@ -1271,6 +1291,99 @@ def has_usable_signed_in_auth_token(cfg: dict | None, exclude_tokens: set | None
     return False
 
 
+async def relogin_arena_account(
+    config: dict | None = None,
+    *,
+    old_token: str = "",
+    exclude_tokens: set | None = None,
+    reason: str = "auth failed",
+) -> str | None:
+    """Full Arena sign-in after the refresh/rotation chain is exhausted.
+
+    Tries the HTTP email/password endpoint first and falls back to the browser
+    recovery flow from `account_recovery`. The new session is persisted with
+    `_persist_refreshed_auth_token` and returned so the caller can retry once.
+
+    Bounded by `AUTO_RELOGIN_LOCK` (one attempt at a time) and a failure cooldown,
+    so a wrong password cannot loop or spawn a browser per request.
+    """
+    global _AUTO_RELOGIN_LAST_FAILED_AT
+
+    excluded = set(exclude_tokens or set())
+    cfg = config if isinstance(config, dict) else _m().get_config()
+    if not auto_relogin_enabled(cfg):
+        _m().debug_print(
+            "🔐 Auto re-login is disabled (auto_relogin=false); keeping the current error."
+        )
+        return None
+
+    async with AUTO_RELOGIN_LOCK:
+        now = time.monotonic()
+        if (
+            _AUTO_RELOGIN_LAST_FAILED_AT
+            and now - _AUTO_RELOGIN_LAST_FAILED_AT < AUTO_RELOGIN_FAILURE_COOLDOWN_SECONDS
+        ):
+            _m().debug_print(
+                "🔐 Auto re-login skipped: the previous attempt failed recently."
+            )
+            return None
+
+        cfg = _m().get_config()
+        email, password = get_arena_email_credentials(cfg)
+        if not (email and password):
+            # Callers may pass a config that is not on disk yet (tests, embedded use).
+            email, password = get_arena_email_credentials(config)
+            if email and password:
+                cfg = config
+        if not email or not password:
+            _m().debug_print(
+                "🔐 Auto re-login unavailable: no Arena email/password configured. "
+                "Add them in the dashboard (Arena account) or set "
+                "LM_ARENA_EMAIL/LM_ARENA_PASSWORD."
+            )
+            return None
+
+        _m().debug_print(
+            f"🔐 Refresh chain is dead after {reason}; attempting a full Arena sign-in..."
+        )
+
+        token: str | None = None
+        try:
+            token = await _m().sign_in_arena_email_via_http(email, password, cfg)
+        except Exception as exc:
+            _m().debug_print(f"⚠️ Arena HTTP sign-in failed: {type(exc).__name__}: {exc}")
+
+        if not token:
+            try:
+                from .account_recovery import login_arena_email_account
+
+                _m().debug_print("🔐 Falling back to Arena browser sign-in (Chrome)...")
+                token = await asyncio.wait_for(
+                    login_arena_email_account(email, password, config=cfg),
+                    timeout=AUTO_RELOGIN_BROWSER_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:
+                _m().debug_print(
+                    f"⚠️ Arena browser sign-in failed: {type(exc).__name__}: {exc}"
+                )
+                token = None
+
+        token = str(token or "").strip()
+        if not token or token in excluded:
+            _AUTO_RELOGIN_LAST_FAILED_AT = time.monotonic()
+            _m().debug_print(
+                "❌ Auto re-login did not produce a usable Arena session; "
+                "check the Arena email/password or paste a fresh token."
+            )
+            return None
+
+        _AUTO_RELOGIN_LAST_FAILED_AT = 0.0
+        _m().EPHEMERAL_ARENA_AUTH_TOKEN = token
+        _persist_refreshed_auth_token(cfg, old_token, token)
+        _m().debug_print("✅ Auto re-login succeeded; retrying with the new Arena session.")
+        return token
+
+
 async def maybe_refresh_expired_auth_tokens(exclude_tokens: set | None = None) -> str | None:
     """
     Refresh an expired `arena-auth-prod-v1` base64 session without mutating user settings.
@@ -1325,7 +1438,12 @@ async def maybe_refresh_expired_auth_tokens(exclude_tokens: set | None = None) -
 
     # Fallback: direct HTTP email/password sign-in when configured and no valid token exists.
     email, password = get_arena_email_credentials(cfg)
-    if email and password and not has_usable_signed_in_auth_token(cfg, excluded):
+    if (
+        email
+        and password
+        and auto_relogin_enabled(cfg)
+        and not has_usable_signed_in_auth_token(cfg, excluded)
+    ):
         async with ARENA_AUTH_REFRESH_LOCK:
             cfg = _m().get_config()
             email, password = get_arena_email_credentials(cfg)
@@ -1508,26 +1626,9 @@ async def try_refresh_arena_auth_token(
                 _persist_refreshed_auth_token(cfg, token, refreshed)
                 return refreshed
 
-    email, password = get_arena_email_credentials(cfg)
-    if email and password:
-        try:
-            refreshed = await _m().sign_in_arena_email_via_http(email, password, cfg)
-        except Exception:
-            refreshed = None
-        if refreshed:
-            _m().EPHEMERAL_ARENA_AUTH_TOKEN = refreshed
-            _persist_refreshed_auth_token(cfg, token, refreshed)
-            return refreshed
-
-    if not token.startswith("base64-") and not (email and password):
-        return None
-
-    try:
-        from .account_recovery import recover_arena_auth_session
-
-        return await recover_arena_auth_session(old_token=token, config=cfg)
-    except Exception:
-        return None
+    # Refresh and rotation are exhausted: fall back to a full sign-in with the
+    # configured account (HTTP first, browser recovery second).
+    return await relogin_arena_account(cfg, old_token=token, reason="401")
 
 
 def get_next_auth_token(exclude_tokens: set = None, *, allow_ephemeral_fallback: bool = True):

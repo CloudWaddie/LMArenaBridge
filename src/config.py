@@ -49,6 +49,7 @@ def _apply_config_defaults(config: dict) -> None:
     config.setdefault("auth_tokens", [])
     config.setdefault("arena_email", "")
     config.setdefault("arena_password", "")
+    config.setdefault("auto_relogin", True)
     config.setdefault("proxy_url", "")
     config.setdefault("cf_clearance", "")
     config.setdefault("api_keys", [])

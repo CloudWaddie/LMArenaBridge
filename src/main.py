@@ -49,6 +49,7 @@ from .auth import (
     _format_arena_auth_cookie_pairs,
     _parse_set_cookie_pairs,
     _upsert_browser_session_into_config,
+    auto_relogin_enabled,
     browser_proxy_kwargs,
     canonicalize_auth_tokens,
     extract_supabase_anon_key_from_text,
@@ -73,6 +74,7 @@ from .auth import (
     refresh_arena_auth_token_via_lmarena_http,
     refresh_arena_auth_token_via_supabase,
     refresh_expiring_auth_tokens,
+    relogin_arena_account,
     remove_auth_token,
     sign_in_arena_email_via_http,
     try_refresh_arena_auth_token,
@@ -95,6 +97,7 @@ from .recaptcha import (
     _maybe_inject_arena_auth_cookie_from_localstorage,
     _mint_recaptcha_v3_token_in_page,
     _set_provisional_user_id_in_browser,
+    claim_cached_recaptcha_token,
     extract_recaptcha_params_from_text,
     find_chrome_executable,
     get_cached_recaptcha_token,
@@ -2777,6 +2780,7 @@ async def save_arena_account(
     session=Depends(get_current_session),
     arena_email: str = Form(""),
     arena_password: str = Form(""),
+    auto_relogin: list[str] = Form([]),
     action: str = Form("save_and_login"),
     csrf_token: str = Form(""),
 ):
@@ -2784,6 +2788,8 @@ async def save_arena_account(
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
     config = get_config()
+    if auto_relogin:
+        config["auto_relogin"] = "1" in auto_relogin
     if action == "clear":
         config["arena_email"] = ""
         config["arena_password"] = ""
@@ -3569,7 +3575,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             else:
                 # Best-effort: use a cached token so browser transports don't have to wait on grecaptcha to load.
                 # (They can still mint in-session if needed.)
-                recaptcha_token = get_cached_recaptcha_token()
+                recaptcha_token = claim_cached_recaptcha_token()
                 if recaptcha_token:
                     debug_print("🔐 Strict model: using cached reCAPTCHA v3 token in payload.")
                 else:
@@ -3577,23 +3583,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         "🔐 Strict model: reCAPTCHA token will be minted in the Chrome fetch session."
                     )
         else:
-            # reCAPTCHA v3 tokens can behave like single-use tokens; force a fresh token for streaming requests.
-            # For streaming, we defer this until inside generate_stream to avoid blocking initial headers.
-            if stream:
+            # reCAPTCHA v3 tokens are single-use and get consumed by the upstream
+            # request, so mint one BEFORE the payload is assembled: an empty
+            # recaptchaV3Token is commonly rejected with 403/429. If minting fails,
+            # browser transports still mint in-page as a fallback.
+            recaptcha_token = await refresh_recaptcha_token(force_new=False)
+            if not recaptcha_token:
+                # Do not hard-fail: browser/userscript transports mint the
+                # token in-page and accept an empty payload token (same
+                # fallback the strict-model path uses).
+                debug_print(
+                    "⚠️ reCAPTCHA mint failed pre-flight; proceeding with empty "
+                    "token and letting transport fallback mint in-page."
+                )
                 recaptcha_token = ""
             else:
-                recaptcha_token = await refresh_recaptcha_token(force_new=False)
-                if not recaptcha_token:
-                    # Do not hard-fail: browser/userscript transports mint the
-                    # token in-page and accept an empty payload token (same
-                    # fallback the strict-model path uses).
-                    debug_print(
-                        "⚠️ reCAPTCHA mint failed pre-flight; proceeding with empty "
-                        "token and letting transport fallback mint in-page."
-                    )
-                    recaptcha_token = ""
-                else:
-                    debug_print(f"🔑 Using reCAPTCHA v3 token: {recaptcha_token[:20]}...")
+                debug_print(f"🔑 Using reCAPTCHA v3 token: {recaptcha_token[:20]}...")
         # -----------------------------------------------
 
         # Generate conversation ID from context (API key + model + FULL system
@@ -3789,14 +3794,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
         async def _refresh_or_rotate_auth_token(*, clear_recaptcha: bool = False) -> bool:
             nonlocal current_token, headers
-            refreshed = await try_refresh_arena_auth_token(current_token)
-            if refreshed and refreshed not in failed_tokens:
-                current_token = refreshed
+
+            def _adopt(token: str, message: str) -> bool:
+                nonlocal current_token, headers
+                current_token = token
                 headers = get_request_headers_with_token(current_token, recaptcha_token)
                 if clear_recaptcha and isinstance(payload, dict):
                     payload["recaptchaV3Token"] = ""
-                debug_print("🔄 Refreshed arena-auth-prod-v1 session after 401. Retrying...")
+                debug_print(message)
                 return True
+
+            refreshed = await try_refresh_arena_auth_token(current_token)
+            if refreshed and refreshed not in failed_tokens:
+                return _adopt(
+                    refreshed,
+                    "🔄 Refreshed arena-auth-prod-v1 session after 401. Retrying...",
+                )
             # Refreshing the failed token did not work. Other pooled sessions may be
             # expired too, and rotation filters those out before ever trying them, so
             # refresh them (bounded) to give rotation a healthy pool.
@@ -3808,13 +3821,26 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             except Exception:
                 pass
             try:
-                current_token = _get_next_healthy_auth_token(exclude_tokens=failed_tokens)
-                headers = get_request_headers_with_token(current_token, recaptcha_token)
-                debug_print(f"🔄 Retrying with next token: {current_token[:20]}...")
-                return True
+                next_token = _get_next_healthy_auth_token(exclude_tokens=failed_tokens)
             except HTTPException as e:
-                debug_print(f"❌ No more tokens available: {e.detail}")
-                return False
+                next_token = ""
+                debug_print(f"⚠️ No alternative token to rotate to: {e.detail}")
+            if next_token and next_token != current_token and next_token not in failed_tokens:
+                return _adopt(next_token, f"🔄 Retrying with next token: {next_token[:20]}...")
+
+            # Last resort: every token is dead and the refresh chain produced nothing.
+            # Sign in again with the configured Arena account (bounded, see auth.py).
+            relogged = await relogin_arena_account(
+                old_token=current_token,
+                exclude_tokens=failed_tokens,
+                reason="401",
+            )
+            if relogged:
+                return _adopt(relogged, "🔄 Re-logged into Arena. Retrying...")
+            debug_print(
+                "❌ No usable token left and auto re-login did not recover a session."
+            )
+            return False
 
         async def make_request_with_retry(url, payload, http_method, max_retries=3):
             nonlocal current_token, headers, failed_tokens, recaptcha_token
@@ -4181,7 +4207,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     and not str(payload.get("recaptchaV3Token") or "").strip()
                                 ):
                                     try:
-                                        cached = get_cached_recaptcha_token()
+                                        cached = claim_cached_recaptcha_token()
                                     except Exception:
                                         cached = ""
                                     if cached:
@@ -4237,7 +4263,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     and not str(payload.get("recaptchaV3Token") or "").strip()
                                 ):
                                     try:
-                                        cached_token = get_cached_recaptcha_token()
+                                        cached_token = claim_cached_recaptcha_token()
                                     except Exception:
                                         cached_token = ""
                                     if cached_token:
@@ -5078,18 +5104,13 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 ):
                                     if proxy_status == HTTPStatus.UNAUTHORIZED:
                                         debug_print(
-                                            "🔒 Userscript proxy upstream 401. Rotating auth token..."
+                                            "🔒 Userscript proxy upstream 401. Refreshing or re-logging in..."
                                         )
                                         failed_tokens.add(current_token)
                                         _mark_token_auth_failed(current_token)
-                                        try:
-                                            current_token = _get_next_healthy_auth_token(
-                                                exclude_tokens=failed_tokens
-                                            )
-                                            headers = get_request_headers_with_token(
-                                                current_token, recaptcha_token
-                                            )
-                                        except HTTPException:
+                                        if not await _refresh_or_rotate_auth_token(
+                                            clear_recaptcha=True
+                                        ):
                                             truncated_hint = (
                                                 " Your token looks like a truncated arena-auth-prod-v1.0 chunk missing arena-auth-prod-v1.1."
                                                 if is_truncated_arena_auth_token(current_token)
@@ -5097,7 +5118,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             )
                                             yield _sse_error(
                                                 f"Unauthorized: Your LMArena auth token has expired or is invalid.{truncated_hint} "
-                                                "Please combine both .0 and .1 chunks or configure email/password auto-refresh in the dashboard.",
+                                                "Auto re-login did not recover the session; check Arena email/password in the dashboard or paste a fresh token.",
                                                 "authentication_error",
                                                 HTTPStatus.UNAUTHORIZED,
                                             )
@@ -5324,16 +5345,24 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 yield ka
                             continue
                         elif e.response.status_code == 401:
+                            failed_tokens.add(current_token)
                             _mark_token_auth_failed(current_token)
                             current_retry_attempt += 1
-                            if current_retry_attempt > max_retries:
-                                error_msg = "LMArena API error 401: Unauthorized. Max retries exceeded. Terminating stream."
-                                debug_print(f"❌ {error_msg}")
-                                yield _sse_error(error_msg, "api_error", e.response.status_code)
-                                return
-                            async for ka in wait_with_keepalive(2.0):
-                                yield ka
-                            continue
+                            if (
+                                current_retry_attempt <= max_retries
+                                and await _refresh_or_rotate_auth_token(clear_recaptcha=True)
+                            ):
+                                async for ka in wait_with_keepalive(1.0):
+                                    yield ka
+                                continue
+                            error_msg = (
+                                "LMArena API error 401: Unauthorized and no Arena session could be "
+                                "recovered. Configure Arena email/password in the dashboard "
+                                "(auto re-login) or paste a fresh token."
+                            )
+                            debug_print(f"❌ {error_msg}")
+                            yield _sse_error(error_msg, "authentication_error", e.response.status_code)
+                            return
                         else:
                             try:
                                 raw = await e.response.aread()

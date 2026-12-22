@@ -315,6 +315,31 @@ def get_status_emoji(status_code: int) -> str:
     return "ℹ️"
 
 
+async def _upstream_stream_error_detail(e) -> str:
+    """A useful error detail for a non-2xx upstream stream response.
+
+    The transport chain has usually consumed the response body by the time the
+    error reaches the handler, so an arena 422 surfaces as a bare status. Arena's
+    evaluation endpoint 422s are almost always its ToS content filter ("Request
+    rejected: Content violates our terms of use"), so say that instead of a
+    bare code the operator can't act on."""
+    try:
+        raw = await e.response.aread()
+        body_text = (
+            raw.decode("utf-8", errors="replace")
+            if isinstance(raw, (bytes, bytearray))
+            else str(raw)
+        ).strip()
+    except Exception:
+        body_text = ""
+    if not body_text and getattr(e.response, "status_code", 0) == HTTPStatus.UNPROCESSABLE_ENTITY:
+        body_text = (
+            "Request rejected: Content violates arena.ai's terms of use "
+            "(or the payload was invalid)."
+        )
+    return body_text
+
+
 def log_http_status(status_code: int, context: str = "") -> None:
     emoji = get_status_emoji(status_code)
     message = STATUS_MESSAGES.get(status_code, f"Unknown Status {status_code}")
@@ -4267,15 +4292,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 yield ka
                             continue
                         else:
-                            try:
-                                raw = await e.response.aread()
-                                body_text = (
-                                    raw.decode("utf-8", errors="replace")
-                                    if isinstance(raw, (bytes, bytearray))
-                                    else str(raw)
-                                ).strip()
-                            except Exception:
-                                body_text = ""
+                            body_text = await _upstream_stream_error_detail(e)
                             error_msg = (
                                 f"LMArena API error {e.response.status_code}: {body_text[:800]}"
                                 if body_text

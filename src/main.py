@@ -1748,6 +1748,11 @@ _DASHBOARD_NOTICES = {
     ),
     "key_created": ("API key created.", "ok"),
     "key_deleted": ("API key deleted.", "ok"),
+    "key_last_protected": (
+        "Refusing to delete the last API key — without it the API would accept anonymous "
+        "traffic. Create a new key first, then delete this one.",
+        "warn",
+    ),
     "proxy_saved": ("Proxy settings saved.", "ok"),
     "proxy_cleared": ("Proxy settings cleared (using direct connection).", "ok"),
     "proxy_invalid": (
@@ -1849,14 +1854,26 @@ async def delete_key(
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
+    notice = "key_deleted"
+
+    def _delete_key(cfg):
+        nonlocal notice
+        remaining = [k for k in cfg["api_keys"] if k.get("key") != key_id]
+        if cfg["api_keys"] and not remaining:
+            # Removing the last configured key would reopen the API to anonymous
+            # traffic; create a replacement key first.
+            notice = "key_last_protected"
+            return
+        cfg["api_keys"] = remaining
+
     try:
         config = get_config()
-        config["api_keys"] = [k for k in config["api_keys"] if k.get("key") != key_id]
+        _delete_key(config)
         save_config(config)
     except Exception as e:
         debug_print(f"❌ Error deleting key: {e}")
     return RedirectResponse(
-        url="/dashboard?notice=key_deleted", status_code=status.HTTP_303_SEE_OTHER
+        url=f"/dashboard?notice={notice}", status_code=status.HTTP_303_SEE_OTHER
     )
 
 

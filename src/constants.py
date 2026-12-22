@@ -216,6 +216,9 @@ RECAPTCHA_V3_TOKEN_LIFETIME_SECONDS = 115
 # Background refresh interval (seconds)
 PERIODIC_REFRESH_INTERVAL_SECONDS = 1800  # 30 minutes
 
+# In-memory chat history: conversations kept per API key (LRU-evicted).
+MAX_CHAT_SESSIONS_PER_KEY = 100
+
 # Rate limiting
 RATE_LIMIT_WINDOW_SECONDS = 60
 DEFAULT_RATE_LIMIT_RPM = 60

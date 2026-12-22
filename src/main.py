@@ -1152,7 +1152,19 @@ def get_request_headers():
 async def get_current_session(request: Request):
     session_id = request.cookies.get("session_id")
     if session_id and session_id in dashboard_sessions:
-        return dashboard_sessions[session_id]
+        session = dashboard_sessions[session_id]
+        # Expire dashboard sessions after DASHBOARD_SESSION_TTL_SECONDS instead of
+        # keeping them valid until restart; logins are cheap and a TTL bounds the
+        # blast radius of a leaked session cookie.
+        created = session.get("created") if isinstance(session, dict) else None
+        try:
+            created = float(created or 0)
+        except (TypeError, ValueError):
+            created = 0
+        if created and (time.time() - created) > constants.DASHBOARD_SESSION_TTL_SECONDS:
+            dashboard_sessions.pop(session_id, None)
+            return None
+        return session
     return None
 
 
@@ -1672,11 +1684,44 @@ async def login_page(request: Request, error: str | None = None):
     return HTMLResponse(content=body, headers=_dashboard_module.security_headers())
 
 
+_LOGIN_FAILURES: dict[str, list[float]] = defaultdict(list)
+
+
+def _client_host(request: Request) -> str:
+    return str(getattr(request.client, "host", "") or "unknown")
+
+
+def _login_is_throttled(request: Request) -> bool:
+    """Reject password attempts after LOGIN_MAX_FAILURES failures within the window."""
+    failures = _LOGIN_FAILURES.get(_client_host(request))
+    if not failures:
+        return False
+    now = time.time()
+    recent = [t for t in failures if now - t < constants.LOGIN_FAILURE_WINDOW_SECONDS]
+    if recent:
+        _LOGIN_FAILURES[_client_host(request)] = recent
+    else:
+        _LOGIN_FAILURES.pop(_client_host(request), None)
+    return len(recent) >= constants.LOGIN_MAX_FAILURES
+
+
+def _note_login_failure(request: Request) -> None:
+    _LOGIN_FAILURES[_client_host(request)].append(time.time())
+
+
+def _clear_login_failures(request: Request) -> None:
+    _LOGIN_FAILURES.pop(_client_host(request), None)
+
+
 @app.post("/login")
 async def login_submit(request: Request, password: str = Form(...)):
+    if _login_is_throttled(request):
+        # Same redirect as a wrong password: don't reveal that throttling tripped.
+        return RedirectResponse(url="/login?error=1", status_code=status.HTTP_303_SEE_OTHER)
     config = get_config()
     expected = str(config.get("password") or "")
     if _dashboard_module.verify_dashboard_password(password, expected):
+        _clear_login_failures(request)
         session_id = secrets.token_urlsafe(32)
         dashboard_sessions[session_id] = {
             "user": "admin",
@@ -1693,6 +1738,7 @@ async def login_submit(request: Request, password: str = Form(...)):
             path="/",
         )
         return response
+    _note_login_failure(request)
     return RedirectResponse(url="/login?error=1", status_code=status.HTTP_303_SEE_OTHER)
 
 

@@ -12,6 +12,7 @@ import re
 import secrets
 import sys
 import time
+import traceback
 import uuid
 from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -1095,32 +1096,48 @@ def load_usage_stats():
 
 def save_config(config, *, preserve_auth_tokens: bool = True):
     try:
-        # Avoid clobbering user-provided auth tokens when multiple tasks write config.json concurrently.
-        # Background refreshes/cookie upserts shouldn't overwrite auth tokens that may have been added via the dashboard.
-        if preserve_auth_tokens:
-            try:
-                with open(CONFIG_FILE) as f:
-                    on_disk = json.load(f)
-            except Exception:
-                on_disk = None
+        with _config_module.CONFIG_IO_LOCK:
+            # Avoid clobbering user-provided auth tokens when multiple tasks write config.json concurrently.
+            # Background refreshes/cookie upserts shouldn't overwrite auth tokens that may have been added via the dashboard.
+            if preserve_auth_tokens:
+                try:
+                    with open(CONFIG_FILE) as f:
+                        on_disk = json.load(f)
+                except Exception:
+                    on_disk = None
 
-            if isinstance(on_disk, dict):
-                if "auth_tokens" in on_disk and isinstance(on_disk.get("auth_tokens"), list):
-                    config["auth_tokens"] = list(on_disk.get("auth_tokens") or [])
-                if "auth_token" in on_disk:
-                    config["auth_token"] = str(on_disk.get("auth_token") or "")
+                if isinstance(on_disk, dict):
+                    if "auth_tokens" in on_disk and isinstance(on_disk.get("auth_tokens"), list):
+                        config["auth_tokens"] = list(on_disk.get("auth_tokens") or [])
+                    if "auth_token" in on_disk:
+                        config["auth_token"] = str(on_disk.get("auth_token") or "")
 
-        # Persist in-memory stats to the config dict before saving
-        config["usage_stats"] = dict(model_usage_stats)
-        tmp_path = f"{CONFIG_FILE}.tmp"
-        # config.json holds live Arena session cookies and the dashboard password.
-        with open(tmp_path, "w") as f:
-            json.dump(config, f, indent=4)
-        with suppress(OSError):
-            os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, CONFIG_FILE)
+            # Persist in-memory stats to the config dict before saving
+            config["usage_stats"] = dict(model_usage_stats)
+            tmp_path = f"{CONFIG_FILE}.tmp"
+            # config.json holds live Arena session cookies and the dashboard password.
+            with open(tmp_path, "w") as f:
+                json.dump(config, f, indent=4)
+            _config_module._apply_private_file_permissions(tmp_path)
+            os.replace(tmp_path, CONFIG_FILE)
     except Exception as e:
         debug_print(f"❌ Error saving config: {e}")
+        if os.environ.get("LMAB_VERBOSE_CONFIG_ERRORS"):
+            traceback.print_exc()
+
+
+def _update_config(mutator, *, preserve_auth_tokens: bool = True) -> dict:
+    """Read-modify-write config.json under the IO lock so concurrent writers
+    (dashboard endpoints, background refreshes) can't drop each other's changes.
+
+    `mutator` is synchronous and must not await anything. If it returns False,
+    the write is skipped (the mutation was rejected)."""
+    with _config_module.CONFIG_IO_LOCK:
+        config = get_config()
+        if mutator(config) is False:
+            return config
+        save_config(config, preserve_auth_tokens=preserve_auth_tokens)
+        return config
 
 
 def get_request_headers():
@@ -1803,9 +1820,11 @@ async def update_auth_token(
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
-    config = get_config()
-    config["auth_token"] = normalize_arena_auth_token_input(auth_token)
-    save_config(config, preserve_auth_tokens=False)
+
+    def _set_token(cfg):
+        cfg["auth_token"] = normalize_arena_auth_token_input(auth_token)
+
+    _update_config(_set_token, preserve_auth_tokens=False)
     return RedirectResponse(
         url="/dashboard?notice=token_added", status_code=status.HTTP_303_SEE_OTHER
     )
@@ -1823,15 +1842,18 @@ async def create_key(
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
     try:
-        config = get_config()
-        new_key = {
-            "name": name.strip()[:80] or "Unnamed Key",
-            "key": f"sk-lmab-{uuid.uuid4()}",
-            "rpm": max(1, min(rpm, 1000)),
-            "created": int(time.time()),
-        }
-        config["api_keys"].append(new_key)
-        save_config(config)
+
+        def _add_key(cfg):
+            cfg["api_keys"].append(
+                {
+                    "name": name.strip()[:80] or "Unnamed Key",
+                    "key": f"sk-lmab-{uuid.uuid4()}",
+                    "rpm": max(1, min(rpm, 1000)),
+                    "created": int(time.time()),
+                }
+            )
+
+        _update_config(_add_key)
     except Exception as e:
         debug_print(f"❌ Error creating key: {e}")
     return RedirectResponse(
@@ -1849,10 +1871,12 @@ async def delete_key(
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
+
+    def _delete_key(cfg):
+        cfg["api_keys"] = [k for k in cfg["api_keys"] if k.get("key") != key_id]
+
     try:
-        config = get_config()
-        config["api_keys"] = [k for k in config["api_keys"] if k.get("key") != key_id]
-        save_config(config)
+        _update_config(_delete_key)
     except Exception as e:
         debug_print(f"❌ Error deleting key: {e}")
     return RedirectResponse(
@@ -1871,17 +1895,21 @@ async def add_auth_token(
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
     notice = "token_added"
-    try:
-        config = get_config()
+
+    def _add_token(cfg):
+        nonlocal notice
         token = normalize_arena_auth_token_input(new_auth_token)
-        if token:
-            if is_truncated_arena_auth_token(token):
-                notice = "token_truncated"
-            if "auth_tokens" not in config or not isinstance(config["auth_tokens"], list):
-                config["auth_tokens"] = []
-            if token not in config["auth_tokens"]:
-                config["auth_tokens"].append(token)
-                save_config(config, preserve_auth_tokens=False)
+        if not token:
+            return
+        if is_truncated_arena_auth_token(token):
+            notice = "token_truncated"
+        if not isinstance(cfg.get("auth_tokens"), list):
+            cfg["auth_tokens"] = []
+        if token not in cfg["auth_tokens"]:
+            cfg["auth_tokens"].append(token)
+
+    try:
+        _update_config(_add_token, preserve_auth_tokens=False)
     except Exception as e:
         debug_print(f"❌ Error adding auth token: {e}")
     return RedirectResponse(
@@ -1899,16 +1927,16 @@ async def delete_auth_token(
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
-    try:
-        config = get_config()
-        auth_tokens = config.get("auth_tokens", [])
+
+    def _delete_token(cfg):
+        auth_tokens = cfg.get("auth_tokens", [])
         if 0 <= token_index < len(auth_tokens):
             removed = str(auth_tokens.pop(token_index) or "").strip()
-            config["auth_tokens"] = auth_tokens
+            cfg["auth_tokens"] = auth_tokens
             if removed and removed not in auth_tokens:
-                if str(config.get("auth_token") or "").strip() == removed:
-                    config["auth_token"] = ""
-                cookie_store = config.get("browser_cookies")
+                if str(cfg.get("auth_token") or "").strip() == removed:
+                    cfg["auth_token"] = ""
+                cookie_store = cfg.get("browser_cookies")
                 if (
                     isinstance(cookie_store, dict)
                     and str(cookie_store.get("arena-auth-prod-v1") or "").strip() == removed
@@ -1917,7 +1945,9 @@ async def delete_auth_token(
                 global EPHEMERAL_ARENA_AUTH_TOKEN
                 if str(EPHEMERAL_ARENA_AUTH_TOKEN or "").strip() == removed:
                     EPHEMERAL_ARENA_AUTH_TOKEN = None
-            save_config(config, preserve_auth_tokens=False)
+
+    try:
+        _update_config(_delete_token, preserve_auth_tokens=False)
     except Exception as e:
         debug_print(f"❌ Error deleting auth token: {e}")
     return RedirectResponse(
@@ -1937,35 +1967,49 @@ async def save_arena_account(
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
-    config = get_config()
+
+    def _clear_account(cfg):
+        cfg["arena_email"] = ""
+        cfg["arena_password"] = ""
+
     if action == "clear":
-        config["arena_email"] = ""
-        config["arena_password"] = ""
-        save_config(config, preserve_auth_tokens=False)
+        _update_config(_clear_account, preserve_auth_tokens=False)
         return RedirectResponse(
             url="/dashboard?notice=account_cleared", status_code=status.HTTP_303_SEE_OTHER
         )
 
     email = arena_email.strip()
     new_pw = arena_password.strip()
+    pw = ""
     if new_pw and not _is_secure_or_loopback_request(request):
         return RedirectResponse(
             url="/dashboard?notice=account_insecure", status_code=status.HTTP_303_SEE_OTHER
         )
-    # Only reuse the stored password for the same account; never pair it with a different email.
-    stored_email = str(config.get("arena_email") or "").strip()
-    pw = new_pw or (
-        str(config.get("arena_password") or "").strip()
-        if email.lower() == stored_email.lower()
-        else ""
-    )
-    if not email or not pw:
+
+    def _save_account(cfg):
+        nonlocal pw
+        # Only reuse the stored password for the same account; never pair it with a different email.
+        stored_email = str(cfg.get("arena_email") or "").strip()
+        pw = new_pw or (
+            str(cfg.get("arena_password") or "").strip()
+            if email.lower() == stored_email.lower()
+            else ""
+        )
+        if not pw:
+            pw = ""
+            return False
+        cfg["arena_email"] = email
+        cfg["arena_password"] = pw
+
+    if not email:
         return RedirectResponse(
             url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER
         )
-    config["arena_email"] = email
-    config["arena_password"] = pw
-    save_config(config, preserve_auth_tokens=False)
+    config = _update_config(_save_account, preserve_auth_tokens=False)
+    if not pw:
+        return RedirectResponse(
+            url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER
+        )
 
     if action == "save_and_login":
         new_token = await sign_in_arena_email_via_http(email, pw, config)
@@ -1998,10 +2042,12 @@ async def save_proxy(
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
-    config = get_config()
+
+    def _clear_proxy(cfg):
+        cfg["proxy_url"] = ""
+
     if action == "clear" or not proxy_url.strip():
-        config["proxy_url"] = ""
-        save_config(config)
+        _update_config(_clear_proxy)
         return RedirectResponse(
             url="/dashboard?notice=proxy_cleared", status_code=status.HTTP_303_SEE_OTHER
         )
@@ -2010,8 +2056,11 @@ async def save_proxy(
         return RedirectResponse(
             url="/dashboard?notice=proxy_invalid", status_code=status.HTTP_303_SEE_OTHER
         )
-    config["proxy_url"] = normalized
-    save_config(config)
+
+    def _save_proxy(cfg):
+        cfg["proxy_url"] = normalized
+
+    _update_config(_save_proxy)
     return RedirectResponse(
         url="/dashboard?notice=proxy_saved", status_code=status.HTTP_303_SEE_OTHER
     )
@@ -2037,9 +2086,10 @@ async def save_bid_dodge(
         return RedirectResponse(
             url="/dashboard?notice=bid_dodge_invalid", status_code=status.HTTP_303_SEE_OTHER
         )
-    config = get_config()
-    config["bid_dodge_turns"] = target_turns
-    save_config(config)
+    def _save_bid_dodge(cfg):
+        cfg["bid_dodge_turns"] = target_turns
+
+    _update_config(_save_bid_dodge)
     return RedirectResponse(
         url="/dashboard?notice=bid_dodge_saved", status_code=status.HTTP_303_SEE_OTHER
     )

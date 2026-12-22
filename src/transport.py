@@ -11,6 +11,7 @@ on main.X remain effective.
 
 import asyncio
 import contextlib
+import hmac
 import json
 import os
 import re
@@ -554,8 +555,10 @@ def _userscript_proxy_is_active(config: dict | None = None) -> bool:
 def _userscript_proxy_check_secret(request: Request) -> None:
     cfg = _m().get_config()
     secret = str(cfg.get("userscript_proxy_secret") or "").strip()
-    if secret and request.headers.get("X-LMBridge-Secret") != secret:
-        raise HTTPException(status_code=401, detail="Invalid userscript proxy secret")
+    if secret:
+        provided = str(request.headers.get("X-LMBridge-Secret") or "")
+        if not hmac.compare_digest(provided.encode("utf-8"), secret.encode("utf-8")):
+            raise HTTPException(status_code=401, detail="Invalid userscript proxy secret")
 
 
 def _cleanup_userscript_proxy_jobs(config: dict | None = None) -> None:

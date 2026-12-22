@@ -336,6 +336,7 @@ def build_debug_report(main_module: Any) -> str:
             f"recaptcha_action: {str(config.get('recaptcha_action') or getattr(main_module, 'RECAPTCHA_ACTION', 'unknown'))}",
             f"supabase_anon_key_discovered: {bool(getattr(main_module, 'SUPABASE_ANON_KEY', None))}",
             f"userscript_proxy_active: {userscript_active}",
+            f"userscript_proxy_secret_set: {bool(str(config.get('userscript_proxy_secret') or '').strip())}",
             f"chrome_executable_found: {chrome_found}",
             f"camoufox_installed: {camoufox_installed}",
             "",

@@ -122,9 +122,11 @@ def format_tools_instructions(
         )
     else:
         fmt = (
-            "To call one or more tools, respond with a fenced JSON block of the exact shape:\n"
-            '```json\n{"tool_calls": [{"name": "<tool_name>", "arguments": {<json_args>}}]}\n```\n'
-            "Do not fabricate tool results; wait for the tool output to be provided."
+            "To call a tool, output a fenced JSON block containing one call:\n"
+            '```json\n{"name": "<tool_name>", "arguments": {}}\n```\n'
+            "Put all tool parameters inside the arguments object. Use a separate block "
+            "for each call. End the response after the call blocks and continue after "
+            "the host returns the tool results."
         )
 
     execution = (
@@ -277,6 +279,21 @@ def _is_single_tool_call(item: Any) -> bool:
     return "name" in fn and ("arguments" in fn or "input" in fn)
 
 
+def _decode_fenced_tool_json(block: str) -> Any:
+    try:
+        return json.loads(block)
+    except json.JSONDecodeError as exc:
+        # A batch can end with an extra brace after its last complete call.
+        # Repair only that separator, leaving every call and argument byte intact.
+        if not re.fullmatch(r"}\s*]\s*}\s*", block[exc.pos :]):
+            return None
+        with contextlib.suppress(json.JSONDecodeError):
+            batch = json.loads(block[: exc.pos] + block[exc.pos + 1 :])
+            if isinstance(batch, dict) and isinstance(batch.get("tool_calls"), list):
+                return batch
+        return None
+
+
 def parse_tool_calls_from_text(
     text: str,
     *,
@@ -307,10 +324,7 @@ def parse_tool_calls_from_text(
                 spans_to_strip.append(m.span())
     else:
         for m in _JSON_FENCE_RE.finditer(text):
-            try:
-                obj = json.loads(m.group(1))
-            except Exception:
-                continue
+            obj = _decode_fenced_tool_json(m.group(1))
             if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
                 parsed = [
                     tc

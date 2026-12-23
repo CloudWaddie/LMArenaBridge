@@ -52,12 +52,37 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             self.assertEqual(calls[0]["function"], call["function"])
             self.assertEqual(parse_tool_calls_from_text(text, allowed_names=set())[1], [])
 
+    async def test_separate_json_blocks_are_parsed_in_order(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        text = (
+            '```json\n{"name":"lookup","arguments":{"id":1}}\n```\n'
+            '```json\n{"name":"lookup","arguments":{"id":2}}\n```'
+        )
+        remaining, calls = parse_tool_calls_from_text(text, allowed_names={"lookup"})
+        self.assertEqual(remaining, "")
+        self.assertEqual(
+            [json.loads(c["function"]["arguments"]) for c in calls], [{"id": 1}, {"id": 2}]
+        )
+
+    async def test_invalid_tool_arguments_and_unlisted_tools_are_not_recovered(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        blocks = (
+            '{"tool_calls":[{"name":"lookup","arguments":{"id":}}}]}',
+            '{"tool_calls":[{"name":"unlisted","arguments":{"id":1}}}]}',
+        )
+        for block in blocks:
+            text = f"```json\n{block}\n```"
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
     def _cfg(self, mode: str = "json") -> None:
         self.setup_config(
             {
                 "password": "admin",
                 "cf_clearance": "",
                 "auth_tokens": ["tok1"],
+                "bid_dodge_turns": 0,
                 "tool_calling_mode": mode,
                 "api_keys": [{"name": "k", "key": "test-key", "rpm": 999}],
             }
@@ -316,7 +341,10 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         self._cfg("json")
 
         payload_str = json.dumps(
-            '```json\n{"tool_calls": [{"name": "probe_tool", "arguments": {"x": "ok"}}]}\n```'
+            "Checking.```json\n"
+            '{"tool_calls":[{"name":"probe_tool","arguments":{"x":"ok"}},'
+            '{"name":"probe_tool","arguments":{"x":"last"},"title":"Probe"}}]}\n'
+            "```"
         )
 
         def fake_stream(self_client, method, url, *args, **kwargs):
@@ -370,7 +398,14 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         self.assertTrue(tool_deltas)
         self.assertEqual(events[0]["choices"][0]["delta"]["role"], "assistant")
         self.assertEqual(len({event["id"] for event in events}), 1)
-        self.assertEqual(tool_deltas[0][0]["function"]["name"], "probe_tool")
+        self.assertEqual(
+            [call["function"]["name"] for call in tool_deltas[0]], ["probe_tool", "probe_tool"]
+        )
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in tool_deltas[0]],
+            [{"x": "ok"}, {"x": "last"}],
+        )
+        self.assertEqual(events[1]["choices"][0]["delta"]["content"], "Checking.")
         self.assertEqual(events[-2]["choices"][0]["finish_reason"], "tool_calls")
         self.assertEqual(events[-1]["choices"], [])
         self.assertGreater(events[-1]["usage"]["total_tokens"], 0)

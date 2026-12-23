@@ -3794,7 +3794,16 @@ async def _complete_chat(request, api_key: dict, *, stateless: bool = False):
         # attachment processing uses the same capabilities as the payload.
         conversation_id = _derive_conversation_id(api_key["key"], model_public_name, messages)
         non_system_messages = [m for m in messages if m["role"] not in ("system", "developer")]
-        request_fingerprint = _fingerprint([messages, body.get("tools"), body.get("tool_choice")])
+        tool_mode = get_tool_calling_mode(get_config())
+        request_fingerprint = _fingerprint(
+            [
+                messages,
+                tool_mode,
+                body.get("tools"),
+                body.get("tool_choice"),
+                body.get("parallel_tool_calls"),
+            ]
+        )
         per_key_sessions = {} if stateless else chat_sessions.setdefault(api_key["key"], {})
         # Touch the conversation in use so FIFO eviction never drops it, then enforce bounds.
         if conversation_id in per_key_sessions:
@@ -3867,7 +3876,6 @@ async def _complete_chat(request, api_key: dict, *, stateless: bool = False):
                 raise HTTPException(400, "tool_choice must name a function.")
         elif tool_choice not in (None, "auto", "none", "required"):
             raise HTTPException(400, "Unsupported tool_choice.")
-        tool_mode = get_tool_calling_mode(get_config())
         if tools and tool_mode == "error":
             raise HTTPException(
                 status_code=400,

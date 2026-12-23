@@ -2502,6 +2502,25 @@ def _redact_inline_data_uris_for_history(text: str) -> str:
     return _INLINE_IMAGE_DATA_URI_RE.sub(r"\1[omitted]", text)
 
 
+def _touch_chat_session(session: dict) -> None:
+    """Refresh the LRU timestamp on a stored conversation so hot ones survive eviction."""
+    session["last_used"] = time.time()
+
+
+def _prune_chat_sessions(per_key_sessions: dict) -> None:
+    """Cap conversations per API key, evicting the least-recently-used first.
+
+    chat_sessions holds full message histories in memory; without a cap a
+    long-running server grows without bound."""
+    cap = constants.MAX_CHAT_SESSIONS_PER_KEY
+    excess = len(per_key_sessions) - cap
+    if excess <= 0:
+        return
+    ordered = sorted(per_key_sessions.items(), key=lambda kv: float(kv[1].get("last_used") or 0))
+    for conversation_id, _ in ordered[:excess]:
+        per_key_sessions.pop(conversation_id, None)
+
+
 @app.post("/api/v1/chat/completions")
 async def api_chat_completions(request: Request, api_key: dict = Depends(rate_limit_api_key)):
     debug_print("\n" + "=" * 80)
@@ -2678,6 +2697,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 )
             model_id = session["model_id"]
             model_capabilities = _saved_caps or model_capabilities
+            _touch_chat_session(session)
 
         # Determine modality based on model capabilities.
         # Priority: video > image > search > chat (webdev-only variants are
@@ -4277,16 +4297,21 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     "model": model_public_name,
                                     "model_id": model_id,
                                     "model_capabilities": model_capabilities,
+                                    "last_used": time.time(),
                                     "messages": [
                                         {"id": user_msg_id, "role": "user", "content": prompt},
                                         assistant_message,
                                     ],
                                 }
+                                _prune_chat_sessions(chat_sessions[api_key_str])
                                 debug_print(
                                     f"💾 Saved new session for conversation {conversation_id}"
                                 )
                             else:
                                 # Append new messages to history
+                                _touch_chat_session(
+                                    chat_sessions[api_key_str][conversation_id]
+                                )
                                 chat_sessions[api_key_str][conversation_id]["messages"].append(
                                     {"id": user_msg_id, "role": "user", "content": prompt}
                                 )
@@ -4650,14 +4675,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     "model": model_public_name,
                     "model_id": model_id,
                     "model_capabilities": model_capabilities,
+                    "last_used": time.time(),
                     "messages": [
                         {"id": user_msg_id, "role": "user", "content": prompt},
                         assistant_message,
                     ],
                 }
+                _prune_chat_sessions(chat_sessions[api_key_str])
                 debug_print(f"💾 Saved new session for conversation {conversation_id}")
             else:
                 # Append new messages to history
+                _touch_chat_session(chat_sessions[api_key_str][conversation_id])
                 chat_sessions[api_key_str][conversation_id]["messages"].append(
                     {"id": user_msg_id, "role": "user", "content": prompt}
                 )

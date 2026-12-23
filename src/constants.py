@@ -216,6 +216,14 @@ RECAPTCHA_V3_TOKEN_LIFETIME_SECONDS = 115
 # Background refresh interval (seconds)
 PERIODIC_REFRESH_INTERVAL_SECONDS = 1800  # 30 minutes
 
+# Dashboard session lifetime (seconds). Sessions older than this are dropped.
+DASHBOARD_SESSION_TTL_SECONDS = 12 * 3600
+
+# Login throttling: after this many failed passwords from one client inside the
+# failure window, further attempts are rejected until the oldest failure ages out.
+LOGIN_MAX_FAILURES = 5
+LOGIN_FAILURE_WINDOW_SECONDS = 900
+
 # Rate limiting
 RATE_LIMIT_WINDOW_SECONDS = 60
 DEFAULT_RATE_LIMIT_RPM = 60

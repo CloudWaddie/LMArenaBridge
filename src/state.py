@@ -3,6 +3,7 @@ Global state management for LMArenaBridge.
 Holds in-memory state that needs to be shared across modules.
 """
 
+import asyncio
 from collections import defaultdict
 from typing import Any
 
@@ -30,6 +31,11 @@ SUPABASE_ANON_KEY: str | None = None
 RECAPTCHA_TOKEN: str | None = None
 # Initialize expiry far in the past to force a refresh on startup
 RECAPTCHA_EXPIRY: Any = None  # Will be set on init
+
+# Bounds simultaneous ephemeral Camoufox launches (reCAPTCHA mint + buffered
+# fetch transports). The long-lived userscript-proxy browser is not counted.
+CAMOUFOX_LAUNCH_LIMIT = 2
+camoufox_launch_semaphore = asyncio.Semaphore(CAMOUFOX_LAUNCH_LIMIT)
 
 # Image cache: { md5_hash: { key: str, url: str, expiry: float } }
 IMAGES_CACHE: dict[str, dict] = {}

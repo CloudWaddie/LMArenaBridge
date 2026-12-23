@@ -73,7 +73,7 @@ curl http://localhost:5102/api/v1/chat/completions \
 
 Every API request must carry one of the configured keys, as either `Authorization: Bearer <api-key>` or `x-api-key: <api-key>` (the latter is what the Anthropic SDK sends to `/api/v1/messages`). Calls without a valid key are rejected with `401`.
 
-On first start the bridge generates a key if you have none and prints it to the console, so there is always something to authenticate with. The key is also listed in `/dashboard`. The dashboard refuses to delete the last configured key, since without one the API would accept anonymous traffic; edit `config.json` directly only if you accept that risk, and the next restart re-provisions a key anyway.
+On first start the bridge generates a key if you have none. Retrieve it from `/dashboard`. The dashboard refuses to delete the last configured key, since without one the API would accept anonymous traffic; edit `config.json` directly only if you accept that risk, and the next restart re-provisions a key anyway.
 
 The same first start provisions a `userscript_proxy_secret` in `config.json`. Every call to the userscript-proxy endpoints (`/api/v1/userscript/poll` and `/api/v1/userscript/push`) must carry it in an `X-LMBridge-Secret` header — paste the generated value into your userscript. Without a configured secret those endpoints return `503`.
 
@@ -130,6 +130,10 @@ Configure this in `/dashboard` (**Battle-free Sessions**) or via `bid_dodge_turn
 | `bid_dodge_turns` | — | `80` | Battle-free follow-up turn target (`0`–`150`, 5 s search cap) |
 | `userscript_proxy_secret` | — | auto-generated on first start | Shared secret required by `/api/v1/userscript/poll` and `/push` (`X-LMBridge-Secret` header) |
 | `api_keys` | — | `[]` | Client API keys with per-key RPM rate limits |
+
+External helpers are opt-in. For video frame extraction, set `LMAB_FFMPEG_PATH` to the absolute path of a trusted, patched FFmpeg installation. For the optional local vault adapter on Unix, set `ARENA_VAULT_DIR` only to a private directory you control: its `bin/arena_browser_login.py` runs as the bridge user. Neither helper is downloaded by the bridge.
+
+Tool calls are suggestions from an untrusted upstream model. The bridge checks the tool name and call envelope but cannot verify intent. Clients must validate arguments, isolate tool execution, and require approval before sensitive actions, including when a prompt includes a document or tool result.
 
 See [`CLAUDE.md`](CLAUDE.md) for architecture details, transport fallback order, and test commands.
 

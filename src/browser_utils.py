@@ -31,6 +31,28 @@ def _normalize_camoufox_window_mode(value: object) -> str:
     return "visible"
 
 
+def chrome_window_launch_args(
+    config: dict,
+    *,
+    mode_key: str = "chrome_fetch_window_mode",
+    headless: bool = False,
+) -> list[str]:
+    """Chrome flags that keep a headful window off the visible screen.
+
+    Headful Chrome is kept on purpose (reCAPTCHA v3 scores are much worse in
+    headless), but on macOS/Linux there is no Win32 window-hiding helper, so the
+    window used to pop up on screen. Position it far outside every display
+    instead. Windows keeps the existing hide/minimize/offscreen path in
+    ``_maybe_apply_camoufox_window_mode``.
+    """
+    if headless or _is_windows():
+        return []
+    mode = _normalize_camoufox_window_mode((config or {}).get(mode_key))
+    if mode == "visible":
+        return []
+    return ["--window-position=-10000,-10000", "--window-size=800,600"]
+
+
 def _windows_apply_window_mode_by_title_substring(title_substring: str, mode: str) -> bool:
     """
     Best-effort: hide/minimize/move-offscreen top-level windows whose title contains `title_substring`.
@@ -255,6 +277,70 @@ async def _maybe_apply_camoufox_window_mode(
         return
 
 
+async def hide_chrome_window_if_needed(
+    context,
+    config: dict,
+    *,
+    mode_key: str = "chrome_fetch_window_mode",
+    headless: bool = False,
+) -> bool:
+    """Hide the headful Chrome window without disabling headful mode.
+
+    macOS ignores ``--window-position`` (the window still opens on screen) and
+    there is no Win32-style window hiding, so the window is minimized over CDP.
+    Linux moves the window off-screen instead (minimizing when requested).
+    Windows keeps the existing ``_maybe_apply_camoufox_window_mode`` path.
+
+    Returns True when a window was actually hidden.
+    """
+    if headless or _is_windows():
+        return False
+    mode = _normalize_camoufox_window_mode((config or {}).get(mode_key))
+    if mode == "visible":
+        return False
+    try:
+        pages = list(getattr(context, "pages", []) or [])
+    except Exception:
+        pages = []
+    if not pages:
+        return False
+    try:
+        cdp = await context.new_cdp_session(pages[0])
+        try:
+            info = await cdp.send("Browser.getWindowForTarget")
+            window_id = info.get("windowId") if isinstance(info, dict) else None
+            if window_id is None:
+                return False
+            if sys.platform != "darwin":
+                await cdp.send(
+                    "Browser.setWindowBounds",
+                    {
+                        "windowId": window_id,
+                        "bounds": {
+                            "left": -10000,
+                            "top": -10000,
+                            "width": 800,
+                            "height": 600,
+                            "windowState": "normal",
+                        },
+                    },
+                )
+            if sys.platform == "darwin" or mode == "minimize":
+                await cdp.send(
+                    "Browser.setWindowBounds",
+                    {"windowId": window_id, "bounds": {"windowState": "minimized"}},
+                )
+                final = await cdp.send("Browser.getWindowForTarget")
+                state = ((final or {}).get("bounds") or {}).get("windowState")
+                return state == "minimized"
+            return True
+        finally:
+            with contextlib.suppress(Exception):
+                await cdp.detach()
+    except Exception:
+        return False
+
+
 async def click_turnstile(page) -> bool:
     """
     Attempts to locate and click the Cloudflare Turnstile widget.
@@ -407,3 +493,78 @@ async def _cancel_background_task(
     else:
         with contextlib.suppress(Exception):
             task.add_done_callback(_consume_background_task_exception)
+
+
+async def close_camoufox_cm(camoufox_cm) -> None:
+    """Tear down a Camoufox context manager even when the caller is cancelled.
+
+    A plain ``async with`` runs its ``__aexit__`` inside an already-cancelled
+    task, so the first await of the teardown can be interrupted and leave the
+    Camoufox browser plus its Playwright node driver running. Running the
+    teardown as its own shielded task guarantees it completes (or fails)
+    independently of the caller.
+    """
+    if camoufox_cm is None:
+        return
+    cleanup = asyncio.ensure_future(camoufox_cm.__aexit__(None, None, None))
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        # Keep the teardown running in the background, then propagate cancellation.
+        cleanup.add_done_callback(lambda t: t.cancelled() or t.exception())
+        raise
+    except Exception:
+        pass
+
+
+@contextlib.asynccontextmanager
+async def bounded_camoufox(camoufox_cm):
+    """Yield one Camoufox browser under the shared launch limit, closing it reliably.
+
+    Each Camoufox instance is a full Firefox process tree, so concurrent
+    launches are capped by ``state.camoufox_launch_semaphore`` and teardown is
+    guaranteed even if the surrounding request is cancelled.
+    """
+    from .state import camoufox_launch_semaphore
+
+    await camoufox_launch_semaphore.acquire()
+    try:
+        browser = await camoufox_cm.__aenter__()
+    except BaseException:
+        try:
+            await close_camoufox_cm(camoufox_cm)
+        finally:
+            camoufox_launch_semaphore.release()
+        raise
+    try:
+        yield browser
+    finally:
+        try:
+            await close_camoufox_cm(camoufox_cm)
+        finally:
+            camoufox_launch_semaphore.release()
+
+
+async def launch_persistent_context_with_retry(
+    playwright, *, attempts: int = 3, delay_seconds: float = 3.0, **kwargs
+):
+    """Launch a persistent Chrome context, retrying while another instance holds the profile.
+
+    Two concurrent launches on the same user-data-dir fail with
+    "Target page, context or browser has been closed" (SingletonLock). Waiting
+    for the other Chrome to finish is much better than dropping the transport.
+    """
+    last_exc = None
+    for attempt in range(max(1, int(attempts))):
+        try:
+            return await playwright.chromium.launch_persistent_context(**kwargs)
+        except Exception as e:
+            last_exc = e
+            message = str(e)
+            retryable = (
+                ("closed" in message) or ("in use" in message.lower()) or ("Singleton" in message)
+            )
+            if attempt == max(1, int(attempts)) - 1 or not retryable:
+                raise
+            await asyncio.sleep(float(delay_seconds))
+    raise last_exc  # pragma: no cover

@@ -3,9 +3,13 @@ Configuration management for LMArenaBridge.
 Handles loading, saving, and managing configuration.
 """
 
-import contextlib
 import json
 import os
+import sys
+import tempfile
+import threading
+import traceback
+from collections.abc import Callable
 from typing import Any
 
 from . import constants
@@ -13,6 +17,13 @@ from . import constants
 # Global state
 _current_config_file: str = constants.CONFIG_FILE
 _current_token_index: int = 0
+
+# Serializes config.json read-modify-write cycles so concurrent writers (dashboard
+# endpoints, background refreshes, startup browser capture) can't drop each
+# other's changes. Reentrant so nested helpers can take it freely.
+CONFIG_IO_LOCK = threading.RLock()
+
+_chmod_unavailable_warned = False
 
 
 def get_config() -> dict:
@@ -78,39 +89,92 @@ def _apply_config_defaults(config: dict) -> None:
         config["api_keys"] = normalized_keys
 
 
-def save_config(config: dict, *, preserve_auth_tokens: bool = True) -> None:
+def update_config(
+    mutate: Callable[[dict], Any],
+    *,
+    preserve_auth_tokens: bool = True,
+) -> dict:
+    """Read-modify-write config.json atomically under the IO lock.
+
+    `mutate` receives the freshly-read config dict and may modify it in place.
+    It must not await anything — do all async work before or after this call.
+    Returning False from `mutate` skips the write (the mutation was rejected).
+    Returns the config dict that was read."""
+    with CONFIG_IO_LOCK:
+        config = get_config()
+        if mutate(config) is False:
+            return config
+        if not save_config(config, preserve_auth_tokens=preserve_auth_tokens):
+            raise OSError("Could not persist configuration")
+        return config
+
+
+def save_config(
+    config: dict, *, preserve_auth_tokens: bool = True, path: str | None = None
+) -> bool:
     """
     Save configuration to file.
 
     Args:
         config: Configuration dictionary to save
         preserve_auth_tokens: If True, don't overwrite auth tokens from disk
+
+    Returns:
+        True when the config was persisted, False when the write failed.
     """
+    path = path or _current_config_file
     try:
-        if preserve_auth_tokens:
+        with CONFIG_IO_LOCK:
+            if preserve_auth_tokens:
+                try:
+                    with open(path) as f:
+                        on_disk = json.load(f)
+                except FileNotFoundError:
+                    on_disk = None
+
+                if isinstance(on_disk, dict):
+                    if "auth_tokens" in on_disk and isinstance(on_disk.get("auth_tokens"), list):
+                        config["auth_tokens"] = list(on_disk.get("auth_tokens") or [])
+                    if "auth_token" in on_disk:
+                        config["auth_token"] = str(on_disk.get("auth_token") or "")
+
+            tmp_path = None
             try:
-                with open(_current_config_file) as f:
-                    on_disk = json.load(f)
-            except Exception:
-                on_disk = None
-
-            if isinstance(on_disk, dict):
-                if "auth_tokens" in on_disk and isinstance(on_disk.get("auth_tokens"), list):
-                    config["auth_tokens"] = list(on_disk.get("auth_tokens") or [])
-                if "auth_token" in on_disk:
-                    config["auth_token"] = str(on_disk.get("auth_token") or "")
-
-        # usage_stats will be set by the caller
-
-        tmp_path = f"{_current_config_file}.tmp"
-        # config.json holds live Arena session cookies and the dashboard password.
-        with open(tmp_path, "w") as f:
-            json.dump(config, f, indent=4)
-        with contextlib.suppress(OSError):
-            os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, _current_config_file)
+                with tempfile.NamedTemporaryFile(
+                    mode="w", dir=os.path.dirname(os.path.abspath(path)), delete=False
+                ) as tmp:
+                    tmp_path = tmp.name
+                    json.dump(config, tmp, indent=4)
+                _apply_private_file_permissions(tmp_path)
+                os.replace(tmp_path, path)
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+        return True
     except Exception as e:
-        print(f"Error saving config: {e}")
+        # A failed config write silently drops credentials and other dashboard
+        # changes, so make it loud: full traceback under LMAB_VERBOSE_CONFIG_ERRORS.
+        print(f"Error saving config to {path}: {e}", file=sys.stderr)
+        if os.environ.get("LMAB_VERBOSE_CONFIG_ERRORS"):
+            traceback.print_exc()
+        return False
+
+
+def _apply_private_file_permissions(path: str) -> bool:
+    """Restrict `path` to the current user (0600) where the OS supports it."""
+    global _chmod_unavailable_warned
+    try:
+        os.chmod(path, 0o600)
+        return True
+    except OSError as e:
+        if not _chmod_unavailable_warned:
+            _chmod_unavailable_warned = True
+            print(
+                f"Could not restrict permissions on {path} ({e}). On Windows, set the file's ACLs "
+                "manually: it holds live Arena session cookies and the dashboard password.",
+                file=sys.stderr,
+            )
+        return False
 
 
 # Global state storage (for cross-module state)

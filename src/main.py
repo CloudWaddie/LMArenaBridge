@@ -316,6 +316,31 @@ def get_status_emoji(status_code: int) -> str:
     return "ℹ️"
 
 
+async def _upstream_stream_error_detail(e) -> str:
+    """A useful error detail for a non-2xx upstream stream response.
+
+    The transport chain has usually consumed the response body by the time the
+    error reaches the handler, so an arena 422 surfaces as a bare status. Arena's
+    evaluation endpoint 422s are almost always its ToS content filter ("Request
+    rejected: Content violates our terms of use"), so say that instead of a
+    bare code the operator can't act on."""
+    try:
+        raw = await e.response.aread()
+        body_text = (
+            raw.decode("utf-8", errors="replace")
+            if isinstance(raw, (bytes, bytearray))
+            else str(raw)
+        ).strip()
+    except Exception:
+        body_text = ""
+    if not body_text and getattr(e.response, "status_code", 0) == HTTPStatus.UNPROCESSABLE_ENTITY:
+        body_text = (
+            "Request rejected without details. Possible causes: invalid payload or "
+            '"Content violates arena.ai\'s terms of use".'
+        )
+    return body_text
+
+
 def log_http_status(status_code: int, context: str = "") -> None:
     emoji = get_status_emoji(status_code)
     message = STATUS_MESSAGES.get(status_code, f"Unknown Status {status_code}")
@@ -1095,33 +1120,25 @@ def load_usage_stats():
 
 
 def save_config(config, *, preserve_auth_tokens: bool = True):
-    try:
-        # Avoid clobbering user-provided auth tokens when multiple tasks write config.json concurrently.
-        # Background refreshes/cookie upserts shouldn't overwrite auth tokens that may have been added via the dashboard.
-        if preserve_auth_tokens:
-            try:
-                with open(CONFIG_FILE) as f:
-                    on_disk = json.load(f)
-            except Exception:
-                on_disk = None
+    config["usage_stats"] = dict(model_usage_stats)
+    return _config_module.save_config(
+        config, preserve_auth_tokens=preserve_auth_tokens, path=CONFIG_FILE
+    )
 
-            if isinstance(on_disk, dict):
-                if "auth_tokens" in on_disk and isinstance(on_disk.get("auth_tokens"), list):
-                    config["auth_tokens"] = list(on_disk.get("auth_tokens") or [])
-                if "auth_token" in on_disk:
-                    config["auth_token"] = str(on_disk.get("auth_token") or "")
 
-        # Persist in-memory stats to the config dict before saving
-        config["usage_stats"] = dict(model_usage_stats)
-        tmp_path = f"{CONFIG_FILE}.tmp"
-        # config.json holds live Arena session cookies and the dashboard password.
-        with open(tmp_path, "w") as f:
-            json.dump(config, f, indent=4)
-        with suppress(OSError):
-            os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, CONFIG_FILE)
-    except Exception as e:
-        debug_print(f"❌ Error saving config: {e}")
+def _update_config(mutator, *, preserve_auth_tokens: bool = True) -> dict:
+    """Read-modify-write config.json under the IO lock so concurrent writers
+    (dashboard endpoints, background refreshes) can't drop each other's changes.
+
+    `mutator` is synchronous and must not await anything. If it returns False,
+    the write is skipped (the mutation was rejected)."""
+    with _config_module.CONFIG_IO_LOCK:
+        config = get_config()
+        if mutator(config) is False:
+            return config
+        if not save_config(config, preserve_auth_tokens=preserve_auth_tokens):
+            raise HTTPException(status_code=500, detail="Could not persist configuration")
+        return config
 
 
 def get_request_headers():
@@ -1153,7 +1170,19 @@ def get_request_headers():
 async def get_current_session(request: Request):
     session_id = request.cookies.get("session_id")
     if session_id and session_id in dashboard_sessions:
-        return dashboard_sessions[session_id]
+        session = dashboard_sessions[session_id]
+        # Expire dashboard sessions after DASHBOARD_SESSION_TTL_SECONDS instead of
+        # keeping them valid until restart; logins are cheap and a TTL bounds the
+        # blast radius of a leaked session cookie.
+        created = session.get("created") if isinstance(session, dict) else None
+        try:
+            created = float(created or 0)
+        except (TypeError, ValueError):
+            created = 0
+        if created and (time.time() - created) > constants.DASHBOARD_SESSION_TTL_SECONDS:
+            dashboard_sessions.pop(session_id, None)
+            return None
+        return session
     return None
 
 
@@ -1587,6 +1616,15 @@ def _ensure_default_api_key(config: dict) -> bool:
     return True
 
 
+def _ensure_userscript_proxy_secret(config: dict) -> bool:
+    """Provision a userscript-proxy secret on a fresh install so the poll/push
+    endpoints are never left open. Returns True when a secret was generated."""
+    if str(config.get("userscript_proxy_secret") or "").strip():
+        return False
+    config["userscript_proxy_secret"] = secrets.token_urlsafe(32)
+    return True
+
+
 async def startup_event():
     # Prevent unit tests (TestClient/ASGITransport) from clobbering the user's real config.json
     # and running slow browser/network startup routines.
@@ -1600,7 +1638,14 @@ async def startup_event():
             safe_print(
                 f"🔑 Generated an initial API key for this install: {config['api_keys'][0]['key']}"
             )
-        save_config(config)
+        if _ensure_userscript_proxy_secret(config):
+            safe_print(
+                "🔒 Generated a userscript proxy secret for this install: it is stored as "
+                "'userscript_proxy_secret' in config.json — paste it into your userscript's "
+                "X-LMBridge-Secret header."
+            )
+        if not save_config(config):
+            raise RuntimeError("Could not persist startup configuration")
         save_models(get_models())
         # Load usage stats from config
         load_usage_stats()
@@ -1673,11 +1718,52 @@ async def login_page(request: Request, error: str | None = None):
     return HTMLResponse(content=body, headers=_dashboard_module.security_headers())
 
 
+_LOGIN_FAILURES: dict[str, list[float]] = defaultdict(list)
+
+
+def _client_host(request: Request) -> str:
+    return str(getattr(request.client, "host", "") or "unknown")
+
+
+def _login_is_throttled(request: Request) -> bool:
+    """Reject password attempts after LOGIN_MAX_FAILURES failures within the window."""
+    failures = _LOGIN_FAILURES.get(_client_host(request))
+    if not failures:
+        return False
+    now = time.time()
+    recent = [t for t in failures if now - t < constants.LOGIN_FAILURE_WINDOW_SECONDS]
+    if recent:
+        _LOGIN_FAILURES[_client_host(request)] = recent
+    else:
+        _LOGIN_FAILURES.pop(_client_host(request), None)
+    return len(recent) >= constants.LOGIN_MAX_FAILURES
+
+
+def _note_login_failure(request: Request) -> None:
+    now = time.time()
+    host = _client_host(request)
+    if host not in _LOGIN_FAILURES and len(_LOGIN_FAILURES) >= 4096:
+        for key, timestamps in list(_LOGIN_FAILURES.items()):
+            if now - timestamps[-1] >= constants.LOGIN_FAILURE_WINDOW_SECONDS:
+                del _LOGIN_FAILURES[key]
+        if len(_LOGIN_FAILURES) >= 4096:
+            _LOGIN_FAILURES.pop(next(iter(_LOGIN_FAILURES)))
+    _LOGIN_FAILURES[host].append(now)
+
+
+def _clear_login_failures(request: Request) -> None:
+    _LOGIN_FAILURES.pop(_client_host(request), None)
+
+
 @app.post("/login")
 async def login_submit(request: Request, password: str = Form(...)):
+    if _login_is_throttled(request):
+        # Same redirect as a wrong password: don't reveal that throttling tripped.
+        return RedirectResponse(url="/login?error=1", status_code=status.HTTP_303_SEE_OTHER)
     config = get_config()
     expected = str(config.get("password") or "")
     if _dashboard_module.verify_dashboard_password(password, expected):
+        _clear_login_failures(request)
         session_id = secrets.token_urlsafe(32)
         dashboard_sessions[session_id] = {
             "user": "admin",
@@ -1694,6 +1780,7 @@ async def login_submit(request: Request, password: str = Form(...)):
             path="/",
         )
         return response
+    _note_login_failure(request)
     return RedirectResponse(url="/login?error=1", status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -1749,6 +1836,11 @@ _DASHBOARD_NOTICES = {
     ),
     "key_created": ("API key created.", "ok"),
     "key_deleted": ("API key deleted.", "ok"),
+    "key_last_protected": (
+        "Refusing to delete the last API key — without it the API would accept anonymous "
+        "traffic. Create a new key first, then delete this one.",
+        "warn",
+    ),
     "proxy_saved": ("Proxy settings saved.", "ok"),
     "proxy_cleared": ("Proxy settings cleared (using direct connection).", "ok"),
     "proxy_invalid": (
@@ -1804,9 +1896,11 @@ async def update_auth_token(
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
-    config = get_config()
-    config["auth_token"] = normalize_arena_auth_token_input(auth_token)
-    save_config(config, preserve_auth_tokens=False)
+
+    def _set_token(cfg):
+        cfg["auth_token"] = normalize_arena_auth_token_input(auth_token)
+
+    _update_config(_set_token, preserve_auth_tokens=False)
     return RedirectResponse(
         url="/dashboard?notice=token_added", status_code=status.HTTP_303_SEE_OTHER
     )
@@ -1824,15 +1918,20 @@ async def create_key(
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
     try:
-        config = get_config()
-        new_key = {
-            "name": name.strip()[:80] or "Unnamed Key",
-            "key": f"sk-lmab-{uuid.uuid4()}",
-            "rpm": max(1, min(rpm, 1000)),
-            "created": int(time.time()),
-        }
-        config["api_keys"].append(new_key)
-        save_config(config)
+
+        def _add_key(cfg):
+            cfg["api_keys"].append(
+                {
+                    "name": name.strip()[:80] or "Unnamed Key",
+                    "key": f"sk-lmab-{uuid.uuid4()}",
+                    "rpm": max(1, min(rpm, 1000)),
+                    "created": int(time.time()),
+                }
+            )
+
+        _update_config(_add_key)
+    except HTTPException:
+        raise
     except Exception as e:
         debug_print(f"❌ Error creating key: {e}")
     return RedirectResponse(
@@ -1850,14 +1949,26 @@ async def delete_key(
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
+    notice = "key_deleted"
+
+    def _delete_key(cfg):
+        nonlocal notice
+        remaining = [k for k in cfg["api_keys"] if k.get("key") != key_id]
+        if cfg["api_keys"] and not remaining:
+            # Removing the last configured key would reopen the API to anonymous
+            # traffic; create a replacement key first.
+            notice = "key_last_protected"
+            return False
+        cfg["api_keys"] = remaining
+
     try:
-        config = get_config()
-        config["api_keys"] = [k for k in config["api_keys"] if k.get("key") != key_id]
-        save_config(config)
+        _update_config(_delete_key)
+    except HTTPException:
+        raise
     except Exception as e:
         debug_print(f"❌ Error deleting key: {e}")
     return RedirectResponse(
-        url="/dashboard?notice=key_deleted", status_code=status.HTTP_303_SEE_OTHER
+        url=f"/dashboard?notice={notice}", status_code=status.HTTP_303_SEE_OTHER
     )
 
 
@@ -1872,17 +1983,23 @@ async def add_auth_token(
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
     notice = "token_added"
-    try:
-        config = get_config()
+
+    def _add_token(cfg):
+        nonlocal notice
         token = normalize_arena_auth_token_input(new_auth_token)
-        if token:
-            if is_truncated_arena_auth_token(token):
-                notice = "token_truncated"
-            if "auth_tokens" not in config or not isinstance(config["auth_tokens"], list):
-                config["auth_tokens"] = []
-            if token not in config["auth_tokens"]:
-                config["auth_tokens"].append(token)
-                save_config(config, preserve_auth_tokens=False)
+        if not token:
+            return
+        if is_truncated_arena_auth_token(token):
+            notice = "token_truncated"
+        if not isinstance(cfg.get("auth_tokens"), list):
+            cfg["auth_tokens"] = []
+        if token not in cfg["auth_tokens"]:
+            cfg["auth_tokens"].append(token)
+
+    try:
+        _update_config(_add_token, preserve_auth_tokens=False)
+    except HTTPException:
+        raise
     except Exception as e:
         debug_print(f"❌ Error adding auth token: {e}")
     return RedirectResponse(
@@ -1900,16 +2017,16 @@ async def delete_auth_token(
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
-    try:
-        config = get_config()
-        auth_tokens = config.get("auth_tokens", [])
+
+    def _delete_token(cfg):
+        auth_tokens = cfg.get("auth_tokens", [])
         if 0 <= token_index < len(auth_tokens):
             removed = str(auth_tokens.pop(token_index) or "").strip()
-            config["auth_tokens"] = auth_tokens
+            cfg["auth_tokens"] = auth_tokens
             if removed and removed not in auth_tokens:
-                if str(config.get("auth_token") or "").strip() == removed:
-                    config["auth_token"] = ""
-                cookie_store = config.get("browser_cookies")
+                if str(cfg.get("auth_token") or "").strip() == removed:
+                    cfg["auth_token"] = ""
+                cookie_store = cfg.get("browser_cookies")
                 if (
                     isinstance(cookie_store, dict)
                     and str(cookie_store.get("arena-auth-prod-v1") or "").strip() == removed
@@ -1918,7 +2035,11 @@ async def delete_auth_token(
                 global EPHEMERAL_ARENA_AUTH_TOKEN
                 if str(EPHEMERAL_ARENA_AUTH_TOKEN or "").strip() == removed:
                     EPHEMERAL_ARENA_AUTH_TOKEN = None
-            save_config(config, preserve_auth_tokens=False)
+
+    try:
+        _update_config(_delete_token, preserve_auth_tokens=False)
+    except HTTPException:
+        raise
     except Exception as e:
         debug_print(f"❌ Error deleting auth token: {e}")
     return RedirectResponse(
@@ -1938,35 +2059,49 @@ async def save_arena_account(
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
-    config = get_config()
+
+    def _clear_account(cfg):
+        cfg["arena_email"] = ""
+        cfg["arena_password"] = ""
+
     if action == "clear":
-        config["arena_email"] = ""
-        config["arena_password"] = ""
-        save_config(config, preserve_auth_tokens=False)
+        _update_config(_clear_account, preserve_auth_tokens=False)
         return RedirectResponse(
             url="/dashboard?notice=account_cleared", status_code=status.HTTP_303_SEE_OTHER
         )
 
     email = arena_email.strip()
     new_pw = arena_password.strip()
+    pw = ""
     if new_pw and not _is_secure_or_loopback_request(request):
         return RedirectResponse(
             url="/dashboard?notice=account_insecure", status_code=status.HTTP_303_SEE_OTHER
         )
-    # Only reuse the stored password for the same account; never pair it with a different email.
-    stored_email = str(config.get("arena_email") or "").strip()
-    pw = new_pw or (
-        str(config.get("arena_password") or "").strip()
-        if email.lower() == stored_email.lower()
-        else ""
-    )
-    if not email or not pw:
+
+    def _save_account(cfg):
+        nonlocal pw
+        # Only reuse the stored password for the same account; never pair it with a different email.
+        stored_email = str(cfg.get("arena_email") or "").strip()
+        pw = new_pw or (
+            str(cfg.get("arena_password") or "").strip()
+            if email.lower() == stored_email.lower()
+            else ""
+        )
+        if not pw:
+            pw = ""
+            return False
+        cfg["arena_email"] = email
+        cfg["arena_password"] = pw
+
+    if not email:
         return RedirectResponse(
             url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER
         )
-    config["arena_email"] = email
-    config["arena_password"] = pw
-    save_config(config, preserve_auth_tokens=False)
+    config = _update_config(_save_account, preserve_auth_tokens=False)
+    if not pw:
+        return RedirectResponse(
+            url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER
+        )
 
     if action == "save_and_login":
         new_token = await sign_in_arena_email_via_http(email, pw, config)
@@ -1999,10 +2134,12 @@ async def save_proxy(
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
-    config = get_config()
+
+    def _clear_proxy(cfg):
+        cfg["proxy_url"] = ""
+
     if action == "clear" or not proxy_url.strip():
-        config["proxy_url"] = ""
-        save_config(config)
+        _update_config(_clear_proxy)
         return RedirectResponse(
             url="/dashboard?notice=proxy_cleared", status_code=status.HTTP_303_SEE_OTHER
         )
@@ -2011,8 +2148,11 @@ async def save_proxy(
         return RedirectResponse(
             url="/dashboard?notice=proxy_invalid", status_code=status.HTTP_303_SEE_OTHER
         )
-    config["proxy_url"] = normalized
-    save_config(config)
+
+    def _save_proxy(cfg):
+        cfg["proxy_url"] = normalized
+
+    _update_config(_save_proxy)
     return RedirectResponse(
         url="/dashboard?notice=proxy_saved", status_code=status.HTTP_303_SEE_OTHER
     )
@@ -2038,9 +2178,11 @@ async def save_bid_dodge(
         return RedirectResponse(
             url="/dashboard?notice=bid_dodge_invalid", status_code=status.HTTP_303_SEE_OTHER
         )
-    config = get_config()
-    config["bid_dodge_turns"] = target_turns
-    save_config(config)
+
+    def _save_bid_dodge(cfg):
+        cfg["bid_dodge_turns"] = target_turns
+
+    _update_config(_save_bid_dodge)
     return RedirectResponse(
         url="/dashboard?notice=bid_dodge_saved", status_code=status.HTTP_303_SEE_OTHER
     )
@@ -2117,7 +2259,7 @@ async def userscript_poll(request: Request):
     Long-poll endpoint for the Tampermonkey/Violetmonkey proxy client (docs/lmbridge-proxy.user.js).
     Returns 204 when no jobs are available.
     """
-    _userscript_proxy_check_secret(request)
+    _userscript_proxy_check_secret(request, required=True)
 
     global USERSCRIPT_PROXY_LAST_POLL_AT, last_userscript_poll
     now = time.time()
@@ -2176,7 +2318,7 @@ async def userscript_push(request: Request):
     """
     Receives streamed lines from the userscript proxy and feeds them into the waiting request.
     """
-    _userscript_proxy_check_secret(request)
+    _userscript_proxy_check_secret(request, required=True)
 
     try:
         data = await request.json()
@@ -2288,16 +2430,21 @@ async def ollama_tags(api_key: dict = Depends(rate_limit_api_key)):
         and m.get("organization")
     ]
 
-    ollama_models = [
-        {
-            "name": model.get("publicName", ""),
-            "model": model.get("publicName", ""),
-            "modified_at": "2024-01-01T00:00:00Z",
-            "size": 0,
-        }
-        for model in valid_models
-        if model.get("publicName")
-    ]
+    seen_public_names = set()
+    ollama_models = []
+    for model in valid_models:
+        name = model.get("publicName")
+        if not name or name in seen_public_names:
+            continue
+        seen_public_names.add(name)
+        ollama_models.append(
+            {
+                "name": name,
+                "model": name,
+                "modified_at": "2024-01-01T00:00:00Z",
+                "size": 0,
+            }
+        )
     return {"models": ollama_models}
 
 
@@ -2329,6 +2476,17 @@ async def list_models(api_key: dict = Depends(rate_limit_api_key)):
             and m.get("organization")
         ]
 
+        # The scraped catalog lists the same publicName more than once (variants);
+        # OpenAI clients and routers expect one id per model.
+        seen_public_names = set()
+        deduped_models = []
+        for model in valid_models:
+            name = model.get("publicName")
+            if not name or name in seen_public_names:
+                continue
+            seen_public_names.add(name)
+            deduped_models.append(model)
+
         return {
             "object": "list",
             "data": [
@@ -2338,8 +2496,7 @@ async def list_models(api_key: dict = Depends(rate_limit_api_key)):
                     "created": int(time.time()),
                     "owned_by": model.get("organization", "lmarena"),
                 }
-                for model in valid_models
-                if model.get("publicName")
+                for model in deduped_models
             ],
         }
     except Exception as e:
@@ -2364,6 +2521,25 @@ _INLINE_IMAGE_DATA_URI_RE = re.compile(r"(data:image/[^;,\s)]+;base64,)[A-Za-z0-
 def _redact_inline_data_uris_for_history(text: str) -> str:
     """Strip inline base64 image payloads before storing assistant replies in chat_sessions."""
     return _INLINE_IMAGE_DATA_URI_RE.sub(r"\1[omitted]", text)
+
+
+def _touch_chat_session(session: dict) -> None:
+    """Refresh the LRU timestamp on a stored conversation so hot ones survive eviction."""
+    session["last_used"] = time.time()
+
+
+def _prune_chat_sessions(per_key_sessions: dict) -> None:
+    """Cap conversations per API key, evicting the least-recently-used first.
+
+    chat_sessions holds full message histories in memory; without a cap a
+    long-running server grows without bound."""
+    cap = constants.MAX_CHAT_SESSIONS_PER_KEY
+    excess = len(per_key_sessions) - cap
+    if excess <= 0:
+        return
+    ordered = sorted(per_key_sessions.items(), key=lambda kv: float(kv[1].get("last_used") or 0))
+    for conversation_id, _ in ordered[:excess]:
+        per_key_sessions.pop(conversation_id, None)
 
 
 @app.post("/api/v1/chat/completions")
@@ -2542,6 +2718,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 )
             model_id = session["model_id"]
             model_capabilities = _saved_caps or model_capabilities
+            _touch_chat_session(session)
 
         # Determine modality based on model capabilities.
         # Priority: video > image > search > chat (webdev-only variants are
@@ -4141,22 +4318,23 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     "model": model_public_name,
                                     "model_id": model_id,
                                     "model_capabilities": model_capabilities,
+                                    "last_used": time.time(),
                                     "messages": [
                                         {"id": user_msg_id, "role": "user", "content": prompt},
                                         assistant_message,
                                     ],
                                 }
+                                _prune_chat_sessions(chat_sessions[api_key_str])
                                 debug_print(
                                     f"💾 Saved new session for conversation {conversation_id}"
                                 )
                             else:
                                 # Append new messages to history
-                                chat_sessions[api_key_str][conversation_id]["messages"].append(
+                                _touch_chat_session(session)
+                                session["messages"].append(
                                     {"id": user_msg_id, "role": "user", "content": prompt}
                                 )
-                                chat_sessions[api_key_str][conversation_id]["messages"].append(
-                                    assistant_message
-                                )
+                                session["messages"].append(assistant_message)
                                 debug_print(
                                     f"💾 Updated existing session for conversation {conversation_id}"
                                 )
@@ -4268,15 +4446,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 yield ka
                             continue
                         else:
-                            try:
-                                raw = await e.response.aread()
-                                body_text = (
-                                    raw.decode("utf-8", errors="replace")
-                                    if isinstance(raw, (bytes, bytearray))
-                                    else str(raw)
-                                ).strip()
-                            except Exception:
-                                body_text = ""
+                            body_text = await _upstream_stream_error_detail(e)
                             error_msg = (
                                 f"LMArena API error {e.response.status_code}: {body_text[:800]}"
                                 if body_text
@@ -4522,18 +4692,19 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     "model": model_public_name,
                     "model_id": model_id,
                     "model_capabilities": model_capabilities,
+                    "last_used": time.time(),
                     "messages": [
                         {"id": user_msg_id, "role": "user", "content": prompt},
                         assistant_message,
                     ],
                 }
+                _prune_chat_sessions(chat_sessions[api_key_str])
                 debug_print(f"💾 Saved new session for conversation {conversation_id}")
             else:
                 # Append new messages to history
-                chat_sessions[api_key_str][conversation_id]["messages"].append(
-                    {"id": user_msg_id, "role": "user", "content": prompt}
-                )
-                chat_sessions[api_key_str][conversation_id]["messages"].append(assistant_message)
+                _touch_chat_session(session)
+                session["messages"].append({"id": user_msg_id, "role": "user", "content": prompt})
+                session["messages"].append(assistant_message)
                 debug_print(f"💾 Updated existing session for conversation {conversation_id}")
 
             # Build message object with reasoning, tool_calls, and citations if present

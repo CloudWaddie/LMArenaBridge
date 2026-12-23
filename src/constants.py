@@ -10,8 +10,8 @@ All hardcoded values should be defined here.
 # Set to True for detailed logging, False for minimal logging
 DEBUG = True
 
-# Port to run the server on
-PORT = 8000
+# Port to run the server on (5102 everywhere in the README and dashboard links)
+PORT = 5102
 
 # Default config and models file paths
 CONFIG_FILE = "config.json"
@@ -215,6 +215,17 @@ RECAPTCHA_V3_TOKEN_LIFETIME_SECONDS = 115
 
 # Background refresh interval (seconds)
 PERIODIC_REFRESH_INTERVAL_SECONDS = 1800  # 30 minutes
+
+# Dashboard session lifetime (seconds). Sessions older than this are dropped.
+DASHBOARD_SESSION_TTL_SECONDS = 12 * 3600
+
+# Login throttling: after this many failed passwords from one client inside the
+# failure window, further attempts are rejected until the oldest failure ages out.
+LOGIN_MAX_FAILURES = 5
+LOGIN_FAILURE_WINDOW_SECONDS = 900
+
+# In-memory chat history: conversations kept per API key (LRU-evicted).
+MAX_CHAT_SESSIONS_PER_KEY = 100
 
 # Rate limiting
 RATE_LIMIT_WINDOW_SECONDS = 60

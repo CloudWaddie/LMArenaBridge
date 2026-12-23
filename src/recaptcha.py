@@ -697,7 +697,7 @@ _REQUEST_SESSION_TOKEN: contextvars.ContextVar[str] = contextvars.ContextVar(
     "lm_recaptcha_request_session", default=""
 )
 # token -> fingerprint of the arena session it was minted in (bounded).
-_TOKEN_SESSION_FP: deque[tuple[str, str]] = deque(maxlen=64)
+_TOKEN_SESSION_FP: deque[tuple[str, str, float]] = deque(maxlen=64)
 _LAST_MINT_SESSION_TOKEN = ""
 
 
@@ -714,7 +714,14 @@ def session_fingerprint(token: str) -> str:
 def _remember_token_session(token: str, session_token: str) -> None:
     token = str(token or "").strip()
     if token:
-        _TOKEN_SESSION_FP.append((token, session_fingerprint(session_token)))
+        _TOKEN_SESSION_FP.append((token, session_fingerprint(session_token), time.monotonic()))
+
+
+def token_expired_in_queue(token: str, wait_started: float) -> bool:
+    issued = next(
+        (at for value, _, at in reversed(_TOKEN_SESSION_FP) if value == token), wait_started
+    )
+    return time.monotonic() - issued >= _m().RECAPTCHA_V3_TOKEN_LIFETIME_SECONDS
 
 
 def token_session_fingerprint(token: str) -> str:
@@ -722,7 +729,7 @@ def token_session_fingerprint(token: str) -> str:
     token = str(token or "").strip()
     if not token:
         return ""
-    for known_token, fp in reversed(_TOKEN_SESSION_FP):
+    for known_token, fp, _ in reversed(_TOKEN_SESSION_FP):
         if known_token == token:
             return fp
     return ""

@@ -113,6 +113,7 @@ from .recaptcha import (
     get_recaptcha_v3_token_with_chrome,
     refresh_recaptcha_token,
     session_fingerprint,
+    token_expired_in_queue,
     token_session_fingerprint,
 )
 from .retry_budget import StreamRetryBudget
@@ -3651,7 +3652,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # Compute follow-up state BEFORE processing content: on a follow-up
         # Arena already holds earlier-turn files, so earlier attachments are
         # only collected for new sessions (below).
-        is_followup_session = bool(session) and len(non_system_messages) > 1
+        retry_turn = bool(session) and session.get("request_fingerprint") == request_fingerprint
+        is_followup_session = bool(session) and len(non_system_messages) > 1 and not retry_turn
 
         # Process last message content (may include images)
         try:
@@ -3675,7 +3677,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             # earlier texts returned here are discarded, only attachments kept.
             # Identical re-uploads are deduped by the MD5 cache in the upload
             # helper; identical attachment dicts are also deduped here.
-            if not is_followup_session:
+            if not is_followup_session and not retry_turn:
                 _MAX_TOTAL_ATTACHMENTS = 12
                 _seen_attachment_keys = {
                     (a.get("url"), a.get("name"))
@@ -3810,9 +3812,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         retry_assistant = None
         retry_message_id = None
 
-        if session and session.get("request_fingerprint") == request_fingerprint:
+        if retry_turn:
             history = session["messages"]
-            if len(history) >= 2 and history[-2]["content"] == prompt:
+            if len(history) >= 2:
                 user_msg_id = history[-2]["id"]
                 retry_assistant = history[-1]
                 retry_message_id = retry_assistant["id"]
@@ -4035,13 +4037,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             def _adopt(token: str, message: str) -> bool:
                 nonlocal current_token, headers
                 current_token = token
+                bind_recaptcha_session_token(current_token)
                 headers = get_request_headers_with_token(current_token, recaptcha_token)
                 if clear_recaptcha and isinstance(payload, dict):
                     payload["recaptchaV3Token"] = ""
                 debug_print(message)
                 return True
 
-            refreshed = await try_refresh_arena_auth_token(current_token)
+            refreshed = await try_refresh_arena_auth_token(current_token, allow_relogin=False)
             if refreshed and refreshed not in failed_tokens:
                 return _adopt(
                     refreshed,
@@ -4075,12 +4078,27 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print("❌ No usable token left and auto re-login did not recover a session.")
             return False
 
+        async def _wait_for_capacity():
+            nonlocal recaptcha_token, headers
+            started = time.monotonic()
+            await arena_rate_limiter.acquire(account_key_for_token(current_token))
+            value = payload.get("recaptchaV3Token")
+            if value and token_expired_in_queue(value, started):
+                payload["recaptchaV3Token"] = ""
+                recaptcha_token = ""
+                headers = get_request_headers_with_token(current_token, "")
+                return True
+            return False
+
         async def make_request_with_retry(url, payload, http_method, max_retries=3):
             nonlocal current_token, headers, failed_tokens, recaptcha_token
 
             for attempt in range(max_retries):
                 try:
-                    await arena_rate_limiter.acquire(account_key_for_token(current_token))
+                    if await _wait_for_capacity() and not strict_chrome_fetch_model:
+                        recaptcha_token = await refresh_recaptcha_token(force_new=True) or ""
+                        payload["recaptchaV3Token"] = recaptcha_token
+                        headers = get_request_headers_with_token(current_token, recaptcha_token)
                     await _ensure_mint_matches_session()
                     response = await asyncio.to_thread(
                         _cloudscraper_request,
@@ -4109,6 +4127,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 current_token = _get_next_healthy_auth_token(
                                     exclude_tokens=failed_tokens
                                 )
+                                bind_recaptcha_session_token(current_token)
                                 headers = get_request_headers_with_token(
                                     current_token, recaptcha_token
                                 )
@@ -4346,7 +4365,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     # Per-account upstream limiter: a burst over Arena's rolling
                     # window turns every attempt into 429 and burns the retry
                     # budget. Wait for a slot instead (config: upstream_rate_limit).
-                    await arena_rate_limiter.acquire(account_key_for_token(current_token))
+                    await _wait_for_capacity()
 
                     # Abort if the client disconnects.
                     try:

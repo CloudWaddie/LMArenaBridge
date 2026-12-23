@@ -238,9 +238,9 @@ class ChromePool:
 
         _main.debug_print("🌐 Chrome pool: launching hidden Chrome (headful, minimized)...")
         self._playwright_cm = async_playwright()
-        self._playwright = await self._playwright_cm.__aenter__()
         context = None
         try:
+            self._playwright = await self._playwright_cm.__aenter__()
             context = await launch_persistent_context_with_retry(
                 self._playwright,
                 user_data_dir=str(profile_dir),
@@ -279,8 +279,8 @@ class ChromePool:
             await hide_chrome_window_if_needed(
                 context, config, mode_key="chrome_fetch_window_mode", headless=False
             )
-        except Exception as e:
-            _main.debug_print(f"❌ Chrome pool: launch failed: {type(e).__name__}: {e}")
+        except (Exception, asyncio.CancelledError) as e:
+            _main.debug_print(f"Chrome pool: launch failed: {type(e).__name__}")
             if context is not None:
                 with contextlib.suppress(Exception):
                     await context.close()

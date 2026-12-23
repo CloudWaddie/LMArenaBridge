@@ -315,12 +315,14 @@ def _persist_browser_identity(cookies: list[dict], user_agent=None, *, requested
     def update(config):
         if not isinstance(config.get("arena_accounts"), list):
             return _m()._upsert_browser_session_into_config(config, cookies, user_agent=user_agent)
-        owner = get_arena_account(config, token=observed) if observed else None
-        if not owner or (requested_token and owner["auth_token"] != requested_token):
-            return False
         identity = [
             c for c in cookies if not str(c.get("name", "")).startswith("arena-auth-prod-v1")
         ]
+        if not observed and not requested_token:
+            return _m()._upsert_browser_session_into_config(config, identity, user_agent=user_agent)
+        owner = get_arena_account(config, token=observed) if observed else None
+        if not owner or (requested_token and owner["auth_token"] != requested_token):
+            return False
         for account in config["arena_accounts"]:
             if account["email"].lower() == owner["email"].lower():
                 return _m()._upsert_browser_session_into_config(

@@ -49,6 +49,17 @@ class TestManagedAccountIsolation(BaseBridgeTest):
         self.assertEqual(config["user_agent"], "global")
         self.assertNotIn("browser_cookies", config["arena_accounts"][1])
 
+    def test_anonymous_identity_is_separate_from_managed_accounts(self):
+        accounts = self.main.get_config()["arena_accounts"]
+        cookies = [{"name": "provisional_user_id", "value": "anonymous"}]
+        _persist_browser_identity(cookies, "unknown", requested_token=self.token)
+        self.assertEqual(self.main.get_config()["user_agent"], "global")
+        _persist_browser_identity(cookies, "anonymous-agent")
+        config = self.main.get_config()
+        self.assertEqual(config["user_agent"], "anonymous-agent")
+        self.assertEqual(config["browser_cookies"]["provisional_user_id"], "anonymous")
+        self.assertEqual(config["arena_accounts"], accounts)
+
     async def test_healthy_first_turn_and_followup_do_not_wait_for_unrelated_signin(self):
         with (
             patch.object(self.main, "refresh_configured_arena_accounts", AsyncMock()) as refresh,

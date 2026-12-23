@@ -238,12 +238,8 @@ async def _bind_report_chunk(page, handler) -> None:
         if current is not None:
             await current(source, line)
 
-    try:
+    with contextlib.suppress(Exception):
         await page.expose_binding("reportChunk", _dispatch)
-    except Exception:
-        # Already registered on this long-lived page: its dispatcher reads the
-        # fresh handler from the registry.
-        pass
 
 
 # A chrome fetch keeps streaming from the page after the fetch function
@@ -2760,7 +2756,7 @@ async def camoufox_proxy_worker():
                 _mark_userscript_proxy_inactive()
                 _m().debug_print(f"⚠️ Camoufox proxy worker disabled ({type(e).__name__}): {e}")
                 return
-            now_mono = time.monotonic()
+            now_mono = _m().time.monotonic()
             # A worker that stayed healthy for a while starts a fresh backoff cycle,
             # so one-off failures keep the familiar short delay.
             if now_mono - last_worker_failure_at > _WORKER_BACKOFF_RESET_SECONDS:

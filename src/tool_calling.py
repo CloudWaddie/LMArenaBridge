@@ -349,7 +349,7 @@ def build_prompt_from_messages(
     # form their own unit.
     history_units: list[list[str]] = []
     unit_open_for_tools: bool = False
-    for msg, entry in zip(history_msgs, history_entries):
+    for msg, entry in zip(history_msgs, history_entries, strict=False):
         is_tool = str(msg.get("role") or "").lower() == "tool" or entry.startswith("Tool (")
         if is_tool and history_units and unit_open_for_tools:
             history_units[-1].append(entry)
@@ -383,90 +383,22 @@ def build_prompt_from_messages(
 def _normalize_tool_call_item(item: Any, allowed_names: set[str] | None) -> dict | None:
     if not isinstance(item, dict):
         return None
-    name = str(item.get("name") or "").strip()
-    if not name:
+    fn = item.get("function", item)
+    if not isinstance(fn, dict) or item.get("type", "function") != "function":
         return None
-    if allowed_names:
-        # Tolerate legacy namespacing (functions.bash, default.bash): match on
-        # the terminal segment and canonicalize to the allowed name.
-        if name not in allowed_names:
-            terminal = name.rsplit(".", 1)[-1]
-            match = next(
-                (a for a in allowed_names if a == terminal or a.rsplit(".", 1)[-1] == terminal),
-                None,
-            )
-            if match is None:
-                return None
-            name = match
-    args = item.get("arguments", item.get("input", {}))
-    args_str = (
-        args
-        if isinstance(args, str)
-        else json.dumps(args if args is not None else {}, ensure_ascii=False)
-    )
+    name = fn.get("name")
+    if not isinstance(name, str) or not name or (allowed_names is not None and name not in allowed_names):
+        return None
+    args = fn.get("arguments", fn.get("input"))
+    if isinstance(args, str):
+        args = json.loads(args)
+    if not isinstance(args, dict):
+        return None
     return {
         "id": f"call_{uuid.uuid4().hex[:24]}",
         "type": "function",
-        "function": {"name": name, "arguments": args_str},
+        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)},
     }
-
-
-def _loads_lenient(s: str):
-    """json.loads tolerant to model sloppiness: literal control chars in strings
-    (astra frequently emits multi-line bash commands with raw newlines inside
-    JSON string values), trailing commas, surrounding prose/fences."""
-    candidates = [s]
-    stripped = s.strip()
-    if stripped.startswith("{"):
-        # balanced-brace substring from first { to its matching }
-        depth = 0
-        in_str = False
-        esc = False
-        for i, ch in enumerate(stripped):
-            if in_str:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-            elif ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    candidates.append(stripped[: i + 1])
-                    break
-    seen = set()
-    for cand in candidates:
-        no_trailing = re.sub(r",(\s*[}\]])", r"\1", cand)
-        variants = [
-            cand,
-            no_trailing,  # trailing commas
-            # invalid escapes (\d, \s, \w in commands): double the backslash
-            re.sub(r"(?<!\\)\\(?![\"\\/bfnrtu])", r"\\\\", no_trailing),
-        ]
-        for v in variants:
-            if v in seen:
-                continue
-            seen.add(v)
-            try:
-                return json.loads(v, strict=False)
-            except Exception:
-                continue
-    # last resort: python-literal style (single quotes, True/False/None)
-    import ast
-
-    for cand in candidates:
-        try:
-            obj = ast.literal_eval(cand)
-        except Exception:
-            continue
-        if isinstance(obj, (dict, list)):
-            return json.loads(json.dumps(obj, default=str), strict=False)
-    return None
 
 
 def parse_tool_calls_from_text(
@@ -475,94 +407,43 @@ def parse_tool_calls_from_text(
     mode: str = DEFAULT_TOOL_CALLING_MODE,
     allowed_names: set[str] | None = None,
 ) -> tuple[str, list[dict]]:
-    """Extract OpenAI-format tool_calls from model text according to `mode` ('json' or 'xml')."""
-    if not text or mode not in ("json", "xml"):
+    """Accept only complete, mode-specific responses with valid, declared calls."""
+    if not text or mode not in ("json", "xml") or not allowed_names:
         return text, []
-
-    found: list[dict] = []
-    spans_to_strip: list[tuple[int, int]] = []
-
-    def _accept_items(items, span):
-        named = [it for it in items if isinstance(it, dict) and it.get("name")]
-        parsed = [tc for it in items if (tc := _normalize_tool_call_item(it, allowed_names))]
-        if parsed:
-            found.extend(parsed)
-            # Only strip the block when every named item was accepted;
-            # otherwise keep the text as evidence instead of erasing calls.
-            if len(parsed) == len(named):
-                spans_to_strip.append(span)
-        return parsed
-
-    def _items_of(obj):
-        return (
-            obj.get("tool_calls")
-            if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list)
-            else [obj]
-        )
-
-    if mode == "xml":
-        for m in _XML_TOOL_CALL_RE.finditer(text):
-            obj = _loads_lenient(m.group(1))
-            if obj is None:
-                continue
-            _accept_items(_items_of(obj), m.span())
-        if not found:
-            # Unclosed <tool_call> (stream truncated / missing close tag)
-            m2 = re.search(r"<tool_call>\s*(.*)$", text, re.DOTALL)
-            if m2:
-                body = re.sub(r"```\s*$", "", m2.group(1).strip())
-                obj = _loads_lenient(body)
-                if obj is not None:
-                    _accept_items(_items_of(obj), m2.span())
-        if not found:
-            # Cross-mode secondary: fenced JSON under xml mode
-            for m in _JSON_FENCE_RE.finditer(text):
-                obj = _loads_lenient(m.group(1))
-                if obj is None:
-                    continue
-                _accept_items(_items_of(obj), m.span())
-    else:
-        for m in _JSON_FENCE_RE.finditer(text):
-            obj = _loads_lenient(m.group(1))
-            if obj is None:
-                continue
-            if isinstance(obj, dict) and (
-                isinstance(obj.get("tool_calls"), list)
-                or ("name" in obj and ("arguments" in obj or "input" in obj))
-            ):
-                _accept_items(_items_of(obj), m.span())
-
-        if not found:
-            stripped = text.strip()
-            if stripped.startswith("{") and stripped.endswith("}"):
-                obj = _loads_lenient(stripped)
-                if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
-                    parsed = [
-                        tc
-                        for it in obj["tool_calls"]
-                        if (tc := _normalize_tool_call_item(it, allowed_names))
-                    ]
-                    if parsed:
-                        return "", parsed
-        if not found:
-            # Cross-mode secondary: <tool_call> markup under json mode
-            for m in _XML_TOOL_CALL_RE.finditer(text):
-                obj = _loads_lenient(m.group(1))
-                if obj is None:
-                    continue
-                _accept_items(_items_of(obj), m.span())
-
-    if not found:
+    content = text.strip()
+    try:
+        if mode == "xml":
+            items = []
+            pos = 0
+            for match in _XML_TOOL_CALL_RE.finditer(content):
+                if content[pos:match.start()].strip():
+                    return text, []
+                items.append(json.loads(match.group(1)))
+                pos = match.end()
+            if content[pos:].strip():
+                return text, []
+        else:
+            match = _JSON_FENCE_RE.fullmatch(content)
+            obj = json.loads(match.group(1) if match else content)
+            if not isinstance(obj, dict):
+                return text, []
+            if set(obj) == {"tool_calls"}:
+                items = obj["tool_calls"]
+            elif obj.get("type") == "function" and "function" in obj:
+                items = [obj]
+            else:
+                return text, []
+        if not isinstance(items, list) or not items:
+            return text, []
+        calls = []
+        for item in items:
+            call = _normalize_tool_call_item(item, allowed_names)
+            if call is None:
+                return text, []
+            calls.append(call)
+        return "", calls
+    except (ValueError, RecursionError):
         return text, []
-
-    out_parts: list[str] = []
-    pos = 0
-    for start, end in spans_to_strip:
-        out_parts.append(text[pos:start])
-        pos = end
-    out_parts.append(text[pos:])
-    remaining = "".join(out_parts).strip()
-    return remaining, found
 
 
 def _anthropic_images_to_openai_parts(content: Any) -> list[dict[str, Any]]:

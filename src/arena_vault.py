@@ -22,14 +22,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import fcntl
 import json
 import os
-import signal
-import subprocess
 import sys
 import time
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 DEFAULT_COOLDOWN_SECONDS = 600
 DEFAULT_TIMEOUT_SECONDS = 300
@@ -110,7 +112,7 @@ def load_account(slug: str) -> dict:
     return {
         "slug": slug,
         "email": _read_text(os.path.join(base, "email")),
-        "password": _read_text(os.path.join(base, "google-password")),
+        "has_password": bool(os.path.isfile(os.path.join(base, "google-password")) and os.path.getsize(os.path.join(base, "google-password"))),
         "token": _read_text(os.path.join(base, "arena-token")),
         "meta": _read_json(os.path.join(base, "meta.json")),
     }
@@ -118,10 +120,10 @@ def load_account(slug: str) -> dict:
 
 def vault_available() -> bool:
     """True when the vault can actually perform a login on this machine."""
-    if not os.path.exists(_helper_path()):
+    if not os.environ.get("ARENA_VAULT_DIR") or fcntl is None or not os.path.isfile(_helper_path()):
         return False
     return any(
-        acc["email"] and acc["password"]
+        acc["email"] and acc["has_password"]
         for acc in (load_account(s) for s in account_slugs())
     )
 
@@ -211,18 +213,15 @@ def _debug(message: str) -> None:
         print(f"arena-vault: {message}", flush=True)
 
 
-def _acquire_file_lock():
+def _acquire_file_lock(stack: contextlib.ExitStack):
     """Non-blocking flock shared with the arena-login CLI; returns the handle or None."""
     try:
         os.makedirs(os.path.dirname(_lock_path()), mode=0o700, exist_ok=True)
-        handle = open(_lock_path(), "w")
-    except OSError:
-        return None
-    try:
+        handle = os.open(_lock_path(), os.O_WRONLY | os.O_CREAT, 0o600)
+        stack.callback(os.close, handle)
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return handle
-    except BlockingIOError:
-        handle.close()
+    except OSError:
         return None
 
 
@@ -241,7 +240,7 @@ def pick_account() -> dict | None:
     candidates: list[tuple[int, int, str]] = []
     for slug in account_slugs():
         acc = load_account(slug)
-        if not acc["email"] or not acc["password"]:
+        if not acc["email"] or not acc["has_password"]:
             continue
         meta = acc["meta"]
         if meta.get("state") in hopeless:
@@ -258,28 +257,6 @@ def pick_account() -> dict | None:
     return load_account(candidates[0][2]) if candidates else None
 
 
-def _close_profile_chrome(profile: str) -> None:
-    """Terminate a Chrome left behind by a failed login on this vault profile.
-
-    Only a process whose command line names this exact user-data-dir is
-    touched, so a browser a human is using for a pending approval is safe:
-    callers never do this for rc=5.
-    """
-    profile = os.path.abspath(os.path.expanduser(profile))
-    try:
-        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True,
-                             text=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
-        return
-    for line in out.splitlines():
-        pid, _, command = line.strip().partition(" ")
-        if f"--user-data-dir={profile}" in command and "--remote-debugging-port" in command:
-            try:
-                os.kill(int(pid), signal.SIGTERM)
-            except (OSError, ValueError):
-                pass
-
-
 async def _run_helper(account: dict) -> int:
     """Run the vault's Chrome helper for one account; returns its exit code."""
     vault = vault_dir()
@@ -287,9 +264,13 @@ async def _run_helper(account: dict) -> int:
     os.makedirs(logs, mode=0o700, exist_ok=True)
     log_path = os.path.join(logs, f"bridge-login-{time.strftime('%Y%m%d')}.log")
     port = int(vault_config().get("cdp_port_base") or 9530)
-    env = dict(os.environ)
+    env = {
+        name: os.environ[name]
+        for name in ("HOME", "PATH", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "LANG")
+        if name in os.environ
+    }
     env["ARENA_VAULT_DIR"] = vault
-    with open(log_path, "ab") as logf:
+    with open(log_path, "ab", opener=lambda path, flags: os.open(path, flags, 0o600)) as logf:
         proc = await _spawn(
             sys.executable,
             _helper_path(),
@@ -304,15 +285,13 @@ async def _run_helper(account: dict) -> int:
         )
         try:
             rc = await asyncio.wait_for(proc.wait(), timeout=login_timeout_seconds())
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
             await proc.wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             rc = 124
-    if rc not in (0, 5):
-        # account gone / failed / wrong owner: the helper leaves its Chrome
-        # running, and an orphan window would keep the dead profile busy.
-        _close_profile_chrome(os.path.join(vault, "chrome", account["slug"]))
     return rc
 
 
@@ -354,11 +333,10 @@ async def login_via_vault(
             _debug(f"browser sign-in skipped: cooldown has {remaining}s left.")
             return None
 
-        lock_handle = _acquire_file_lock()
-        if lock_handle is None:
-            _debug("browser sign-in skipped: another login already holds the lock.")
-            return None
-        try:
+        with contextlib.ExitStack() as stack:
+            if _acquire_file_lock(stack) is None:
+                _debug("browser sign-in skipped: another login already holds the lock.")
+                return None
             account = pick_account()
             if account is None:
                 _update_state(last_attempt_at=int(time.time()), last_result="no_account",
@@ -415,7 +393,3 @@ async def login_via_vault(
                 f"next attempt in {cooldown}s."
             )
             return None
-        finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(lock_handle, fcntl.LOCK_UN)
-            lock_handle.close()

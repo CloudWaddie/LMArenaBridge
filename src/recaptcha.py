@@ -1111,12 +1111,10 @@ async def _refresh_recaptcha_token_locked(force_new: bool = False):
         # Hard deadline: a mint is Camoufox/Chrome launch + page + grecaptcha and can
         # otherwise hang for minutes while the client waits on keep-alives.
         mint_timeout = RECAPTCHA_MINT_TIMEOUT_SECONDS
-        try:
+        with contextlib.suppress(Exception):
             mint_timeout = float(
                 _m().get_config().get("recaptcha_mint_timeout_seconds", mint_timeout)
             )
-        except Exception:
-            pass
         mint_timeout = max(10.0, min(mint_timeout, 120.0))
         new_token = await asyncio.wait_for(get_recaptcha_v3_token(), timeout=mint_timeout)
     except asyncio.TimeoutError:

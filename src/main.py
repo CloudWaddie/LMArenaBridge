@@ -755,16 +755,8 @@ def _text_to_simple_pdf(text: str) -> bytes | None:
 
 
 def _ffmpeg_exe() -> str | None:
-    # Prefer the bundled imageio-ffmpeg binary (pinned, known-good) over PATH.
-    try:
-        import imageio_ffmpeg
-
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        pass
-    import shutil
-
-    return shutil.which("ffmpeg")
+    path = os.environ.get("LMAB_FFMPEG_PATH", "")
+    return path if os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK) else None
 
 
 _VIDEO_EXTRACT_SEMAPHORE = asyncio.Semaphore(2)
@@ -783,10 +775,11 @@ def _extract_video_frames(raw: bytes, max_frames: int = 8) -> tuple[float | None
     deadline = time.monotonic() + 90.0  # shared budget across probe + all frames
     try:
         with tempfile.TemporaryDirectory() as td:
-            src = os.path.join(td, "in.bin")
-            open(src, "wb").write(raw)
+            options = [exe, "-nostdin", "-protocol_whitelist", "pipe", "-format_whitelist", "mov,matroska,webm,avi,mpeg,mpegts"]
             probe = subprocess.run(
-                [exe, "-hide_banner", "-i", src],
+                [*options, "-hide_banner", "-i", "pipe:0"],
+                input=raw,
+                env={},
                 capture_output=True,
                 timeout=max(1.0, min(60.0, deadline - time.monotonic())),
             )
@@ -809,14 +802,16 @@ def _extract_video_frames(raw: bytes, max_frames: int = 8) -> tuple[float | None
                 out = os.path.join(td, f"f{i}.jpg")
                 r = subprocess.run(
                     [
-                        exe, "-y", "-v", "error", "-ss", f"{t:.2f}", "-i", src,
+                        *options, "-y", "-v", "error", "-i", "pipe:0", "-ss", f"{t:.2f}",
                         "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "3", out,
                     ],
+                    input=raw,
+                    env={},
                     capture_output=True,
                     timeout=min(60.0, remaining),
                 )
                 if r.returncode == 0 and os.path.exists(out):
-                    frames.append(open(out, "rb").read())
+                    frames.append(Path(out).read_bytes())
     except Exception as e:
         debug_print(f"⚠️  Video frame extraction failed: {e}")
     return duration, frames
@@ -1180,9 +1175,7 @@ def _texts_prefix_consistent(stored_text: str, incoming_text: str) -> bool:
         return True
     if len(incoming_text) > 400 and (incoming_text[:200] in stored_text or incoming_text[-200:] in stored_text):
         return True
-    if len(stored_text) > 400 and (stored_text[:200] in incoming_text or stored_text[-200:] in incoming_text):
-        return True
-    return False
+    return len(stored_text) > 400 and (stored_text[:200] in incoming_text or stored_text[-200:] in incoming_text)
 
 
 def _stored_session_is_prefix_consistent(session, messages) -> bool:
@@ -1202,7 +1195,7 @@ def _stored_session_is_prefix_consistent(session, messages) -> bool:
             return True
         comparable = [
             (s, i)
-            for s, i in zip(stored, incoming)
+            for s, i in zip(stored, incoming, strict=False)
             if str(s.get("role") or "") == str(i.get("role") or "")
         ]
         if not comparable:
@@ -1219,7 +1212,7 @@ def _stored_session_is_prefix_consistent(session, messages) -> bool:
         # entries pairwise (roles equal + text containment).
         k = min(len(stored), len(incoming), 5)
         if k >= 2:
-            tail_pairs = list(zip(stored[-k:], incoming[-k:]))
+            tail_pairs = list(zip(stored[-k:], incoming[-k:], strict=True))
             if all(
                 str(s.get("role") or "") == str(i.get("role") or "")
                 and _texts_prefix_consistent(
@@ -1769,8 +1762,11 @@ _DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 180.0
 _STREAM_CONTENT_PREFIXES = ("a0:", "ag:", "a2:", "ak:", "ac:", "a3:", "ad:")
 
 
-class _StreamWatchdogTimeout(TimeoutError):
+class _StreamWatchdogTimeoutError(TimeoutError):
     """Upstream opened the stream but produced no line within the budget."""
+
+
+_StreamWatchdogTimeout = _StreamWatchdogTimeoutError
 
 
 def _is_stream_content_line(value: object) -> bool:
@@ -3717,6 +3713,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 detail="Tool calling is disabled (tool_calling_mode='error'). Set tool_calling_mode to 'json' or 'xml' to enable.",
             )
         tool_names = extract_tool_names(tools)
+        if isinstance(tool_choice, dict):
+            selected = (tool_choice.get("function") or {}).get("name") or tool_choice.get("name")
+            tool_names.intersection_update({selected})
         tools_active = bool(tools) and tool_mode in ("json", "xml") and tool_choice != "none"
 
         # Compute follow-up state BEFORE processing content: on a follow-up
@@ -4132,13 +4131,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             # Refreshing the failed token did not work. Other pooled sessions may be
             # expired too, and rotation filters those out before ever trying them, so
             # refresh them (bounded) to give rotation a healthy pool.
-            try:
+            with suppress(Exception):
                 await refresh_expiring_auth_tokens(
                     exclude_tokens=failed_tokens,
                     timeout_seconds=45,
                 )
-            except Exception:
-                pass
             try:
                 next_token = _get_next_healthy_auth_token(exclude_tokens=failed_tokens)
             except HTTPException as e:

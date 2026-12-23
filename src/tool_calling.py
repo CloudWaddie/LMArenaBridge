@@ -294,6 +294,49 @@ def _decode_fenced_tool_json(block: str) -> Any:
         return None
 
 
+def _parse_json_tool_value(value: Any, allowed_names: set[str] | None) -> list[dict]:
+    if isinstance(value, dict) and isinstance(value.get("tool_calls"), list):
+        return [
+            call
+            for item in value["tool_calls"]
+            if (call := _normalize_tool_call_item(item, allowed_names))
+        ]
+    if _is_single_tool_call(value) and (call := _normalize_tool_call_item(value, allowed_names)):
+        return [call]
+    return []
+
+
+def _parse_bare_tool_calls(text: str, allowed_names: set[str] | None) -> list[dict]:
+    try:
+        value = json.loads(text)
+    except ValueError:
+        pass
+    except RecursionError:
+        return []
+    else:
+        return _parse_json_tool_value(value, allowed_names)
+
+    # Some replies omit the fences and print one JSON object per line.
+    # Treat the whole reply as text if any line isn't a valid, allowed call.
+    calls: list[dict] = []
+    previous = ""
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line or line == previous:
+            continue
+        try:
+            value = json.loads(line)
+        except (ValueError, RecursionError):
+            return []
+        if not _is_single_tool_call(value) or not (
+            call := _normalize_tool_call_item(value, allowed_names)
+        ):
+            return []
+        calls.append(call)
+        previous = line  # Suppress identical adjacent lines in this fallback format.
+    return calls
+
+
 def parse_tool_calls_from_text(
     text: str,
     *,
@@ -325,40 +368,18 @@ def parse_tool_calls_from_text(
     else:
         for m in _JSON_FENCE_RE.finditer(text):
             obj = _decode_fenced_tool_json(m.group(1))
-            if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
-                parsed = [
-                    tc
-                    for it in obj["tool_calls"]
-                    if (tc := _normalize_tool_call_item(it, allowed_names))
-                ]
-                if parsed:
-                    found.extend(parsed)
-                    spans_to_strip.append(m.span())
-            elif _is_single_tool_call(obj):
-                tc = _normalize_tool_call_item(obj, allowed_names)
-                if tc:
-                    found.append(tc)
-                    spans_to_strip.append(m.span())
+            if parsed := _parse_json_tool_value(obj, allowed_names):
+                found.extend(parsed)
+                spans_to_strip.append(m.span())
 
         if not found:
             stripped = text.strip()
-            if stripped.startswith("{") and stripped.endswith("}"):
-                try:
-                    obj = json.loads(stripped)
-                except Exception:
-                    obj = None
-                if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
-                    parsed = [
-                        tc
-                        for it in obj["tool_calls"]
-                        if (tc := _normalize_tool_call_item(it, allowed_names))
-                    ]
-                    if parsed:
-                        return "", parsed
-                elif _is_single_tool_call(obj) and (
-                    tc := _normalize_tool_call_item(obj, allowed_names)
-                ):
-                    return "", [tc]
+            if (
+                stripped.startswith("{")
+                and stripped.endswith("}")
+                and (parsed := _parse_bare_tool_calls(stripped, allowed_names))
+            ):
+                return "", parsed
 
     if not found:
         return text, []

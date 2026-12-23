@@ -76,6 +76,41 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             text = f"```json\n{block}\n```"
             self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
 
+    async def test_bare_tool_lines_stream_once_for_adjacent_duplicates(self) -> None:
+        from src.stream_parse import ArenaStreamCollector, StreamEvent
+
+        collector = ArenaStreamCollector(tools_active=True, tool_mode="json", tool_names={"shell"})
+        call = '{"name":"shell","arguments":{"command":"pwd && ls -la","workdir":"/tmp"}}'
+        next_call = '{"name":"shell","arguments":{"command":"pwd","workdir":"/tmp"}}'
+        for chunk in (call[:40], call[40:] + "\n", call + "\n", next_call):
+            self.assertEqual(collector.feed(f"a0:{json.dumps(chunk)}"), [])
+
+        events = collector.feed('ad:{"finishReason":"stop"}')
+        self.assertEqual(
+            [event.kind for event in events], [StreamEvent.TOOL_CALLS, StreamEvent.FINISH]
+        )
+        self.assertEqual(events[1].value, "tool_calls")
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in events[0].value],
+            [
+                {"command": "pwd && ls -la", "workdir": "/tmp"},
+                {"command": "pwd", "workdir": "/tmp"},
+            ],
+        )
+
+    async def test_bare_tool_lines_must_all_be_valid_and_allowed(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        call = '{"name":"lookup","arguments":{}}'
+        for second_line in (
+            '{"name":"other","arguments":{}}',
+            '{"name":"lookup","arguments":[]}',
+            '{"name":"lookup"}',
+            'These are examples.\n{"name":"lookup","arguments":{}}',
+        ):
+            text = f"{call}\n{second_line}"
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
     def _cfg(self, mode: str = "json") -> None:
         self.setup_config(
             {

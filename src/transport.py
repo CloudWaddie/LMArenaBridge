@@ -309,6 +309,28 @@ def _browser_auth_token(cookies: list[dict]) -> str:
     )
 
 
+def _persist_browser_identity(cookies: list[dict], user_agent=None, *, requested_token=""):
+    observed = _browser_auth_token(cookies)
+
+    def update(config):
+        if not isinstance(config.get("arena_accounts"), list):
+            return _m()._upsert_browser_session_into_config(config, cookies, user_agent=user_agent)
+        owner = get_arena_account(config, token=observed) if observed else None
+        if not owner or (requested_token and owner["auth_token"] != requested_token):
+            return False
+        identity = [
+            c for c in cookies if not str(c.get("name", "")).startswith("arena-auth-prod-v1")
+        ]
+        for account in config["arena_accounts"]:
+            if account["email"].lower() == owner["email"].lower():
+                return _m()._upsert_browser_session_into_config(
+                    account, identity, user_agent=user_agent
+                )
+        return False
+
+    _m()._update_config(update, preserve_auth_tokens=False)
+
+
 async def _run_in_page_streaming_fetch(
     *,
     page,
@@ -1343,11 +1365,7 @@ async def fetch_lmarena_stream_via_chrome(
             except Exception:
                 ua_now = user_agent
             _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now)
-            # Apply to the current on-disk config: `config` was loaded before browser I/O and
-            # may predate dashboard edits (credentials, proxy) made while we awaited.
-            disk_cfg = _m().get_config()
-            if _m()._upsert_browser_session_into_config(disk_cfg, fresh_cookies, user_agent=ua_now):
-                _m().save_config(disk_cfg)
+            _persist_browser_identity(fresh_cookies, ua_now, requested_token=auth_token)
         except Exception:
             pass
 
@@ -1675,13 +1693,7 @@ async def fetch_lmarena_stream_via_camoufox(
                 except Exception:
                     ua_now = user_agent
                 _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now)
-                # Apply to the current on-disk config: `config` was loaded before browser I/O and
-                # may predate dashboard edits (credentials, proxy) made while we awaited.
-                disk_cfg = _m().get_config()
-                if _m()._upsert_browser_session_into_config(
-                    disk_cfg, fresh_cookies, user_agent=ua_now
-                ):
-                    _m().save_config(disk_cfg)
+                _persist_browser_identity(fresh_cookies, ua_now, requested_token=auth_token)
             except Exception:
                 pass
 
@@ -2418,10 +2430,7 @@ async def camoufox_proxy_worker():
                         context, page_url=str(getattr(page, "url", "") or "")
                     )
                     _m()._capture_ephemeral_arena_auth_token_from_cookies(fresh_cookies)
-                    _cfg = _m().get_config()
-                    if _m()._upsert_browser_session_into_config(_cfg, fresh_cookies):
-                        _m().save_config(_cfg)
-                        _m().debug_print("🦊 Camoufox proxy: initial cookies saved to config.")
+                    _persist_browser_identity(fresh_cookies)
                 except Exception:
                     pass
 
@@ -2882,9 +2891,7 @@ async def _camoufox_proxy_auth_cookie_value(page, context) -> str:
     try:
         _m()._capture_ephemeral_arena_auth_token_from_cookies(cookies or [])
         # Also persist cookies to config.json when capturing
-        _cfg = _m().get_config()
-        if _m()._upsert_browser_session_into_config(_cfg, cookies):
-            _m().save_config(_cfg)
+        _persist_browser_identity(cookies)
     except Exception:
         pass
     candidates: list[str] = []

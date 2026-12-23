@@ -636,13 +636,11 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                         _m()._upsert_browser_session_into_config(
                             config, fresh_cookies, user_agent=ua_now
                         )
-                        # Apply to the current on-disk config: `config` was loaded before browser I/O and
-                        # may predate dashboard edits (credentials, proxy) made while we awaited.
-                        disk_cfg = _m().get_config()
-                        if _m()._upsert_browser_session_into_config(
-                            disk_cfg, fresh_cookies, user_agent=ua_now
-                        ):
-                            _m().save_config(disk_cfg)
+                        from .transport import _persist_browser_identity
+
+                        _persist_browser_identity(
+                            fresh_cookies, ua_now, requested_token=_REQUEST_SESSION_TOKEN.get()
+                        )
                     except Exception:
                         pass
 

@@ -2526,8 +2526,7 @@ async def periodic_refresh_task():
             debug_print("🔄 Starting scheduled 30-minute refresh...")
             debug_print("=" * 60)
             await get_initial_data()
-            async with ARENA_SESSION_LOCK:
-                await refresh_configured_arena_accounts()
+            await refresh_configured_arena_accounts()
             debug_print("✅ Scheduled refresh completed")
             debug_print("=" * 60 + "\n")
         except Exception as e:
@@ -3804,13 +3803,12 @@ async def _complete_chat(request, api_key: dict, *, stateless: bool = False):
         session = per_key_sessions.get(conversation_id)
         if session and not _matches_turn(session, non_system_messages, request_fingerprint):
             session = None
-        account_cfg = get_config()
-        if account_cfg.get("arena_accounts"):
-            await refresh_configured_arena_accounts()
-            account_cfg = get_config()
         bound_account_email = str(session.get("arena_account_email") or "") if session else ""
         if bound_account_email:
-            account = get_arena_account(account_cfg, email=bound_account_email)
+            account = get_arena_account(get_config(), email=bound_account_email)
+            if account and not is_probably_valid_arena_auth_token(account.get("auth_token", "")):
+                await refresh_configured_arena_accounts(only_email=bound_account_email)
+                account = get_arena_account(get_config(), email=bound_account_email)
             if not account or not is_probably_valid_arena_auth_token(account.get("auth_token", "")):
                 # The upstream conversation belongs to the old account. Replay the history
                 # into a new evaluation if that account no longer has a usable session.

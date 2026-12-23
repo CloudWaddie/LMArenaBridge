@@ -1640,7 +1640,9 @@ async def relogin_arena_account(
         return token
 
 
-async def refresh_configured_arena_accounts(exclude_tokens: set | None = None) -> str | None:
+async def refresh_configured_arena_accounts(
+    exclude_tokens: set | None = None, *, only_email: str = ""
+) -> str | None:
     """Sign in missing accounts and refresh each expired account using its own credentials."""
     cfg = _m().get_config()
     if not isinstance(cfg.get("arena_accounts"), list):
@@ -1657,6 +1659,8 @@ async def refresh_configured_arena_accounts(exclude_tokens: set | None = None) -
     async with ARENA_AUTH_REFRESH_LOCK:
         cfg = _m().get_config()
         for account in get_arena_accounts(cfg):
+            if only_email and account["email"].lower() != only_email.lower():
+                continue
             old = account["auth_token"]
             if old and old not in excluded and is_probably_valid_arena_auth_token(old):
                 continue

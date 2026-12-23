@@ -13,7 +13,11 @@ from tests._stream_test_utils import BaseBridgeTest
 
 
 def _make_long_session_token(
-    expires_at: int, *, pad_len: int = 3400, is_anonymous: bool = False
+    expires_at: int,
+    *,
+    pad_len: int = 3400,
+    is_anonymous: bool = False,
+    email: str = "secret-user@example.com",
 ) -> str:
     header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
     payload = (
@@ -29,7 +33,7 @@ def _make_long_session_token(
         "expires_at": expires_at,
         "user": {
             "is_anonymous": is_anonymous,
-            "email": "secret-user@example.com",
+            "email": email,
             "pad": "x" * pad_len,
         },
     }
@@ -57,6 +61,143 @@ def _make_response_with_set_cookies(
 
 
 class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
+    async def test_each_saved_account_gets_and_refreshes_its_own_token(self) -> None:
+        from src.auth import refresh_configured_arena_accounts
+        from src.transport import _browser_auth_token, _browser_matches_managed_account
+
+        emails = ("first@example.com", "second@example.com")
+        tokens = {
+            email: _make_long_session_token(int(time.time()) + 3600, email=email)
+            for email in emails
+        }
+        self.setup_config(
+            {
+                "auth_tokens": [],
+                "arena_accounts": [
+                    {"email": email, "password": f"pw-{i}"} for i, email in enumerate(emails)
+                ],
+            }
+        )
+
+        async def sign_in(email, password, cfg):
+            self.assertEqual(password, f"pw-{emails.index(email)}")
+            cfg["cf_bm"] = f"bm-{emails.index(email)}"
+            cfg["browser_cookies"] = {"__cf_bm": cfg["cf_bm"]}
+            return tokens[email]
+
+        with patch.object(self.main, "sign_in_arena_email_via_http", side_effect=sign_in) as login:
+            await refresh_configured_arena_accounts()
+            self.assertEqual(login.await_count, 2)
+            await refresh_configured_arena_accounts()
+            self.assertEqual(login.await_count, 2)
+
+        cfg = self.main.get_config()
+        self.assertEqual(set(cfg["auth_tokens"]), set(tokens.values()))
+        self.assertEqual([a["auth_token"] for a in cfg["arena_accounts"]], list(tokens.values()))
+        self.assertIn(
+            "__cf_bm=bm-0", self.main.get_request_headers_with_token(tokens[emails[0]])["Cookie"]
+        )
+        self.assertIn(
+            "__cf_bm=bm-1", self.main.get_request_headers_with_token(tokens[emails[1]])["Cookie"]
+        )
+        self.assertTrue(_browser_matches_managed_account(cfg, tokens[emails[0]], tokens[emails[0]]))
+        self.assertFalse(
+            _browser_matches_managed_account(cfg, tokens[emails[0]], tokens[emails[1]])
+        )
+        self.assertEqual(
+            _browser_auth_token(
+                [
+                    {"name": "arena-auth-prod-v1", "value": tokens[emails[0]]},
+                ]
+            ),
+            tokens[emails[0]],
+        )
+
+        fresh = _make_long_session_token(int(time.time()) + 7200, email=emails[1])
+        with (
+            patch.object(
+                self.main, "refresh_arena_auth_token_via_lmarena_http", AsyncMock(return_value=None)
+            ),
+            patch.object(
+                self.main, "refresh_arena_auth_token_via_supabase", AsyncMock(return_value=None)
+            ),
+            patch.object(
+                self.main, "sign_in_arena_email_via_http", AsyncMock(return_value=fresh)
+            ) as login,
+        ):
+            self.assertEqual(await self.main.try_refresh_arena_auth_token(tokens[emails[1]]), fresh)
+            self.assertEqual(login.await_args.args[:2], (emails[1], "pw-1"))
+        saved = self.main.get_config()
+        self.assertEqual(set(saved["auth_tokens"]), {tokens[emails[0]], fresh})
+        self.assertEqual(saved["arena_accounts"][0]["auth_token"], tokens[emails[0]])
+        self.assertEqual(saved["arena_accounts"][1]["auth_token"], fresh)
+
+    async def test_new_conversations_rotate_accounts_and_followups_keep_the_same_account(self):
+        emails = ("first@example.com", "second@example.com")
+        tokens = [
+            _make_long_session_token(int(time.time()) + 3600, pad_len=100, email=email)
+            for email in emails
+        ]
+        self.setup_config(
+            {
+                "arena_accounts": [
+                    {"email": email, "password": "pw", "auth_token": tok}
+                    for email, tok in zip(emails, tokens, strict=True)
+                ],
+                "auth_tokens": [],
+            }
+        )
+        captured = []
+
+        class FakeScraper:
+            def post(self, url, json=None, headers=None, **kwargs):
+                captured.append(headers["Cookie"])
+                resp = requests.Response()
+                resp.status_code = 200
+                resp._content = b'a0:"ok"\nad:{"finishReason":"stop"}\n'
+                resp.url = url
+                return resp
+
+        models = [
+            {
+                "publicName": "test-model",
+                "id": "m-1",
+                "organization": "test",
+                "capabilities": {
+                    "inputCapabilities": {"text": True},
+                    "outputCapabilities": {"text": True},
+                },
+            }
+        ]
+        with (
+            patch.object(self.main, "get_models", return_value=models),
+            patch.object(self.main, "refresh_recaptcha_token", AsyncMock(return_value="rc")),
+            patch.object(self.main, "get_cached_recaptcha_token", return_value="rc"),
+            patch.object(cloudscraper, "create_scraper", return_value=FakeScraper()),
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.main.app), base_url="http://test"
+            ) as client:
+                for messages in (
+                    [{"role": "user", "content": "first conversation"}],
+                    [{"role": "user", "content": "second conversation"}],
+                    [
+                        {"role": "user", "content": "first conversation"},
+                        {"role": "assistant", "content": "ok"},
+                        {"role": "user", "content": "followup"},
+                    ],
+                ):
+                    response = await client.post(
+                        "/api/v1/chat/completions",
+                        headers={"Authorization": "Bearer test-key"},
+                        json={"model": "test-model", "messages": messages},
+                    )
+                    self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(captured), 3)
+        self.assertIn(tokens[0], captured[0])
+        self.assertIn(tokens[1], captured[1])
+        self.assertIn(tokens[0], captured[2])
+
     async def test_sign_in_arena_email_via_http_combines_chunks_and_saves_all_cookies(self) -> None:
         tok = _make_long_session_token(int(time.time()) + 3600)
         self.assertGreater(len(tok), 3180)
@@ -232,7 +373,7 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
                     },
                 )
 
-        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.status_code, 401)
         msg = res.json()["error"]["message"]
         self.assertIn("User not found", msg)
         self.assertIn("arena-auth-prod-v1.0", msg)

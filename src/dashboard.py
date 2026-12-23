@@ -19,6 +19,7 @@ from . import constants
 from .auth import (
     ARENA_AUTH_COOKIE_CHUNK_SIZE,
     _decode_arena_auth_session_token,
+    get_arena_accounts,
     get_arena_auth_token_expiry_epoch,
     get_arena_email_credentials,
     get_proxy_scheme,
@@ -27,6 +28,7 @@ from .auth import (
     is_truncated_arena_auth_token,
     mask_proxy_url,
 )
+from .config import get_playwright_browser_name
 
 SERVER_STARTED_AT: float = time.time()
 _GIT_INFO_CACHE: dict[str, str] | None = None
@@ -307,6 +309,7 @@ def build_debug_report(main_module: Any) -> str:
         f"ephemeral_token_status: {ephemeral_info['status'] if ephemeral_info else 'none'}",
         f"email_auto_refresh_enabled: {has_any_email_creds}",
         f"email_creds_sources: config={email_cfg}, managed_account={managed_cfg}, env={env_email_cfg}",
+        f"arena_accounts_total: {len(get_arena_accounts(config))}",
         f"imap_recovery_configured: {imap_cfg}",
     ]
     for idx, info in enumerate(classifications):
@@ -338,6 +341,8 @@ def build_debug_report(main_module: Any) -> str:
             f"supabase_anon_key_discovered: {bool(getattr(main_module, 'SUPABASE_ANON_KEY', None))}",
             f"userscript_proxy_active: {userscript_active}",
             f"userscript_proxy_secret_set: {bool(str(config.get('userscript_proxy_secret') or '').strip())}",
+            f"playwright_browser: {get_playwright_browser_name(config)}",
+            f"native_firefox_configured: {bool(config.get('firefox_executable_path'))}",
             f"chrome_executable_found: {chrome_found}",
             f"camoufox_installed: {camoufox_installed}",
             "",
@@ -695,6 +700,7 @@ def render_dashboard_html(
     arena_email, arena_pw = get_arena_email_credentials(config)
     email_configured = bool(arena_email and arena_pw)
     auto_relogin_checked = "checked" if config.get("auto_relogin", True) else ""
+    accounts = get_arena_accounts(config)
     cf_clearance = str(config.get("cf_clearance") or "").strip()
     deployment_id = str(config.get("arena_web_deployment") or "").strip()
     api_keys = config.get("api_keys") if isinstance(config.get("api_keys"), list) else []
@@ -811,11 +817,14 @@ def render_dashboard_html(
     else:
         auth_status = _status("err", "Not signed in")
 
-    email_status = (
-        _status("ok", html.escape(_mask_email(arena_email)))
-        if email_configured
-        else _status("off", "Not set")
-    )
+    if accounts:
+        email_status = _status(
+            "ok", f"{len(accounts)} saved account{'s' if len(accounts) != 1 else ''}"
+        )
+    elif email_configured:
+        email_status = _status("ok", "Environment account")
+    else:
+        email_status = _status("off", "Not set")
     cf_status = _status("ok", "Clearance set") if cf_clearance else _status("warn", "No clearance")
     proxy_url = get_proxy_url(config)
     proxy_masked = mask_proxy_url(proxy_url) if proxy_url else ""
@@ -862,13 +871,32 @@ def render_dashboard_html(
         if proxy_url
         else ""
     )
-    pw_placeholder = "Leave blank to keep saved password" if email_configured else ""
-    clear_creds_btn = (
-        '<button type="submit" name="action" value="clear" class="btn btn-danger" '
-        "onclick=\"return confirm('Remove saved Arena email/password?');\">Remove account</button>"
-        if email_configured
-        else ""
-    )
+    account_forms = []
+    for idx, account in enumerate(accounts):
+        email = html.escape(account["email"], quote=True)
+        token = account.get("auth_token") or ""
+        account_status = (
+            _status("ok", "Session active")
+            if token and not is_arena_auth_token_expired(token)
+            else _status("warn", "Sign-in needed")
+        )
+        account_forms.append(f'''
+          <form action="/save-arena-account" method="post" style="margin-bottom:20px">
+            <input type="hidden" name="csrf_token" value="{csrf_esc}">
+            <div class="form-row">
+              <div><label for="arena_email_{idx}">Email {account_status}</label>
+                <input type="email" id="arena_email_{idx}" name="arena_email" value="{email}" readonly autocomplete="username"></div>
+              <div><label for="arena_password_{idx}">Password</label>
+                <input type="password" id="arena_password_{idx}" name="arena_password" placeholder="Leave blank to keep saved password" autocomplete="current-password"></div>
+            </div>
+            <div class="actions">
+              <button type="submit" name="action" value="save_and_login" class="btn btn-primary">Sign in</button>
+              <button type="submit" name="action" value="save" class="btn">Save</button>
+              <button type="submit" name="action" value="clear" class="btn btn-danger" onclick="return confirm('Remove this Arena account and its session?');">Remove account</button>
+            </div>
+          </form>
+        ''')
+    account_forms_html = "".join(account_forms)
     cf_display = (
         html.escape(_mask_secret(cf_clearance, prefix=10, suffix=6)) if cf_clearance else "Not set"
     )
@@ -908,7 +936,7 @@ def render_dashboard_html(
 
   <div class="shell">
     <nav class="sidenav">
-      <a href="#account">Arena account</a>
+      <a href="#account">Arena accounts</a>
       <a href="#tokens">Auth tokens</a>
       <a href="#keys">API keys</a>
       <a href="#proxy">Proxy</a>
@@ -923,28 +951,28 @@ def render_dashboard_html(
 
       <section id="account" class="section">
         <div class="section-info">
-          <h2>Arena account</h2>
-          <p>Signs in with email and password to renew the session cookie when it expires.</p>
+          <h2>Arena accounts</h2>
+          <p>Save multiple accounts. Each maintains its own session and renews using its own credentials.</p>
           {email_status}
         </div>
         <div class="section-body">
+          {account_forms_html}
           <form action="/save-arena-account" method="post">
             <input type="hidden" name="csrf_token" value="{csrf_esc}">
             <div class="form-row">
               <div>
                 <label for="arena_email">Email</label>
-                <input type="email" id="arena_email" name="arena_email" value="{html.escape(str(config.get("arena_email") or ""), quote=True)}" autocomplete="username">
+                <input type="email" id="arena_email" name="arena_email" placeholder="Add account email" autocomplete="username">
               </div>
               <div>
                 <label for="arena_password">Password</label>
-                <input type="password" id="arena_password" name="arena_password" placeholder="{pw_placeholder}" autocomplete="current-password">
+                <input type="password" id="arena_password" name="arena_password" autocomplete="current-password">
               </div>
             </div>
             <label class="checkbox"><input type="hidden" name="auto_relogin" value="0"><input type="checkbox" name="auto_relogin" value="1" {auto_relogin_checked}> Auto re-login when the session expires</label>
             <div class="actions">
-              <button type="submit" name="action" value="save_and_login" class="btn btn-primary">Save and sign in</button>
-              <button type="submit" name="action" value="save" class="btn">Save</button>
-              {clear_creds_btn}
+              <button type="submit" name="action" value="save_and_login" class="btn btn-primary">Add and sign in</button>
+              <button type="submit" name="action" value="save" class="btn">Add account</button>
             </div>
           </form>
         </div>

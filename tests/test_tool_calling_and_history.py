@@ -17,6 +17,41 @@ def _resp(body: str, status: int = 200) -> requests.Response:
 
 
 class TestToolCallingAndHistory(BaseBridgeTest):
+    async def test_followup_uses_current_host_tool_definitions(self) -> None:
+        from src.tool_calling import build_prompt_from_messages
+
+        messages = [
+            {"role": "user", "content": "Inspect the repository."},
+            {"role": "assistant", "content": "I have no shell."},
+            {"role": "user", "content": "Continue."},
+        ]
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "exec", "parameters": {"type": "object"}},
+            }
+        ]
+        prompt = build_prompt_from_messages(
+            messages, "Continue.", is_followup_session=True, tools=tools, tool_choice="required"
+        )
+        self.assertIn('"name": "exec"', prompt)
+        self.assertIn("external host agent", prompt)
+        self.assertIn("MUST invoke at least one tool", prompt)
+        self.assertTrue(prompt.endswith("Continue."))
+
+    async def test_openai_shaped_tool_calls_are_normalized(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        call = {
+            "type": "function",
+            "function": {"name": "exec", "arguments": '{"command":"pwd"}'},
+        }
+        for text in (json.dumps(call), f"```json\n{json.dumps({'tool_calls': [call]})}\n```"):
+            remaining, calls = parse_tool_calls_from_text(text, allowed_names={"exec"})
+            self.assertEqual(remaining, "")
+            self.assertEqual(calls[0]["function"], call["function"])
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names=set())[1], [])
+
     def _cfg(self, mode: str = "json") -> None:
         self.setup_config(
             {
@@ -57,6 +92,7 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             patch.object(self.main, "refresh_recaptcha_token", new=AsyncMock(return_value="rc")),
             patch.object(self.main, "get_cached_recaptcha_token", return_value="rc"),
             patch.object(cloudscraper, "create_scraper", return_value=FakeScraper()),
+            patch.object(self.main, "debug_print") as debug_log,
         ):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=self.main.app), base_url="http://test"
@@ -90,6 +126,9 @@ class TestToolCallingAndHistory(BaseBridgeTest):
                 )
 
         self.assertEqual(res.status_code, 200)
+        logged = "\n".join(str(call.args[0]) for call in debug_log.call_args_list if call.args)
+        self.assertNotIn("test-key", logged)
+        self.assertNotIn("SENTINEL_7F3A", logged)
         outgoing = captured["payload"]["userMessage"]["content"]
         for sentinel in (
             "SYSTEM_SENTINEL_7F3A",
@@ -271,6 +310,7 @@ class TestToolCallingAndHistory(BaseBridgeTest):
                 self.assertEqual(r2.json()["stop_reason"], "end_turn")
                 self.assertIn("24C", r2.json()["content"][0]["text"])
                 self.assertIn("24C sunny", seen_prompts[1])
+                self.assertIn("Available tools:", seen_prompts[1])
 
     async def test_streaming_tool_calls_emitted_as_delta_tool_calls(self) -> None:
         self._cfg("json")
@@ -312,6 +352,7 @@ class TestToolCallingAndHistory(BaseBridgeTest):
                             }
                         ],
                         "stream": True,
+                        "stream_options": {"include_usage": True},
                     },
                 )
 
@@ -327,5 +368,10 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             if e.get("choices") and e["choices"][0].get("delta", {}).get("tool_calls")
         ]
         self.assertTrue(tool_deltas)
+        self.assertEqual(events[0]["choices"][0]["delta"]["role"], "assistant")
+        self.assertEqual(len({event["id"] for event in events}), 1)
         self.assertEqual(tool_deltas[0][0]["function"]["name"], "probe_tool")
-        self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(events[-2]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(events[-1]["choices"], [])
+        self.assertGreater(events[-1]["usage"]["total_tokens"], 0)
+        self.assertTrue(all(event["usage"] is None for event in events[:-1]))

@@ -26,10 +26,19 @@ import requests
 import uvicorn
 from camoufox.async_api import AsyncCamoufox
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, Response, status
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel
-from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 
 from . import config as _config_module
 
@@ -37,6 +46,16 @@ from . import config as _config_module
 from . import constants
 from . import dashboard as _dashboard_module
 from . import state as _state_module
+from .api_compat import (
+    anthropic_events,
+    chat_to_response,
+    error_response,
+    responses_events,
+    responses_to_chat,
+    sse,
+    stream_response,
+    usage_estimate,
+)
 from .auth import (
     ARENA_AUTH_COOKIE_CHUNK_SIZE,
     ARENA_AUTH_REFRESH_LOCK,
@@ -50,10 +69,15 @@ from .auth import (
     _format_arena_auth_cookie_pairs,
     _parse_set_cookie_pairs,
     _upsert_browser_session_into_config,
+    arena_account_session_config,
+    arena_token_email,
     auto_relogin_enabled,
     browser_proxy_kwargs,
     canonicalize_auth_tokens,
+    clear_arena_account_token,
     extract_supabase_anon_key_from_text,
+    get_arena_account,
+    get_arena_accounts,
     get_arena_auth_token_expiry_epoch,
     get_arena_email_credentials,
     get_httpx_proxy_kwargs,
@@ -74,10 +98,13 @@ from .auth import (
     normalize_user_agent_value,
     refresh_arena_auth_token_via_lmarena_http,
     refresh_arena_auth_token_via_supabase,
+    refresh_configured_arena_accounts,
     refresh_expiring_auth_tokens,
     relogin_arena_account,
     remove_auth_token,
+    set_arena_accounts,
     sign_in_arena_email_via_http,
+    synchronize_arena_account_tokens,
     try_refresh_arena_auth_token,
     validate_proxy_url,
 )
@@ -90,12 +117,14 @@ from .browser_utils import (
     _windows_apply_window_mode_by_title_substring,
     chrome_window_launch_args,
     click_turnstile,
+    firefox_window_options,
     hide_chrome_window_if_needed,
     is_execution_context_destroyed_error,
+    playwright_persistent_context,
     safe_page_evaluate,
 )
 from .chrome_pool import chrome_pool
-from .config import get_models, save_models
+from .config import get_models, get_playwright_browser_name, save_models
 from .rate_limiter import account_key_for_token, arena_rate_limiter
 from .recaptcha import (
     _camoufox_proxy_signup_anonymous_user,
@@ -1021,7 +1050,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
                 or not upload_data.get("uploadUrl")
                 or not upload_data.get("key")
             ):
-                debug_print(f"❌ Failed to get upload URL: {response.text[:200]}")
+                debug_print(f"Failed to get upload URL: HTTP {response.status_code}")
                 return None
 
             upload_url = upload_data["uploadUrl"]
@@ -1072,11 +1101,11 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
         try:
             download_data = response.json()
             if not isinstance(download_data, dict) or not download_data.get("url"):
-                debug_print(f"❌ Failed to get download URL: {response.text[:200]}")
+                debug_print(f"Failed to get download URL: HTTP {response.status_code}")
                 return None
 
             download_url = download_data["url"]
-            debug_print(f"✅ Got signed download URL: {download_url[:100]}...")
+            debug_print("Received signed download URL.")
 
             # Cache the uploaded image by MD5 to avoid redundant uploads.
             expiry_ts = _get_signed_url_expiry(download_url)
@@ -1131,161 +1160,33 @@ def _coerce_message_content_to_text(content) -> str:
     return str(content)
 
 
-_SESSION_KEY_VOLATILE_RE = re.compile(
-    r"(^\s*(cwd|current working directory|working directory|date|time|timestamp)\b.*$)"
-    r"|(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-
-def _normalize_session_key_text(text: str) -> str:
-    """Strip per-turn volatile lines (timestamps, cwd) before session hashing.
-
-    Harnesses inject these into system/first-user templates; without
-    normalization every such change forks a new Arena session. Content lines
-    are otherwise preserved verbatim (only trailing whitespace trimmed).
-    """
-    cleaned = _SESSION_KEY_VOLATILE_RE.sub("", str(text or ""))
-    lines = [ln.rstrip() for ln in cleaned.splitlines()]
-    return "\n".join(ln for ln in lines if ln.strip() or True).strip()
+def _fingerprint(value) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def _derive_conversation_id(api_key: str, model_public_name: str, messages) -> str:
-    """Stable thread id from api_key + model + FULL system text + FULL first user text.
-
-    The old derivation truncated the first user message to 100 chars; agent
-    harnesses (towa) send an identical templated first user message on every
-    thread, so distinct threads collided into one Arena session. System +
-    first-user text are unchanged across turns of a thread, so this stays
-    stable. Fail-safe: any error falls back to the legacy derivation.
-    """
-    try:
-        system_text = "\n\n".join(
-            _coerce_message_content_to_text(m.get("content"))
-            for m in (messages or [])
-            if isinstance(m, dict) and m.get("role") == "system"
-        )
-        first_user_text = ""
-        for m in messages or []:
-            if isinstance(m, dict) and m.get("role") == "user":
-                first_user_text = _coerce_message_content_to_text(m.get("content"))
-                break
-        material = "\x00".join(
-            [
-                str(api_key),
-                str(model_public_name),
-                _normalize_session_key_text(system_text),
-                _normalize_session_key_text(first_user_text),
-            ]
-        )
-        return hashlib.sha256(material.encode()).hexdigest()[:16]
-    except Exception:
-        try:
-            first_user = str(
-                next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
-            )
-        except Exception:
-            first_user = ""
-        return hashlib.sha256(
-            f"{api_key}_{model_public_name}_{first_user[:100]}".encode()
-        ).hexdigest()[:16]
+    instructions = [m for m in messages if m["role"] in ("system", "developer")]
+    first_user = next((m for m in messages if m["role"] == "user"), None)
+    return _fingerprint([api_key, model_public_name, instructions, first_user])[:32]
 
 
-def _raw_last_user_fingerprint(messages) -> str:
-    """Hash of the coerced text of the last incoming *user* message (raw, pre-truncation)."""
-    try:
-        for m in reversed(messages or []):
-            if isinstance(m, dict) and m.get("role") == "user":
-                text = _coerce_message_content_to_text(m.get("content"))
-                return hashlib.sha256(text.encode()).hexdigest()
-    except Exception:
-        pass
-    return ""
-
-
-def _texts_prefix_consistent(stored_text: str, incoming_text: str) -> bool:
-    """Containment-based equality: stored user entries hold the *built* prompt
-    (system/header/history wrappers, possibly middle-truncated), so exact
-    equality with the raw incoming text is too strict. Truncation markers
-    make an index unverifiable -> treat as consistent."""
-    if not stored_text or not incoming_text:
+def _matches_turn(session, turns, request_fingerprint):
+    if session.get("request_fingerprint") == request_fingerprint:
         return True
-    if stored_text == incoming_text or incoming_text in stored_text or stored_text in incoming_text:
-        return True
-    if "[...proxy truncated" in stored_text or "[...proxy truncated" in incoming_text:
-        return True
-    if len(incoming_text) > 400 and (
-        incoming_text[:200] in stored_text or incoming_text[-200:] in stored_text
-    ):
-        return True
-    return len(stored_text) > 400 and (
-        stored_text[:200] in incoming_text or stored_text[-200:] in incoming_text
+    if len(turns) < 3 or turns[-1]["role"] != "user" or turns[-2]["role"] != "assistant":
+        return False
+    if any(m.get("tool_calls") or m["role"] == "tool" for m in turns):
+        return False
+    stored = session.get("messages", [])
+    if len(stored) < 2 or stored[-1].get("role") != "assistant":
+        return False
+    if turns[-2].get("content") != stored[-1].get("content"):
+        return False
+    return session.get("turn_fingerprint") == _fingerprint(turns[:-2]) or (
+        len(stored) == 2 and len(turns) == 3 and turns[0]["role"] == "user"
     )
-
-
-def _stored_session_is_prefix_consistent(session, messages) -> bool:
-    """Guard against conversation-id collisions: True iff stored history looks
-    like a prefix of the incoming non-system history. Fail-safe (True) on any
-    doubt/exception so current behaviour is preserved."""
-    try:
-        if not isinstance(session, dict):
-            return True
-        stored = [m for m in (session.get("messages") or []) if isinstance(m, dict)]
-        incoming = [
-            m
-            for m in (messages or [])
-            if isinstance(m, dict) and m.get("role") in ("user", "assistant")
-        ]
-        if not stored or not incoming:
-            return True
-        comparable = [
-            (s, i)
-            for s, i in zip(stored, incoming, strict=False)
-            if str(s.get("role") or "") == str(i.get("role") or "")
-        ]
-        if not comparable:
-            return True
-        if all(
-            _texts_prefix_consistent(
-                str(s.get("content") or ""), _coerce_message_content_to_text(i.get("content"))
-            )
-            for s, i in comparable
-        ):
-            return True
-        # Sliding-window / harness-compacted histories: align from the END.
-        # Consistent if the last K stored entries match the last K incoming
-        # entries pairwise (roles equal + text containment).
-        k = min(len(stored), len(incoming), 5)
-        if k >= 2:
-            tail_pairs = list(zip(stored[-k:], incoming[-k:], strict=True))
-            if all(
-                str(s.get("role") or "") == str(i.get("role") or "")
-                and _texts_prefix_consistent(
-                    str(s.get("content") or ""), _coerce_message_content_to_text(i.get("content"))
-                )
-                for s, i in tail_pairs
-            ):
-                return True
-        # Index alignment may be off if the client trims/slides its history
-        # window: accept if stored texts match incoming as a subsequence.
-        stored_user_texts = [
-            str(s.get("content") or "") for s in stored if s.get("role") in ("user", "assistant")
-        ]
-        incoming_texts = [_coerce_message_content_to_text(i.get("content")) for i in incoming]
-        pos = 0
-        for stext in stored_user_texts:
-            matched = False
-            while pos < len(incoming_texts):
-                itext = incoming_texts[pos]
-                pos += 1
-                if _texts_prefix_consistent(stext, itext):
-                    matched = True
-                    break
-            if not matched:
-                return False
-        return True
-    except Exception:
-        return True
 
 
 class _ArchiveBudget:
@@ -1650,24 +1551,18 @@ class _BodySizeLimitMiddleware:
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") == "http" and scope.get("method") == "POST":
-            path = scope.get("path", "")
-            if path in ("/api/v1/chat/completions", "/api/v1/messages"):
+            request = Request(scope)
+            if _is_inference_route(request):
                 for k, v in scope.get("headers") or []:
                     if k.lower() == b"content-length":
                         try:
                             if int(v) > self.max_bytes:
-                                body = b'{"error":{"message":"request body too large","type":"invalid_request_error","code":"body_too_large"}}'
-                                await send(
-                                    {
-                                        "type": "http.response.start",
-                                        "status": 413,
-                                        "headers": [
-                                            [b"content-type", b"application/json"],
-                                            [b"content-length", str(len(body)).encode()],
-                                        ],
-                                    }
+                                response = error_response(
+                                    {"message": "request body too large", "code": "body_too_large"},
+                                    status=413,
+                                    anthropic=_uses_anthropic_format(request),
                                 )
-                                await send({"type": "http.response.body", "body": body})
+                                await response(scope, receive, send)
                                 return
                         except (ValueError, TypeError):
                             pass
@@ -1687,6 +1582,55 @@ class _BodySizeLimitMiddleware:
 
 
 app.add_middleware(_BodySizeLimitMiddleware)
+
+
+def _uses_anthropic_format(request: Request) -> bool:
+    path = request.url.path.removesuffix("/")
+    return (
+        path.endswith("/messages")
+        or path.endswith("/messages/count_tokens")
+        or ("/models" in path and "anthropic-version" in request.headers)
+    )
+
+
+def _is_inference_route(request: Request) -> bool:
+    path = request.scope["path"].removesuffix("/")
+    if not path.startswith(("/api/v1/", "/v1/")):
+        return False
+    resource = path.removeprefix("/api").removeprefix("/v1/")
+    return resource in {
+        "chat/completions",
+        "messages",
+        "messages/count_tokens",
+        "responses",
+        "models",
+    } or resource.startswith("models/")
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _inference_http_error(request: Request, exc: StarletteHTTPException):
+    if not _is_inference_route(request):
+        return await http_exception_handler(request, exc)
+    return error_response(
+        {"message": exc.detail},
+        status=exc.status_code,
+        headers=exc.headers,
+        anthropic=_uses_anthropic_format(request),
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def _inference_validation_error(request: Request, exc: RequestValidationError):
+    if not _is_inference_route(request):
+        return await request_validation_exception_handler(request, exc)
+    error = exc.errors()[0]
+    path = ".".join(str(part) for part in error["loc"] if part != "body")
+    return error_response(
+        {"message": f"{path or 'request'}: {error['msg']}"},
+        status=400,
+        anthropic=_uses_anthropic_format(request),
+    )
+
 
 # Add CORS middleware to handle preflight requests and avoid 405 errors
 app.add_middleware(
@@ -2060,6 +2004,7 @@ def get_config():
     if isinstance(config.get("auth_tokens"), list):
         try:
             config["auth_tokens"] = canonicalize_auth_tokens(config["auth_tokens"])
+            synchronize_arena_account_tokens(config)
         except Exception as e:
             debug_print(f"⚠️  Error normalizing auth tokens: {e}")
 
@@ -2298,9 +2243,30 @@ async def get_initial_data():
     debug_print("Starting initial data retrieval...")
     await _refresh_public_model_catalog()
     try:
-        async with AsyncCamoufox(
-            headless=True, main_world_eval=True, **(await browser_proxy_kwargs(get_config()))
-        ) as browser:
+        cfg = get_config()
+        async with AsyncExitStack() as stack:
+            if get_playwright_browser_name(cfg) == "firefox":
+                from playwright.async_api import async_playwright
+
+                playwright = await stack.enter_async_context(async_playwright())
+                browser = await stack.enter_async_context(
+                    playwright_persistent_context(
+                        playwright,
+                        cfg,
+                        CONFIG_FILE,
+                        headless=True,
+                        **(await browser_proxy_kwargs(cfg)),
+                    )
+                )
+            else:
+                browser = await stack.enter_async_context(
+                    AsyncCamoufox(
+                        headless=True,
+                        main_world_eval=True,
+                        **(await browser_proxy_kwargs(cfg)),
+                        **firefox_window_options(cfg),
+                    )
+                )
             page = await browser.new_page()
 
             # Set up route interceptor BEFORE navigating
@@ -2384,7 +2350,7 @@ async def get_initial_data():
                 # Even if the challenge didn't clear, persist any cookies we did get.
                 # Sometimes Cloudflare/BM cookies are still set and can help subsequent attempts.
                 try:
-                    cookies = await page.context.cookies()
+                    cookies = await _get_arena_context_cookies(page.context, page_url=page.url)
                     _capture_ephemeral_arena_auth_token_from_cookies(cookies)
                     try:
                         user_agent = await page.evaluate("() => navigator.userAgent")
@@ -2407,7 +2373,7 @@ async def get_initial_data():
             await asyncio.sleep(5)
 
             # Persist cookies + UA for downstream httpx/chrome-fetch alignment.
-            cookies = await page.context.cookies()
+            cookies = await _get_arena_context_cookies(page.context, page_url=page.url)
             _capture_ephemeral_arena_auth_token_from_cookies(cookies)
             try:
                 user_agent = await page.evaluate("() => navigator.userAgent")
@@ -2559,6 +2525,8 @@ async def periodic_refresh_task():
             debug_print("🔄 Starting scheduled 30-minute refresh...")
             debug_print("=" * 60)
             await get_initial_data()
+            async with ARENA_SESSION_LOCK:
+                await refresh_configured_arena_accounts()
             debug_print("✅ Scheduled refresh completed")
             debug_print("=" * 60 + "\n")
         except Exception as e:
@@ -3041,6 +3009,7 @@ async def delete_auth_token(
             removed = str(auth_tokens.pop(token_index) or "").strip()
             cfg["auth_tokens"] = auth_tokens
             if removed and removed not in auth_tokens:
+                clear_arena_account_token(cfg, removed)
                 if str(cfg.get("auth_token") or "").strip() == removed:
                     cfg["auth_token"] = ""
                 cookie_store = cfg.get("browser_cookies")
@@ -3074,65 +3043,94 @@ async def save_arena_account(
     action: str = Form("save_and_login"),
     csrf_token: str = Form(""),
 ):
+    global EPHEMERAL_ARENA_AUTH_TOKEN
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
-
-    def _clear_account(cfg):
-        cfg["arena_email"] = ""
-        cfg["arena_password"] = ""
+    with _config_module.CONFIG_IO_LOCK:
+        config = get_config()
         if auto_relogin:
-            cfg["auto_relogin"] = "1" in auto_relogin
+            config["auto_relogin"] = "1" in auto_relogin
+        accounts = get_arena_accounts(config)
+        email = arena_email.strip()
+        account = next((a for a in accounts if a["email"].lower() == email.lower()), None)
+        if action == "clear":
+            if not email and len(accounts) == 1:
+                account = accounts[0]
+            if account:
+                identity = account["email"].lower()
+                owned_token = account.get("auth_token")
+                removed = {
+                    t
+                    for t in config.get("auth_tokens", [])
+                    if t == owned_token or arena_token_email(t) == identity
+                }
+                config["auth_tokens"] = [
+                    t for t in config.get("auth_tokens", []) if t not in removed
+                ]
+                if config.get("auth_token") in removed:
+                    config["auth_token"] = ""
+                cookies = config.get("browser_cookies")
+                if isinstance(cookies, dict) and cookies.get("arena-auth-prod-v1") in removed:
+                    for key in list(cookies):
+                        if key.startswith("arena-auth-prod-v1"):
+                            cookies.pop(key, None)
+                if EPHEMERAL_ARENA_AUTH_TOKEN in removed:
+                    EPHEMERAL_ARENA_AUTH_TOKEN = None
+                managed = config.get("managed_account")
+                if (
+                    isinstance(managed, dict)
+                    and str(managed.get("address") or "").lower() == identity
+                ):
+                    config.pop("managed_account", None)
+                accounts = [a for a in accounts if a["email"].lower() != identity]
+            set_arena_accounts(config, accounts)
+            if not save_config(config, preserve_auth_tokens=False):
+                raise HTTPException(500, "Could not clear account.")
+            return RedirectResponse(
+                url="/dashboard?notice=account_cleared", status_code=status.HTTP_303_SEE_OTHER
+            )
 
-    if action == "clear":
-        _update_config(_clear_account, preserve_auth_tokens=False)
-        return RedirectResponse(
-            url="/dashboard?notice=account_cleared", status_code=status.HTTP_303_SEE_OTHER
-        )
-
-    email = arena_email.strip()
-    new_pw = arena_password.strip()
-    pw = ""
-    if new_pw and not _is_secure_or_loopback_request(request):
-        return RedirectResponse(
-            url="/dashboard?notice=account_insecure", status_code=status.HTTP_303_SEE_OTHER
-        )
-
-    def _save_account(cfg):
-        nonlocal pw
+        new_pw = arena_password.strip()
+        pw = ""
+        if new_pw and not _is_secure_or_loopback_request(request):
+            return RedirectResponse(
+                url="/dashboard?notice=account_insecure", status_code=status.HTTP_303_SEE_OTHER
+            )
         # Only reuse the stored password for the same account; never pair it with a different email.
-        stored_email = str(cfg.get("arena_email") or "").strip()
-        pw = new_pw or (
-            str(cfg.get("arena_password") or "").strip()
-            if email.lower() == stored_email.lower()
-            else ""
-        )
-        if not pw:
-            pw = ""
-            return False
-        cfg["arena_email"] = email
-        cfg["arena_password"] = pw
-        if auto_relogin:
-            cfg["auto_relogin"] = "1" in auto_relogin
-
-    if not email:
-        return RedirectResponse(
-            url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER
-        )
-    config = _update_config(_save_account, preserve_auth_tokens=False)
-    if not pw:
-        return RedirectResponse(
-            url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER
-        )
+        pw = new_pw or (str(account.get("password") or "").strip() if account else "")
+        if not email or not pw:
+            return RedirectResponse(
+                url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER
+            )
+        if account is None:
+            account = {"email": email, "password": pw, "auth_token": ""}
+            accounts.append(account)
+        else:
+            account["password"] = pw
+        set_arena_accounts(config, accounts)
+        if not save_config(config, preserve_auth_tokens=False):
+            raise HTTPException(500, "Could not save account.")
 
     if action == "save_and_login":
-        new_token = await sign_in_arena_email_via_http(email, pw, config)
-        if new_token:
-            global EPHEMERAL_ARENA_AUTH_TOKEN
-            EPHEMERAL_ARENA_AUTH_TOKEN = new_token
+        async with ARENA_AUTH_REFRESH_LOCK:
             from .auth import _persist_refreshed_auth_token
 
-            _persist_refreshed_auth_token(config, "", new_token)
+            latest = get_config()
+            account = get_arena_account(latest, email=email)
+            new_token = None
+            saved = False
+            if account and account["password"] == pw:
+                account_cfg = arena_account_session_config(latest, email=email)
+                new_token = await sign_in_arena_email_via_http(email, pw, account_cfg)
+                saved = bool(
+                    new_token
+                    and _persist_refreshed_auth_token(
+                        account_cfg, account.get("auth_token", ""), new_token, account_email=email
+                    )
+                )
+        if saved:
+            EPHEMERAL_ARENA_AUTH_TOKEN = new_token
             return RedirectResponse(
                 url="/dashboard?notice=account_signed_in", status_code=status.HTTP_303_SEE_OTHER
             )
@@ -3480,8 +3478,60 @@ async def ollama_version(api_key: dict = Depends(rate_limit_api_key)):
     return {"version": "0.1.0"}
 
 
+@app.get("/v1/models")
 @app.get("/api/v1/models")
-async def list_models(api_key: dict = Depends(rate_limit_api_key)):
+async def list_models(api_key: dict = Depends(rate_limit_api_key), request: Request = None):
+    models = _model_catalog()
+    if request is not None and _uses_anthropic_format(request):
+        params = request.query_params
+        try:
+            limit = int(params.get("limit", "20"))
+        except ValueError as exc:
+            raise HTTPException(400, "limit must be an integer from 1 to 1000.") from exc
+        if not 1 <= limit <= 1000 or (params.get("after_id") and params.get("before_id")):
+            raise HTTPException(400, "Invalid model pagination parameters.")
+        ids = [model["id"] for model in models]
+        first, end = 0, len(models)
+        for cursor in ("after_id", "before_id"):
+            if value := params.get(cursor):
+                if value not in ids:
+                    raise HTTPException(400, "Invalid model pagination cursor.")
+                index = ids.index(value)
+                if cursor == "after_id":
+                    first = index + 1
+                else:
+                    first, end = max(0, index - limit), index
+        page = [_anthropic_model(model) for model in models[first : min(end, first + limit)]]
+        return {
+            "data": page,
+            "first_id": page[0]["id"] if page else None,
+            "last_id": page[-1]["id"] if page else None,
+            "has_more": first > 0 if params.get("before_id") else first + limit < end,
+        }
+    return {"object": "list", "data": models}
+
+
+def _anthropic_model(model: dict) -> dict:
+    return {
+        "id": model["id"],
+        "type": "model",
+        "display_name": model["id"],
+        "created_at": "1970-01-01T00:00:00Z",
+    }
+
+
+@app.get("/v1/models/{model_id:path}")
+@app.get("/api/v1/models/{model_id:path}")
+async def retrieve_model(
+    model_id: str, request: Request, api_key: dict = Depends(rate_limit_api_key)
+):
+    for model in _model_catalog():
+        if model["id"] == model_id:
+            return _anthropic_model(model) if _uses_anthropic_format(request) else model
+    raise HTTPException(404, "Model not found.")
+
+
+def _model_catalog():
     try:
         models = get_models()
 
@@ -3498,29 +3548,19 @@ async def list_models(api_key: dict = Depends(rate_limit_api_key)):
             and m.get("organization")
         ]
 
-        # The scraped catalog lists the same publicName more than once (variants);
-        # OpenAI clients and routers expect one id per model.
-        seen_public_names = set()
-        deduped_models = []
+        catalog = {}
         for model in valid_models:
-            name = model.get("publicName")
-            if not name or name in seen_public_names:
-                continue
-            seen_public_names.add(name)
-            deduped_models.append(model)
-
-        return {
-            "object": "list",
-            "data": [
-                {
-                    "id": model.get("publicName"),
-                    "object": "model",
-                    "created": int(time.time()),
-                    "owned_by": model.get("organization", "lmarena"),
-                }
-                for model in deduped_models
-            ],
-        }
+            if name := model.get("publicName"):
+                catalog.setdefault(
+                    name,
+                    {
+                        "id": name,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": model["organization"],
+                    },
+                )
+        return list(catalog.values())
     except Exception as e:
         debug_print(f"❌ Error listing models: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to load models: {str(e)}") from e
@@ -3550,8 +3590,26 @@ def _touch_chat_session(session: dict) -> None:
     session["last_used"] = time.time()
 
 
+@app.post("/v1/chat/completions")
 @app.post("/api/v1/chat/completions")
 async def api_chat_completions(request: Request, api_key: dict = Depends(rate_limit_api_key)):
+    result = await _complete_chat(request, api_key)
+    if isinstance(result, dict) and (error := result.get("error")):
+        return error_response(error, headers=_retry_after_headers(result))
+    if isinstance(result, dict):
+        return _estimated_json(result)
+    return result
+
+
+def _retry_after_headers(result: dict) -> dict | None:
+    return {"Retry-After": str(result["retry_after"])} if result.get("retry_after") else None
+
+
+def _estimated_json(result: dict) -> JSONResponse:
+    return JSONResponse(result, headers={"X-LMArenaBridge-Usage": "estimated"})
+
+
+async def _complete_chat(request, api_key: dict, *, stateless: bool = False):
     debug_print("\n" + "=" * 80)
     debug_print("🔵 NEW API REQUEST RECEIVED")
     debug_print("=" * 80)
@@ -3560,6 +3618,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # Parse request body with error handling
         try:
             body = await request.json()
+        except HTTPException:
+            raise
         except json.JSONDecodeError as e:
             debug_print(f"❌ Invalid JSON in request body: {e}")
             raise HTTPException(
@@ -3571,6 +3631,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 status_code=400, detail=f"Failed to read request body: {str(e)}"
             ) from e
 
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Request body must be an object.")
         debug_print(f"📥 Request body keys: {list(body.keys())}")
 
         # Validate required fields
@@ -3580,9 +3642,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
         debug_print(f"🌊 Stream mode: {stream}")
         debug_print(f"🤖 Requested model: {model_public_name}")
-        debug_print(f"💬 Number of messages: {len(messages)}")
-
-        if not model_public_name:
+        if not isinstance(model_public_name, str) or not model_public_name.strip():
             debug_print("❌ Missing 'model' in request")
             raise HTTPException(status_code=400, detail="Missing 'model' in request body.")
 
@@ -3590,13 +3650,33 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print("❌ Missing 'messages' in request")
             raise HTTPException(status_code=400, detail="Missing 'messages' in request body.")
 
-        if not isinstance(messages, list):
+        if not isinstance(messages, list) or any(
+            not isinstance(message, dict) for message in messages
+        ):
             debug_print("❌ 'messages' must be an array")
             raise HTTPException(status_code=400, detail="'messages' must be an array.")
 
-        if len(messages) == 0:
-            debug_print("❌ 'messages' array is empty")
-            raise HTTPException(status_code=400, detail="'messages' array cannot be empty.")
+        if not isinstance(stream, bool):
+            raise HTTPException(400, "stream must be a boolean.")
+        if body.get("n", 1) != 1:
+            raise HTTPException(400, "Only one completion per request is supported.")
+        if body.get("logprobs") or body.get("top_logprobs"):
+            raise HTTPException(400, "Token log probabilities are unavailable.")
+        response_format = body.get("response_format") or {"type": "text"}
+        if not isinstance(response_format, dict) or response_format.get("type") != "text":
+            raise HTTPException(400, "Only text response_format is supported.")
+        if body.get("stop"):
+            raise HTTPException(400, "Custom stop sequences are unavailable.")
+        if any(
+            m.get("role") not in ("system", "developer", "user", "assistant", "tool")
+            for m in messages
+        ):
+            raise HTTPException(400, "Unsupported message role.")
+        stream_options = body.get("stream_options") or {}
+        if not isinstance(stream_options, dict):
+            raise HTTPException(400, "stream_options must be an object.")
+        include_usage = stream_options.get("include_usage") is True
+        debug_print(f"💬 Number of messages: {len(messages)}")
 
         # Find model ID from public name
         try:
@@ -3709,26 +3789,30 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # one evaluation session. Must happen before process_message_content so
         # attachment processing uses the same capabilities as the payload.
         conversation_id = _derive_conversation_id(api_key["key"], model_public_name, messages)
-        # Fingerprint of the raw last user message, stored on the session user
-        # entries at save time; lets retry detection survive prompt truncation.
-        raw_last_user_fingerprint = _raw_last_user_fingerprint(messages)
-        per_key_sessions = chat_sessions.setdefault(api_key["key"], {})
+        non_system_messages = [m for m in messages if m["role"] not in ("system", "developer")]
+        request_fingerprint = _fingerprint([messages, body.get("tools"), body.get("tool_choice")])
+        per_key_sessions = {} if stateless else chat_sessions.setdefault(api_key["key"], {})
         # Touch the conversation in use so FIFO eviction never drops it, then enforce bounds.
         if conversation_id in per_key_sessions:
             per_key_sessions[conversation_id] = per_key_sessions.pop(conversation_id)
         _prune_chat_sessions(per_key_sessions)
         session = per_key_sessions.get(conversation_id)
-        # Prefix-consistency guard: if a different thread collided into this
-        # conversation_id, its stored history will not match the incoming
-        # history. Drop the session so we create a fresh Arena conversation
-        # (full history is then sent in the prompt) instead of posting into
-        # the wrong Arena session. The stale entry is overwritten at save.
-        if session and not _stored_session_is_prefix_consistent(session, messages):
-            debug_print(
-                f"⚠️  Session {conversation_id} history is not prefix-consistent with "
-                "incoming messages (possible conversation-id collision); treating as new session"
-            )
+        if session and not _matches_turn(session, non_system_messages, request_fingerprint):
             session = None
+        account_cfg = get_config()
+        if account_cfg.get("arena_accounts"):
+            await refresh_configured_arena_accounts()
+            account_cfg = get_config()
+        bound_account_email = str(session.get("arena_account_email") or "") if session else ""
+        if bound_account_email:
+            account = get_arena_account(account_cfg, email=bound_account_email)
+            if not account or not is_probably_valid_arena_auth_token(account.get("auth_token", "")):
+                # The upstream conversation belongs to the old account. Replay the history
+                # into a new evaluation if that account no longer has a usable session.
+                if per_key_sessions.get(conversation_id) is session:
+                    per_key_sessions.pop(conversation_id, None)
+                session = None
+                bound_account_email = ""
         if session and session.get("model") == model_public_name and session.get("model_id"):
             _saved_caps = session.get("model_capabilities") or {}
             if num_images and not (_saved_caps.get("inputCapabilities") or {}).get("image"):
@@ -3772,6 +3856,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # Resolve tool calling mode & validate if tools are supplied
         tools = body.get("tools")
         tool_choice = body.get("tool_choice")
+        if tools is not None and not isinstance(tools, list):
+            raise HTTPException(400, "tools must be an array.")
+        if isinstance(tool_choice, dict):
+            named_function = tool_choice.get("function")
+            if not isinstance(named_function, dict) or not named_function.get("name"):
+                raise HTTPException(400, "tool_choice must name a function.")
+        elif tool_choice not in (None, "auto", "none", "required"):
+            raise HTTPException(400, "Unsupported tool_choice.")
         tool_mode = get_tool_calling_mode(get_config())
         if tools and tool_mode == "error":
             raise HTTPException(
@@ -3779,22 +3871,24 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 detail="Tool calling is disabled (tool_calling_mode='error'). Set tool_calling_mode to 'json' or 'xml' to enable.",
             )
         tool_names = extract_tool_names(tools)
+        tools_active = bool(tool_names) and tool_mode in ("json", "xml") and tool_choice != "none"
+        require_tool = isinstance(tool_choice, dict) or tool_choice == "required"
+        if require_tool and not tools_active:
+            raise HTTPException(
+                400, "A required tool call needs at least one enabled function tool."
+            )
         if isinstance(tool_choice, dict):
-            selected = (tool_choice.get("function") or {}).get("name") or tool_choice.get("name")
-            tool_names.intersection_update({selected})
-        tools_active = bool(tools) and tool_mode in ("json", "xml") and tool_choice != "none"
+            forced = tool_choice["function"]["name"]
+            if not isinstance(forced, str) or forced not in tool_names:
+                raise HTTPException(400, "The requested function is not in tools.")
+            tool_names = {forced}
+        parallel_tools = body.get("parallel_tool_calls", True) is not False
+        debug_print(f"🛠️ Client tools: {len(tool_names)} (mode={tool_mode}, active={tools_active})")
 
         # Compute follow-up state BEFORE processing content: on a follow-up
         # Arena already holds earlier-turn files, so earlier attachments are
         # only collected for new sessions (below).
-        non_system_messages = [m for m in messages if m.get("role") != "system"]
-        stored_count = len(session.get("messages", [])) if isinstance(session, dict) else 0
-        # Only treat as an Arena follow-up when Arena already holds the prior turns.
-        is_followup_session = (
-            bool(session)
-            and len(non_system_messages) > 1
-            and stored_count >= len(non_system_messages) - 1
-        )
+        is_followup_session = bool(session) and len(non_system_messages) > 1
 
         # Process last message content (may include images)
         try:
@@ -3896,9 +3990,6 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print(f"❌ {error_msg}")
             raise HTTPException(status_code=400, detail=error_msg)
 
-        # Use API key + conversation tracking
-        api_key_str = api_key["key"]
-
         # --- NEW: Get reCAPTCHA v3 Token for Payload ---
         # For strict models, we defer token minting to the in-browser fetch transport to avoid extra
         # automation-driven token requests (which can lower scores and increase flakiness).
@@ -3920,7 +4011,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     debug_print("🔐 Strict model: using cached reCAPTCHA v3 token in payload.")
                 else:
                     debug_print(
-                        "🔐 Strict model: reCAPTCHA token will be minted in the Chrome fetch session."
+                        "🔐 Strict model: reCAPTCHA token will be minted in the Playwright fetch session."
                     )
         else:
             # reCAPTCHA v3 tokens are single-use and session-bound: for streams the
@@ -3940,11 +4031,6 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 )
         # -----------------------------------------------
 
-        # Generate conversation ID from context (API key + model + FULL system
-        # prompt + FULL first user message). Must match the early derivation
-        # above, which looks the session up before attachment processing.
-        conversation_id = _derive_conversation_id(api_key_str, model_public_name, messages)
-
         debug_print(f"💭 Auto-generated Conversation ID: {conversation_id}")
 
         # Headers are prepared after selecting an auth token (or when falling back to browser-only transports).
@@ -3953,64 +4039,18 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         retry_assistant = None
         retry_message_id = None
 
-        if session and len(session.get("messages", [])) >= 2:
-            stored_messages = session["messages"]
-            # Check if last stored message is from user with same content.
-            # Prompt equality alone misses retries after prompt-fit truncation
-            # (stored truncated prompt != client-resent full prompt), so also
-            # compare the fingerprint of the raw last user message. Old
-            # sessions without the field simply skip the fingerprint check.
-            _last_stored = stored_messages[-1] if isinstance(stored_messages[-1], dict) else {}
-            # Fingerprint alone is not enough: identical raw user text with a
-            # changed built prompt (e.g. tool mode toggled between attempts)
-            # is a new request, not a retry. Require the built-prompt head to
-            # match too (truncation preserves the head, mode changes don't).
-            _fp_match_last = (
-                bool(raw_last_user_fingerprint)
-                and _last_stored.get("role") == "user"
-                and _last_stored.get("raw_last_user_fingerprint") == raw_last_user_fingerprint
-                and str(_last_stored.get("content", ""))[:200] == prompt[:200]
-            )
-            if (
-                stored_messages[-1]["role"] == "user" and stored_messages[-1]["content"] == prompt
-            ) or _fp_match_last:
-                # This is a retry - client sent same message again without assistant response
-                user_msg_id = _last_stored["id"]
-                retry_message_id = stored_messages[-1]["id"]
-                # Get the assistant message ID that needs to be regenerated
-                if len(stored_messages) >= 2 and stored_messages[-2]["role"] == "assistant":
-                    # There was a previous assistant response - we'll retry that one
-                    retry_message_id = stored_messages[-2]["id"]
-                    debug_print(
-                        f"🔁 RETRY DETECTED - Regenerating assistant message {retry_message_id}"
-                    )
-            elif (
-                _last_stored.get("role") == "assistant"
-                and len(stored_messages) >= 2
-                and isinstance(stored_messages[-2], dict)
-                and stored_messages[-2].get("role") == "user"
-                and bool(raw_last_user_fingerprint)
-                and stored_messages[-2].get("raw_last_user_fingerprint")
-                == raw_last_user_fingerprint
-                and str(stored_messages[-2].get("content", ""))[:200] == prompt[:200]
-                and len(non_system_messages) <= len(stored_messages)
-            ):
-                # Client resent the same final user turn (e.g. never saw the
-                # reply) and stored history ends with its assistant reply. The
-                # stored user prompt may have been truncated, so the raw-text
-                # fingerprint -- not prompt equality -- identifies the retry.
-                # The length guard prevents a genuinely new identical turn
-                # (which would make incoming longer than stored) matching.
-                user_msg_id = stored_messages[-2]["id"]
-                retry_assistant = _last_stored
-                retry_message_id = _last_stored.get("id")
-                debug_print(
-                    f"🔁 RETRY DETECTED (fingerprint) - Regenerating assistant message {retry_message_id}"
-                )
+        if session and session.get("request_fingerprint") == request_fingerprint:
+            history = session["messages"]
+            if len(history) >= 2 and history[-2]["content"] == prompt:
+                user_msg_id = history[-2]["id"]
+                retry_assistant = history[-1]
+                retry_message_id = retry_assistant["id"]
+            else:
+                session = None
 
         if retry_message_id:
-            model_msg_id = retry_message_id
             debug_print("🔁 Using RETRY endpoint")
+            model_msg_id = retry_message_id
             # Use LMArena's retry endpoint
             # Format: PUT /nextjs-api/stream/retry-evaluation-session-message/{sessionId}/messages/{messageId}
             payload = {}
@@ -4024,7 +4064,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             # posting the full-history prompt into the existing Arena session
             # would duplicate the whole history inside Arena. Force a fresh
             # Arena session for the full prompt instead.
-            if not is_followup_session and len(non_system_messages) > 1:
+            if session and not is_followup_session and len(non_system_messages) > 1:
                 session = None
             if not session:
                 debug_print("🆕 Creating NEW conversation session")
@@ -4059,66 +4099,83 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print(f"📤 Target URL: {url}")
             http_method = "POST"
 
-        def _save_turn(response_text, reasoning_text, citations):
-            assistant_message = {
-                "id": model_msg_id,
-                "role": "assistant",
-                "content": _redact_inline_data_uris_for_history(response_text.strip()),
-            }
-            if reasoning_text:
-                assistant_message["reasoning_content"] = reasoning_text.strip()
-            if citations:
-                unique_citations = []
-                seen_urls = set()
-                for citation in citations:
-                    citation_url = citation.get("url")
-                    if citation_url and citation_url not in seen_urls:
-                        seen_urls.add(citation_url)
-                        unique_citations.append(citation)
-                assistant_message["citations"] = unique_citations
+        # Initialize failed tokens tracking for this request
+        failed_tokens = set()
+        force_browser_transports_in_stream = False
 
-            if retry_message_id:
-                if retry_assistant is not None:
-                    retry_assistant.clear()
-                    retry_assistant.update(assistant_message)
-                else:
-                    session["messages"].append(assistant_message)
+        def _request_auth_token(exclude_tokens=None, *, allow_ephemeral_fallback=True):
+            if bound_account_email:
+                account = get_arena_account(get_config(), email=bound_account_email)
+                token = account.get("auth_token", "") if account else ""
+                if (
+                    token
+                    and token not in (exclude_tokens or set())
+                    and is_probably_valid_arena_auth_token(token)
+                ):
+                    return token
+                raise HTTPException(
+                    status_code=503, detail="Conversation's Arena account has no usable session"
+                )
+            return _get_next_healthy_auth_token(
+                exclude_tokens=exclude_tokens, allow_ephemeral_fallback=allow_ephemeral_fallback
+            )
+
+        def _selected_account_email():
+            cfg = get_config()
+            account = (
+                get_arena_account(cfg, token=current_token) if cfg.get("arena_accounts") else None
+            )
+            return account["email"] if account else ""
+
+        def _save_turn(assistant_message: dict) -> None:
+            if stateless:
                 return
-
-            user_message = {
-                "id": user_msg_id,
-                "role": "user",
-                "content": prompt,
-                "raw_last_user_fingerprint": raw_last_user_fingerprint,
-            }
             if not session:
                 per_key_sessions[conversation_id] = {
                     "conversation_id": session_id,
                     "model": model_public_name,
                     "model_id": model_id,
                     "model_capabilities": model_capabilities,
-                    "messages": [user_message, assistant_message],
-                    "last_used": time.time(),
+                    "arena_account_email": bound_account_email or _selected_account_email(),
+                    "messages": [],
                 }
-                debug_print(f"💾 Saved new session for conversation {conversation_id}")
+            elif per_key_sessions.get(conversation_id) is not session:
+                return
+            history = per_key_sessions[conversation_id]["messages"]
+            if http_method == "PUT":
+                if retry_assistant is not None and (
+                    not history or history[-1] is not retry_assistant
+                ):
+                    return
+                if history[-1]["role"] == "assistant":
+                    history[-1] = assistant_message
+                else:
+                    history.append(assistant_message)
             else:
-                session["messages"].extend([user_message, assistant_message])
-                _touch_chat_session(session)
-                debug_print(f"💾 Updated existing session for conversation {conversation_id}")
+                history.append(
+                    {
+                        "id": user_msg_id,
+                        "role": "user",
+                        "content": prompt,
+                    }
+                )
+                history.append(assistant_message)
+            per_key_sessions[conversation_id]["request_fingerprint"] = request_fingerprint
+            per_key_sessions[conversation_id]["turn_fingerprint"] = _fingerprint(
+                non_system_messages
+            )
+            _touch_chat_session(per_key_sessions[conversation_id])
             _prune_chat_sessions(per_key_sessions)
-
-        debug_print("\n🚀 Making API request to LMArena...")
-        debug_print("⏱️  Timeout set to: 120 seconds")
-
-        # Initialize failed tokens tracking for this request
-        failed_tokens = set()
-        force_browser_transports_in_stream = False
 
         # Get initial auth token using round-robin (excluding any failed ones)
         current_token = ""
         try:
-            current_token = _get_next_healthy_auth_token(exclude_tokens=failed_tokens)
+            current_token = _request_auth_token(exclude_tokens=failed_tokens)
         except HTTPException:
+            if bound_account_email:
+                if per_key_sessions.get(conversation_id) is session:
+                    per_key_sessions.pop(conversation_id, None)
+                raise
             debug_print("⚠️ No auth token configured; enabling browser/proxy transports.")
             current_token = ""
             force_browser_transports_in_stream = True
@@ -4127,6 +4184,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # available, switch to the first plausible token without mutating user config.
         if (
             strict_chrome_fetch_model
+            and not bound_account_email
             and current_token
             and not is_probably_valid_arena_auth_token(current_token)
         ):
@@ -4160,7 +4218,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
         # If we still don't have a usable token (e.g. only expired base64 sessions remain), try to refresh one
         # in-memory only (do not rewrite the user's config.json auth tokens).
-        if (not current_token) or (not is_probably_valid_arena_auth_token(current_token)):
+        if not bound_account_email and (
+            not current_token or not is_probably_valid_arena_auth_token(current_token)
+        ):
             try:
                 refreshed = await maybe_refresh_expired_auth_tokens(exclude_tokens=failed_tokens)
             except Exception:
@@ -4219,12 +4279,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             def _adopt(token: str, message: str) -> bool:
                 nonlocal current_token, headers
                 current_token = token
+                bind_recaptcha_session_token(current_token)
                 headers = get_request_headers_with_token(current_token, recaptcha_token)
                 if clear_recaptcha and isinstance(payload, dict):
                     payload["recaptchaV3Token"] = ""
                 debug_print(message)
                 return True
 
+            if bound_account_email:
+                await try_refresh_arena_auth_token(current_token, same_account_only=True)
+                try:
+                    refreshed = _request_auth_token(exclude_tokens=failed_tokens)
+                except HTTPException:
+                    if per_key_sessions.get(conversation_id) is session:
+                        per_key_sessions.pop(conversation_id, None)
+                    return False
+                return _adopt(refreshed, "Renewed the conversation owner's session.")
             refreshed = await try_refresh_arena_auth_token(current_token)
             if refreshed and refreshed not in failed_tokens:
                 return _adopt(
@@ -4240,7 +4310,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     timeout_seconds=45,
                 )
             try:
-                next_token = _get_next_healthy_auth_token(exclude_tokens=failed_tokens)
+                next_token = _request_auth_token(exclude_tokens=failed_tokens)
             except HTTPException as e:
                 next_token = ""
                 debug_print(f"⚠️ No alternative token to rotate to: {e.detail}")
@@ -4290,9 +4360,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                         if attempt < max_retries - 1:
                             try:
-                                current_token = _get_next_healthy_auth_token(
-                                    exclude_tokens=failed_tokens
-                                )
+                                current_token = _request_auth_token(exclude_tokens=failed_tokens)
+                                bind_recaptcha_session_token(current_token)
                                 headers = get_request_headers_with_token(
                                     current_token, recaptcha_token
                                 )
@@ -4378,9 +4447,29 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         yield ": keep-alive\n\n"
 
                 chunk_id = f"chatcmpl-{uuid.uuid4()}"
+                created = int(time.time())
+                sent_role = False
 
-                def _sse_chunk(delta: dict, finish_reason=None) -> str:
-                    return f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': model_public_name, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish_reason}]})}\n\n"
+                def _sse_chunk(delta: dict, finish_reason=None, *, usage=None) -> str:
+                    chunk = {
+                        "id": chunk_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_public_name,
+                        "choices": []
+                        if usage is not None
+                        else [
+                            {
+                                "index": 0,
+                                "delta": delta,
+                                "finish_reason": finish_reason,
+                                "logprobs": None,
+                            }
+                        ],
+                    }
+                    if include_usage:
+                        chunk["usage"] = usage
+                    return sse(chunk)
 
                 def _sse_error(message: str, error_type: str, code=None) -> str:
                     err = {"message": message, "type": error_type}
@@ -4394,12 +4483,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     debug_print(f"⏱️  {label} - Upstream rate limited. Waiting {sleep_seconds}s...")
                     old_token = current_token
                     token_rotated = False
-                    if current_token or label.startswith("Userscript"):
+                    if not bound_account_email and (
+                        current_token or label.startswith("Userscript")
+                    ):
                         try:
                             rotation_exclude = set(failed_tokens)
                             if current_token:
                                 rotation_exclude.add(current_token)
-                            current_token = _get_next_healthy_auth_token(
+                            current_token = _request_auth_token(
                                 exclude_tokens=rotation_exclude, allow_ephemeral_fallback=False
                             )
                             headers = get_request_headers_with_token(current_token, recaptcha_token)
@@ -4480,9 +4571,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     or (model_public_name in STRICT_BROWSER_FETCH_MODELS)
                     or (proxy_active_at_start and not has_valid_auth_token)
                 )
-                # The real Chrome transport is the most trustworthy browser
-                # environment for this account, so prefer it when Chrome exists.
-                prefer_chrome_transport = bool(find_chrome_executable())
+                use_firefox = get_playwright_browser_name(get_config()) == "firefox"
+                prefer_chrome_transport = use_firefox or bool(find_chrome_executable())
                 if use_browser_transports and (model_public_name in STRICT_BROWSER_FETCH_MODELS):
                     debug_print(
                         f"🔐 Strict model detected ({model_public_name}), enabling browser fetch transport."
@@ -4602,8 +4692,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     response_text = ""
                     reasoning_text = ""
                     citations = []
+                    visible_output = False
                     unhandled_preview: list[str] = []
-                    finish_reason = None
                     # Pin this attempt's arena session: any mint below (guard, 403
                     # recovery, 429 backoff) must use the session that sends.
                     bind_recaptcha_session_token(current_token)
@@ -4749,14 +4839,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     max_recaptcha_attempts: int,
                                 ) -> BrowserFetchStreamResponse | None:
                                     is_chrome = kind == "chrome"
-                                    label = "Chrome" if is_chrome else "Camoufox"
+                                    label = (
+                                        ("Firefox" if use_firefox else "Chrome")
+                                        if is_chrome
+                                        else "Camoufox"
+                                    )
                                     debug_print(
                                         f"{'🌐' if is_chrome else '🦊'} Using {label} fetch transport for streaming..."
                                     )
                                     try:
                                         auth_for_browser = str(auth_token or "").strip()
                                         cand = str(EPHEMERAL_ARENA_AUTH_TOKEN or "").strip()
-                                        if cand:
+                                        if (
+                                            cand
+                                            and not bound_account_email
+                                            and not _selected_account_email()
+                                        ):
                                             try:
                                                 if (
                                                     is_probably_valid_arena_auth_token(cand)
@@ -4852,6 +4950,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 try:
                                     if (
                                         proxy_auth_token
+                                        and not _selected_account_email()
                                         and not str(proxy_auth_token).startswith("base64-")
                                         and is_arena_auth_token_expired(
                                             proxy_auth_token, skew_seconds=0
@@ -5356,7 +5455,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 and transport_used == "chrome"
                                             ):
                                                 debug_print(
-                                                    "Switching to Camoufox-first after repeated Chrome reCAPTCHA failures."
+                                                    "Switching to Camoufox-first after repeated Playwright reCAPTCHA failures."
                                                 )
                                                 use_browser_transports = True
                                                 prefer_chrome_transport = False
@@ -5367,7 +5466,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 and transport_used != "chrome"
                                             ):
                                                 debug_print(
-                                                    "🌐 Switching to Chrome fetch transport after repeated reCAPTCHA failures."
+                                                    "🌐 Switching to Playwright fetch transport after repeated reCAPTCHA failures."
                                                 )
                                                 use_browser_transports = True
                                                 prefer_chrome_transport = True
@@ -5434,7 +5533,32 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     tools_active=tools_active,
                                     tool_mode=tool_mode,
                                     tool_names=tool_names,
+                                    parallel_tools=parallel_tools,
+                                    require_tool=require_tool,
                                 )
+
+                                def render_delta(event):
+                                    nonlocal visible_output, sent_role
+                                    if event.kind == StreamEvent.CONTENT:
+                                        delta = {"content": event.value}
+                                    elif event.kind == StreamEvent.REASONING:
+                                        delta = {"reasoning_content": event.value}
+                                    elif event.kind == StreamEvent.TOOL_CALLS:
+                                        delta = {
+                                            "tool_calls": [
+                                                {"index": i, **tc}
+                                                for i, tc in enumerate(event.value)
+                                            ]
+                                        }
+                                    else:
+                                        return
+                                    if delta.get("content", "").strip() or delta.get("tool_calls"):
+                                        visible_output = True
+                                    if not sent_role:
+                                        sent_role = True
+                                        yield _sse_chunk({"role": "assistant", "content": ""})
+                                    yield _sse_chunk(delta)
+
                                 _first_token_timeout = _stream_watchdog_timeout(
                                     "LM_STREAM_FIRST_TOKEN_TIMEOUT",
                                     _DEFAULT_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS,
@@ -5459,21 +5583,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             continue
 
                                         for event in collector.feed(maybe_line):
-                                            if event.kind == StreamEvent.CONTENT:
-                                                yield _sse_chunk({"content": event.value})
-                                            elif event.kind == StreamEvent.REASONING:
-                                                yield _sse_chunk({"reasoning_content": event.value})
-                                            elif event.kind == StreamEvent.TOOL_CALLS:
-                                                yield _sse_chunk(
-                                                    {
-                                                        "tool_calls": [
-                                                            {"index": i, **tc}
-                                                            for i, tc in enumerate(event.value)
-                                                        ]
-                                                    }
-                                                )
-                                            elif event.kind == StreamEvent.FINISH:
-                                                yield _sse_chunk({}, finish_reason=event.value)
+                                            for chunk in render_delta(event):
+                                                yield chunk
                                 except _StreamWatchdogTimeout as _wt:
                                     debug_print(
                                         f"⏱️ stream watchdog timeout (attempt {attempt}, "
@@ -5487,39 +5598,44 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     # Nothing emitted yet: fall through to the
                                     # existing no-content-deltas retry below.
 
-                                # EOF without an ad: finish line: flush buffered
-                                # content/tool calls instead of silently dropping them.
-                                if collector.finish_reason is None and (
-                                    collector.text.strip() or collector.reasoning
-                                ):
-                                    for event in collector.finalize():
-                                        if event.kind == StreamEvent.CONTENT:
-                                            yield _sse_chunk({"content": event.value})
-                                        elif event.kind == StreamEvent.TOOL_CALLS:
-                                            yield _sse_chunk(
-                                                {
-                                                    "tool_calls": [
-                                                        {"index": i, **tc}
-                                                        for i, tc in enumerate(event.value)
-                                                    ]
-                                                }
-                                            )
-                                        elif event.kind == StreamEvent.FINISH:
-                                            yield _sse_chunk({}, finish_reason=event.value)
+                                else:
+                                    if not collector.errors:
+                                        for event in collector.finish():
+                                            for chunk in render_delta(event):
+                                                yield chunk
 
                                 response_text = collector.text
                                 reasoning_text = collector.reasoning
                                 citations = collector.citations
                                 unhandled_preview = collector.unhandled_preview
-                                if collector.finish_reason is not None:
-                                    finish_reason = collector.finish_reason
+                                if collector.errors and sent_role:
+                                    yield _sse_error(
+                                        "Upstream stream failed after sending data.",
+                                        "upstream_error",
+                                        502,
+                                    )
+                                    return
+                                if (
+                                    require_tool
+                                    and not visible_output
+                                    and collector.finish_reason is not None
+                                ):
+                                    yield _sse_error(
+                                        "The model did not return a valid requested tool call.",
+                                        "upstream_error",
+                                        502,
+                                    )
+                                    return
 
                             # If we got no usable deltas, treat it as an upstream failure and retry.
-                            if (
-                                (not response_text.strip())
-                                and (not reasoning_text.strip())
-                                and (not citations)
-                            ):
+                            if not visible_output and not citations:
+                                if sent_role:
+                                    yield _sse_error(
+                                        "Upstream returned no answer or tool call.",
+                                        "upstream_error",
+                                        502,
+                                    )
+                                    return
                                 upstream_hint: str | None = None
                                 proxy_status: int | None = None
                                 proxy_headers: dict | None = None
@@ -5533,9 +5649,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                             if proxy_job.get("error"):
                                                 upstream_hint = str(proxy_job.get("error") or "")
                                             status = proxy_job.get("status_code")
-                                            headers = proxy_job.get("headers")
-                                            if isinstance(headers, dict):
-                                                proxy_headers = headers
+                                            job_headers = proxy_job.get("headers")
+                                            if isinstance(job_headers, dict):
+                                                proxy_headers = job_headers
                                             if isinstance(status, int) and int(status) >= 400:
                                                 proxy_status = int(status)
                                                 upstream_hint = (
@@ -5694,24 +5810,36 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         yield ka
                                 continue
 
-                            if (
-                                not str(response_text or "").strip()
-                                and not str(reasoning_text or "").strip()
-                                and not citations
-                                and str(finish_reason or "") != "tool_calls"
-                            ):
-                                debug_print(
-                                    "❌ Upstream completed with an empty response; not masking it as success."
-                                )
-                                yield _sse_error(
-                                    "Upstream returned an empty completion (no content, no tool calls).",
-                                    "upstream_error",
-                                    HTTPStatus.BAD_GATEWAY,
-                                )
-                                return
+                            # Update session - Store message history with IDs (including reasoning and citations if present)
+                            assistant_message = {
+                                "id": model_msg_id,
+                                "role": "assistant",
+                                "content": _redact_inline_data_uris_for_history(
+                                    response_text.strip()
+                                ),
+                            }
+                            if reasoning_text:
+                                assistant_message["reasoning_content"] = reasoning_text.strip()
+                            if citations:
+                                # Deduplicate citations by URL
+                                unique_citations = []
+                                seen_urls = set()
+                                for citation in citations:
+                                    citation_url = citation.get("url")
+                                    if citation_url and citation_url not in seen_urls:
+                                        seen_urls.add(citation_url)
+                                        unique_citations.append(citation)
+                                assistant_message["citations"] = unique_citations
 
-                            _save_turn(response_text, reasoning_text, citations)
+                            _save_turn(assistant_message)
                             _clear_token_auth_cooldown(current_token)
+                            if not sent_role:
+                                yield _sse_chunk({"role": "assistant", "content": ""})
+                            yield _sse_chunk({}, finish_reason=collector.finish_reason or "stop")
+                            if include_usage:
+                                yield _sse_chunk(
+                                    {}, usage=usage_estimate(prompt, response_text, reasoning_text)
+                                )
                             yield "data: [DONE]\n\n"
                             debug_print(f"✅ Stream completed - {len(response_text)} chars sent")
                             return  # Success, exit retry loop
@@ -5844,7 +5972,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         yield _sse_error(str(e), "internal_error")
                         return
 
-            return StreamingResponse(generate_stream(), media_type="text/event-stream")
+            response = stream_response(generate_stream())
+            response.bridge_input_tokens = usage_estimate(prompt, "")["prompt_tokens"]
+            return response
 
         # Handle non-streaming mode with retry
         direct_recaptcha_failed = False
@@ -5873,7 +6003,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             if response is None:
                 if strict_chrome_fetch_model or force_browser_transports_in_stream:
                     debug_print(
-                        f"🌐 Using Chrome fetch transport for non-streaming strict model ({model_public_name})..."
+                        f"🌐 Using Playwright fetch transport for non-streaming strict model ({model_public_name})..."
                     )
                     # Chrome fetch transport has its own internal reCAPTCHA retries,
                     # but we add an outer loop here to handle token rotation (401) and rate limits (429).
@@ -5889,7 +6019,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                         if response is None:
                             debug_print(
-                                f"⚠️ Chrome fetch transport failed (attempt {chrome_attempt + 1}). Trying Camoufox..."
+                                f"⚠️ Playwright fetch transport failed (attempt {chrome_attempt + 1}). Trying Camoufox..."
                             )
                             response = await fetch_lmarena_stream_via_camoufox(
                                 http_method=http_method,
@@ -5914,7 +6044,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 break
                         elif response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
                             debug_print(
-                                f"⏱️  Rate limit in Chrome fetch (attempt {chrome_attempt + 1})"
+                                f"⏱️  Rate limit in Playwright fetch (attempt {chrome_attempt + 1})"
                             )
                             if chrome_attempt < max_chrome_retries - 1:
                                 sleep_seconds = get_rate_limit_sleep_seconds(
@@ -5935,7 +6065,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             in str(getattr(http_err.response, "text", "") or "").lower()
                         ):
                             debug_print(
-                                "🌐 Direct HTTP hit reCAPTCHA 403; falling back to Chrome fetch..."
+                                "🌐 Direct HTTP hit reCAPTCHA 403; falling back to Playwright fetch..."
                             )
                             direct_recaptcha_failed = True
 
@@ -6023,7 +6153,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print(f"  - Citations found: {len(citations)}")
             debug_print(f"  - Finish reason: {finish_reason}")
 
-            if not response_text:
+            if not response_text.strip():
                 debug_print("\n⚠️  WARNING: Empty response text!")
                 if error_message:
                     error_detail = f"LMArena API error: {error_message}"
@@ -6031,20 +6161,46 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 else:
                     error_detail = "LMArena API returned an empty completion (no content, no tool calls). This could be due to: invalid auth token, expired cf_clearance, model unavailable, or API rate limiting."
                     debug_print(f"❌ {error_detail}")
-                # A dict with an "error" key would be serialized as HTTP 200, which
-                # clients (and users) read as an empty success. Surface it properly.
                 raise HTTPException(
                     status_code=HTTPStatus.BAD_GATEWAY,
                     detail=error_detail,
                 )
-
-            # Build message object with reasoning, tool_calls, and citations if present
+            # Parse the visible answer and tool calls before saving conversation state.
             parsed_tool_calls: list[dict] = []
             final_text = response_text.strip()
             if tools_active:
                 final_text, parsed_tool_calls = parse_tool_calls_from_text(
                     final_text, mode=tool_mode, allowed_names=tool_names
                 )
+                if require_tool and not parsed_tool_calls:
+                    return {
+                        "error": {
+                            "message": "The model did not return a valid requested tool call.",
+                            "code": "http_502",
+                        }
+                    }
+                if not parallel_tools:
+                    parsed_tool_calls = parsed_tool_calls[:1]
+
+            # Update session - Store message history with IDs (including reasoning and citations if present)
+            assistant_message = {
+                "id": model_msg_id,
+                "role": "assistant",
+                "content": _redact_inline_data_uris_for_history(response_text.strip()),
+            }
+            if reasoning_text:
+                assistant_message["reasoning_content"] = reasoning_text.strip()
+            if citations:
+                # Deduplicate citations by URL
+                unique_citations = []
+                seen_urls = set()
+                for citation in citations:
+                    citation_url = citation.get("url")
+                    if citation_url and citation_url not in seen_urls:
+                        seen_urls.add(citation_url)
+                        unique_citations.append(citation)
+                assistant_message["citations"] = unique_citations
+
             message_obj: dict[str, Any] = {
                 "role": "assistant",
                 "content": final_text if (final_text or not parsed_tool_calls) else None,
@@ -6072,25 +6228,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         title = citation.get("title", "Untitled")
                         url = citation.get("url", "")
                         footnotes += f"{i}. [{title}]({url})\n"
-                    message_obj["content"] = response_text.strip() + footnotes
+                    message_obj["content"] = final_text + footnotes
 
             # Image models already have markdown formatting from parsing
             # No additional conversion needed
 
-            # Calculate token counts (including reasoning tokens)
-            prompt_tokens = len(prompt)
-            completion_tokens = len(response_text)
-            reasoning_tokens = len(reasoning_text)
-            total_tokens = prompt_tokens + completion_tokens + reasoning_tokens
-
-            # Build usage object with reasoning tokens if present
-            usage_obj = {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens,
-            }
-            if reasoning_tokens > 0:
-                usage_obj["reasoning_tokens"] = reasoning_tokens
+            usage_obj = usage_estimate(prompt, response_text, reasoning_text)
 
             # Never mask an empty upstream completion as a successful response.
             if (
@@ -6107,7 +6250,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     detail="Upstream returned an empty completion (no content, no tool calls).",
                 )
 
-            _save_turn(response_text, reasoning_text, citations)
+            _save_turn(assistant_message)
             final_response = {
                 "id": f"chatcmpl-{uuid.uuid4()}",
                 "object": "chat.completion",
@@ -6177,17 +6320,19 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 error_type = "upstream_error"
 
             print("\n❌ HTTP STATUS ERROR")
-            print(f"📛 Error detail: {error_detail}")
+            print(f"📛 HTTP {e.response.status_code} ({error_type})")
             print(f"📤 Request URL: {url}")
             print("=" * 80 + "\n")
 
             # Return OpenAI-compatible error response
+            retry_after = e.response.headers.get("Retry-After")
             return {
                 "error": {
                     "message": error_detail,
                     "type": error_type,
                     "code": f"http_{e.response.status_code}",
-                }
+                },
+                "retry_after": retry_after,
             }
 
         except (httpx.TimeoutException, requests.exceptions.Timeout):
@@ -6232,174 +6377,103 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}") from e
 
 
-# Anthropic API Models
-
-
 class AnthropicMessageRequest(BaseModel):
     model: str
     messages: list[dict[str, Any]]
-    max_tokens: int
     system: Any | None = None
     temperature: float | None = None
-    stream: bool | None = False
     tools: list[dict[str, Any]] | None = None
-    tool_choice: Any | None = None
-    thinking: dict[str, Any] | None = None
-    metadata: dict[str, Any] | None = None
+    tool_choice: dict[str, Any] | None = None
 
 
+class AnthropicCreateRequest(AnthropicMessageRequest):
+    max_tokens: int
+    stream: bool = False
+    stop_sequences: list[str] | None = None
+
+
+class _TranslatedRequest:
+    """Supply translated JSON while delegating disconnect checks to the client request."""
+
+    def __init__(self, request: Request, body: dict):
+        self.request = request
+        self.body = body
+
+    async def json(self):
+        return self.body
+
+    async def is_disconnected(self):
+        return await self.request.is_disconnected()
+
+
+@app.post("/v1/messages")
 @app.post("/api/v1/messages")
 async def anthropic_messages(
-    request: AnthropicMessageRequest,
+    request: AnthropicCreateRequest,
     raw_request: Request,
     api_key: dict = Depends(rate_limit_api_key),
 ):
-    """
-    Anthropic Messages API endpoint.
-    Translates Anthropic-style requests to OpenAI-style and processes through LMArena.
-    """
-    debug_print("\n" + "=" * 80)
-    debug_print("🟣 ANTHROPIC MESSAGES REQUEST RECEIVED")
-    debug_print("=" * 80)
-    debug_print(f"🤖 Model: {request.model}")
-    debug_print(f"💬 Messages: {len(request.messages)}")
-    debug_print(f"🌊 Stream: {request.stream}")
+    if request.max_tokens <= 0:
+        raise HTTPException(400, "max_tokens must be positive.")
+    if request.stop_sequences:
+        raise HTTPException(400, "Custom stop sequences are unavailable.")
+    try:
+        body = anthropic_to_openai_request(request)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    result = await _complete_chat(_TranslatedRequest(raw_request, body), api_key)
+    if isinstance(result, StreamingResponse):
+        return stream_response(anthropic_events(result, request.model, result.bridge_input_tokens))
+    if error := result.get("error"):
+        return error_response(error, anthropic=True, headers=_retry_after_headers(result))
+    return _estimated_json(openai_response_to_anthropic(result, request.model))
 
-    openai_body = anthropic_to_openai_request(request)
-    openai_messages = openai_body["messages"]
-    debug_print("📦 Converted to OpenAI format")
 
-    # Create a mock request object for the chat completions handler
-    class MockRequest:
-        def __init__(self, body):
-            self._body = body
-
-        async def json(self):
-            return self._body
-
-        async def is_disconnected(self):
-            return await raw_request.is_disconnected()
-
-    mock_request = MockRequest(openai_body)
-
-    if request.stream:
-        # Streaming response - convert OpenAI SSE to Anthropic format
-        async def anthropic_stream_generator():
-            message_id = f"msg_{uuid.uuid4()}"
-            accumulated_text = ""
-            emitted_tool_calls: list[dict[str, Any]] = []
-            buffer = ""
-            block_idx = 0
-            text_block_started = False
-
-            yield f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': message_id, 'type': 'message', 'role': 'assistant', 'content': [], 'model': request.model, 'stop_reason': None, 'usage': {'input_tokens': sum(len(str(m.get('content', ''))) for m in openai_messages), 'output_tokens': 0}}})}\n\n"
-
-            try:
-                result = await api_chat_completions(mock_request, api_key)
-
-                if isinstance(result, dict) and result.get("error"):
-                    yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'message': result['error'].get('message', 'Unknown error'), 'type': result['error'].get('type', 'invalid_request_error')}})}\n\n"
-                    return
-
-                if isinstance(result, StreamingResponse):
-                    async for chunk in result.body_iterator:
-                        chunk_str = (
-                            chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
-                        )
-                        buffer += chunk_str
-                        while "\n" in buffer:
-                            line, buffer = buffer.split("\n", 1)
-                            line = line.strip()
-                            if not line.startswith("data: "):
-                                continue
-                            data = line[6:]
-                            if data == "[DONE]":
-                                break
-                            try:
-                                chunk_data = json.loads(data)
-                                delta = chunk_data.get("choices", [{}])[0].get("delta", {})
-                                if "content" in delta and delta["content"]:
-                                    if not text_block_started:
-                                        yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_idx, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
-                                        text_block_started = True
-                                    content = delta["content"]
-                                    accumulated_text += content
-                                    yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_idx, 'delta': {'type': 'text_delta', 'text': content}})}\n\n"
-                                if delta.get("tool_calls"):
-                                    emitted_tool_calls.extend(delta["tool_calls"])
-                            except json.JSONDecodeError:
-                                continue
-                else:
-                    yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'message': 'Unexpected non-streaming response from API', 'type': 'internal_error'}})}\n\n"
-                    return
-
-            except Exception as e:
-                yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'message': str(e), 'type': 'internal_error'}})}\n\n"
-                return
-
-            if text_block_started:
-                yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_idx})}\n\n"
-                block_idx += 1
-
-            for tc in emitted_tool_calls:
-                fn = tc.get("function") or {}
-                raw_args = fn.get("arguments", "{}")
-                yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_idx, 'content_block': {'type': 'tool_use', 'id': tc.get('id', f'toolu_{uuid.uuid4().hex[:24]}'), 'name': fn.get('name', ''), 'input': {}}})}\n\n"
-                yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_idx, 'delta': {'type': 'input_json_delta', 'partial_json': raw_args if isinstance(raw_args, str) else json.dumps(raw_args)}})}\n\n"
-                yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_idx})}\n\n"
-                block_idx += 1
-
-            stop_reason = "tool_use" if emitted_tool_calls else "end_turn"
-            yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason}, 'usage': {'output_tokens': len(accumulated_text)}})}\n\n"
-            yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
-
-        return StreamingResponse(
-            anthropic_stream_generator(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
+@app.post("/v1/messages/count_tokens")
+@app.post("/api/v1/messages/count_tokens")
+async def anthropic_count_tokens(
+    request: AnthropicMessageRequest, api_key: dict = Depends(rate_limit_api_key)
+):
+    if not any(model["id"] == request.model for model in _model_catalog()):
+        raise HTTPException(404, "Model not found.")
+    if not request.messages:
+        raise HTTPException(400, "messages must be a nonempty array.")
+    try:
+        body = anthropic_to_openai_request(request)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    messages = body["messages"]
+    if not messages:
+        raise HTTPException(400, "No supported messages.")
+    try:
+        prompt = build_prompt_from_messages(
+            messages,
+            _coerce_message_content_to_text(messages[-1].get("content")),
+            tools=body.get("tools"),
+            tool_choice=body.get("tool_choice"),
+            tool_mode=get_tool_calling_mode(get_config()),
         )
-    else:
-        # Non-streaming response
-        result = await api_chat_completions(mock_request, api_key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _estimated_json({"input_tokens": usage_estimate(prompt, "")["prompt_tokens"]})
 
-        if isinstance(result, StreamingResponse):
-            # Read streaming response
-            full_text = ""
-            async for chunk in result.body_iterator:
-                chunk_str = chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
-                for line in chunk_str.strip().split("\n"):
-                    if line.startswith("data: "):
-                        data = line[6:]
-                        if data == "[DONE]":
-                            break
-                        try:
-                            chunk_data = json.loads(data)
-                            delta = chunk_data.get("choices", [{}])[0].get("delta", {})
-                            if "content" in delta:
-                                full_text += delta["content"]
-                        except json.JSONDecodeError:
-                            continue
 
-            return {
-                "id": f"msg_{uuid.uuid4()}",
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "text", "text": full_text}],
-                "model": request.model,
-                "stop_reason": "end_turn",
-                "usage": {"input_tokens": 0, "output_tokens": len(full_text.split())},
-            }
-
-        if isinstance(result, dict) and "error" in result:
-            raise HTTPException(
-                status_code=400, detail=result["error"].get("message", "Unknown error")
-            )
-
-        return openai_response_to_anthropic(result, request.model)
+@app.post("/v1/responses")
+@app.post("/api/v1/responses")
+async def openai_responses(request: Request, api_key: dict = Depends(rate_limit_api_key)):
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid JSON request body.") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Request body must be an object.")
+    chat = responses_to_chat(body)
+    result = await _complete_chat(_TranslatedRequest(request, chat), api_key, stateless=True)
+    if isinstance(result, StreamingResponse):
+        return stream_response(responses_events(body, result))
+    if error := result.get("error"):
+        return error_response(error, headers=_retry_after_headers(result))
+    return _estimated_json(chat_to_response(body, result))
 
 
 if __name__ == "__main__":

@@ -25,8 +25,9 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .browser_utils import bounded_camoufox
+from .browser_utils import bounded_camoufox, firefox_page, firefox_window_options
 from .chrome_pool import ChromePoolBusyError
+from .config import get_playwright_browser_name
 
 
 def _m():
@@ -470,7 +471,9 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
     except Exception:
         return None
 
-    if not find_chrome_executable():
+    use_firefox = get_playwright_browser_name(config) == "firefox"
+    browser_label = "Firefox" if use_firefox else "Chrome"
+    if not use_firefox and not find_chrome_executable():
         return None
 
     user_agent = _m().normalize_user_agent_value(config.get("user_agent"))
@@ -480,9 +483,12 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
     # cf cookies, _GRECAPTCHA) instead of minting from a bare profile.
     cookies = await _mint_browser_cookies(config)
     try:
-        # One long-lived hidden Chrome: the tab is reused across mints, so no
-        # new window is ever created (see src/chrome_pool.py).
-        async with _m().chrome_pool.page("mint") as (page, context):
+        browser_page = (
+            firefox_page(config, headless=False, user_agent=user_agent)
+            if use_firefox
+            else _m().chrome_pool.page("mint")
+        )
+        async with browser_page as (page, context):
             # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.
             with contextlib.suppress(Exception):
                 await context.add_init_script(
@@ -570,7 +576,7 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                             return hashlib.sha256(value.encode()).hexdigest()[:12] if value else "-"
 
                         _m().debug_print(
-                            f"🔐 Chrome pool session fp={_fp(actual_token)} "
+                            f"🔐 {browser_label} session fp={_fp(actual_token)} "
                             f"(expected {_fp(expected_token)})"
                         )
                     except Exception:
@@ -582,7 +588,7 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                 page,
                 config,
                 mode_key="chrome_fetch_window_mode",
-                marker="LMArenaBridge Chrome Fetch",
+                marker=f"LMArenaBridge {browser_label} Fetch",
                 headless=False,
             )
             # One retry on the same tab: a reCAPTCHA timeout is usually a slow or
@@ -670,7 +676,7 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                     except Exception:
                         page_closed = True
                     _m().debug_print(
-                        f"⚠️ Chrome reCAPTCHA attempt {attempt + 1}/2 failed: "
+                        f"⚠️ {browser_label} reCAPTCHA attempt {attempt + 1}/2 failed: "
                         f"{type(e).__name__}: {e}"
                     )
                     if attempt > 0:
@@ -678,7 +684,11 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                     if page_closed:
                         # Tab died: recreate it in the same context (no browser restart
                         # unless CDP is really dead - recover_page invalidates then).
-                        page = await _m().chrome_pool.recover_page("mint")
+                        page = (
+                            await context.new_page()
+                            if use_firefox
+                            else await _m().chrome_pool.recover_page("mint")
+                        )
                         continue
                     if is_timeout:
                         with contextlib.suppress(Exception):
@@ -689,7 +699,7 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
     except ChromePoolBusyError:
         raise
     except Exception as e:
-        _m().debug_print(f"⚠️ Chrome reCAPTCHA retrieval failed: {e}")
+        _m().debug_print(f"⚠️ {browser_label} reCAPTCHA retrieval failed: {e}")
         return None
 
 
@@ -820,7 +830,10 @@ async def get_recaptcha_v3_token() -> str | None:
         # This bypasses Firefox's Xray wrapper for cross-origin reCAPTCHA objects.
         async with bounded_camoufox(
             _m().AsyncCamoufox(
-                headless=True, main_world_eval=True, **(await _m().browser_proxy_kwargs(config))
+                headless=True,
+                main_world_eval=True,
+                **(await _m().browser_proxy_kwargs(config)),
+                **firefox_window_options(config),
             )
         ) as browser:
             context = await browser.new_context(

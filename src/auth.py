@@ -1941,17 +1941,25 @@ async def refresh_expiring_auth_tokens(
 
 
 async def try_refresh_arena_auth_token(
-    current_token: str, config: dict | None = None, *, same_account_only: bool = False
+    current_token: str,
+    config: dict | None = None,
+    *,
+    same_account_only: bool = False,
+    allow_relogin: bool = True,
 ) -> str | None:
     """Refresh an `arena-auth-prod-v1` token after 401 (LMArena HTTP -> Supabase -> email HTTP sign-in -> account recovery)."""
     async with ARENA_AUTH_REFRESH_LOCK:
         return await _try_refresh_arena_auth_token(
-            current_token, config, same_account_only=same_account_only
+            current_token, config, same_account_only=same_account_only, allow_relogin=allow_relogin
         )
 
 
 async def _try_refresh_arena_auth_token(
-    current_token: str, config: dict | None = None, *, same_account_only: bool = False
+    current_token: str,
+    config: dict | None = None,
+    *,
+    same_account_only: bool = False,
+    allow_relogin: bool = True,
 ) -> str | None:
     token = str(current_token or "").strip()
     subject, session_email = _session_identity(token) if same_account_only else ("", "")
@@ -1995,6 +2003,8 @@ async def _try_refresh_arena_auth_token(
                 _m().EPHEMERAL_ARENA_AUTH_TOKEN = refreshed
                 return refreshed
 
+    if not allow_relogin:
+        return None
     if not same_account_only:
         return await relogin_arena_account(cfg, old_token=token, reason="401")
     if not auto_relogin_enabled(cfg):

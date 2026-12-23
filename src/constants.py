@@ -117,7 +117,7 @@ STATUS_MESSAGES = {
     307: "Temporary Redirect",
     308: "Permanent Redirect",
     400: "Bad Request - Invalid request syntax",
-    401: "Unauthorized - Invalid or expired token",
+    401: "Unauthorized - Authentication rejected",
     402: "Payment Required",
     403: "Forbidden - Access denied",
     404: "Not Found - Resource doesn't exist",

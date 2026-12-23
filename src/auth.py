@@ -1339,11 +1339,31 @@ async def maybe_refresh_expired_auth_tokens(exclude_tokens: set | None = None) -
     return None
 
 
+def _session_identity(token: str) -> tuple[str, str]:
+    session = _decode_arena_auth_session_token(token) or {}
+    user = session.get("user") if isinstance(session.get("user"), dict) else {}
+    claims = _decode_jwt_payload(session.get("access_token") or "") or {}
+    subject = str(claims.get("sub") or user.get("id") or "").strip()
+    email = str(claims.get("email") or user.get("email") or "").strip().casefold()
+    return subject, email
+
+
 async def try_refresh_arena_auth_token(
-    current_token: str, config: dict | None = None
+    current_token: str, config: dict | None = None, *, same_account_only: bool = False
 ) -> str | None:
     """Refresh an `arena-auth-prod-v1` token after 401 (LMArena HTTP -> Supabase -> email HTTP sign-in -> account recovery)."""
     token = str(current_token or "").strip()
+    subject, session_email = _session_identity(token) if same_account_only else ("", "")
+
+    def accept(candidate: str | None) -> bool:
+        if not candidate or not same_account_only:
+            return bool(candidate)
+        if candidate == token:
+            return False
+        new_subject, new_email = _session_identity(candidate)
+        if subject:
+            return subject == new_subject
+        return bool(session_email) and session_email == new_email
 
     cfg = config if isinstance(config, dict) else {}
     if not cfg:
@@ -1363,23 +1383,25 @@ async def try_refresh_arena_auth_token(
                 refreshed = await refresh_fn()
             except Exception:
                 refreshed = None
-            if refreshed:
+            if accept(refreshed):
                 _m().EPHEMERAL_ARENA_AUTH_TOKEN = refreshed
                 _persist_refreshed_auth_token(cfg, token, refreshed)
                 return refreshed
 
     email, password = get_arena_email_credentials(cfg)
+    if same_account_only and (not session_email or session_email != email.casefold()):
+        return None
     if email and password:
         try:
             refreshed = await _m().sign_in_arena_email_via_http(email, password, cfg)
         except Exception:
             refreshed = None
-        if refreshed:
+        if accept(refreshed):
             _m().EPHEMERAL_ARENA_AUTH_TOKEN = refreshed
             _persist_refreshed_auth_token(cfg, token, refreshed)
             return refreshed
 
-    if not token.startswith("base64-") and not (email and password):
+    if same_account_only or (not token.startswith("base64-") and not (email and password)):
         return None
 
     try:

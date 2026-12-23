@@ -1,6 +1,7 @@
 """config.json writes are serialized and surfaced, and mutators can abort."""
 
 import json
+from unittest.mock import patch
 
 from tests._stream_test_utils import BaseBridgeTest
 
@@ -23,19 +24,11 @@ class TestConfigWriteLock(BaseBridgeTest):
     async def test_config_module_save_reports_failure(self) -> None:
         from src import config as config_module
 
-        self.assertTrue(config_module.save_config({"password": "x", "auth_tokens": []}))
-        # A directory in place of the file cannot be written; save_config must
-        # report False instead of swallowing it.
-        import os
-        import shutil
-        import tempfile
-
-        config_module._current_config_file = os.path.join(tempfile.mkdtemp(), "cfg.json")
-        try:
-            os.mkdir(config_module._current_config_file)
+        with patch.object(config_module, "_current_config_file", str(self._config_path)):
+            self.assertTrue(config_module.save_config({"password": "x", "auth_tokens": []}))
+            self._config_path.unlink()
+            self._config_path.mkdir()
             self.assertFalse(config_module.save_config({"password": "x"}))
-        finally:
-            shutil.rmtree(config_module._current_config_file, ignore_errors=True)
 
     async def test_lock_is_reentrant(self) -> None:
         from src import config as config_module

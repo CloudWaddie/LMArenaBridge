@@ -35,9 +35,7 @@ class TestLastApiKey(BaseBridgeTest):
         )
         async with self._client() as client:
             csrf = await self._login(client)
-            r = await client.post(
-                "/delete-key", data={"key_id": "only-key", "csrf_token": csrf}
-            )
+            r = await client.post("/delete-key", data={"key_id": "only-key", "csrf_token": csrf})
             self.assertIn("notice=key_last_protected", r.headers["location"])
             cfg = self.main.get_config()
             self.assertEqual(len(cfg["api_keys"]), 1)

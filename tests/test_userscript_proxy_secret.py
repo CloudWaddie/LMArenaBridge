@@ -14,9 +14,13 @@ class TestUserscriptProxySecret(BaseBridgeTest):
         self.assertTrue(self.main._ensure_userscript_proxy_secret(cfg))
         self.assertTrue(str(cfg["userscript_proxy_secret"]).strip())
         # Existing secrets are kept as-is.
-        self.assertFalse(self.main._ensure_userscript_proxy_secret({"userscript_proxy_secret": "existing"}))
+        self.assertFalse(
+            self.main._ensure_userscript_proxy_secret({"userscript_proxy_secret": "existing"})
+        )
         # A whitespace-only secret is treated as unset and replaced.
-        self.assertTrue(self.main._ensure_userscript_proxy_secret({"userscript_proxy_secret": "  "}))
+        self.assertTrue(
+            self.main._ensure_userscript_proxy_secret({"userscript_proxy_secret": "  "})
+        )
         self.assertTrue(self.main._ensure_userscript_proxy_secret({}))
 
     async def test_secret_is_checked_in_constant_time(self) -> None:
@@ -31,7 +35,9 @@ class TestUserscriptProxySecret(BaseBridgeTest):
         with self.assertRaises(HTTPException) as wrong:
             transport._userscript_proxy_check_secret(_FakeRequest({"X-LMBridge-Secret": "nope"}))
         self.assertEqual(wrong.exception.status_code, 401)
-        transport._userscript_proxy_check_secret(_FakeRequest({"X-LMBridge-Secret": "s3cret-value"}))
+        transport._userscript_proxy_check_secret(
+            _FakeRequest({"X-LMBridge-Secret": "s3cret-value"})
+        )
         # No configured secret keeps the historical open behaviour (startup
         # always provisions one, so runtime installs are protected).
         self.setup_config({"userscript_proxy_secret": ""})

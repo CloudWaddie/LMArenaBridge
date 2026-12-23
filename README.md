@@ -75,7 +75,7 @@ Every API request must carry one of the configured keys, as either `Authorizatio
 
 On first start the bridge generates a key if you have none and prints it to the console, so there is always something to authenticate with. The key is also listed in `/dashboard`. The dashboard refuses to delete the last configured key, since without one the API would accept anonymous traffic; edit `config.json` directly only if you accept that risk, and the next restart re-provisions a key anyway.
 
-The same first start provisions a `userscript_proxy_secret` in `config.json`. Every call to the userscript-proxy endpoints (`/api/v1/userscript/poll` and `/api/v1/userscript/push`) must carry it in an `X-LMBridge-Secret` header — paste the generated value into your userscript. With no secret configured those endpoints are open, so don't remove it.
+The same first start provisions a `userscript_proxy_secret` in `config.json`. Every call to the userscript-proxy endpoints (`/api/v1/userscript/poll` and `/api/v1/userscript/push`) must carry it in an `X-LMBridge-Secret` header — paste the generated value into your userscript. Without a configured secret those endpoints return `503`.
 
 > [!CAUTION]
 > Change the default dashboard `password` (`admin`) in `config.json` before exposing the bridge beyond `localhost`. `config.json` stores live credentials and is gitignored — **never commit it**. It is written with `0600` permissions, and the server logs a warning at startup if the default password is still set while bound to a non-loopback address.

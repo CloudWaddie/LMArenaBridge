@@ -30,9 +30,7 @@ class TestCatalogDedupe(BaseBridgeTest):
     async def test_the_real_catalog_has_no_duplicates(self) -> None:
         import json
 
-        models = json.loads(
-            __import__("pathlib").Path("models.json").read_text(encoding="utf-8")
-        )
+        models = json.loads(__import__("pathlib").Path("models.json").read_text(encoding="utf-8"))
         names = [
             m.get("publicName")
             for m in models

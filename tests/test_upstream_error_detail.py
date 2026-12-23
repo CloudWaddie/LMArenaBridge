@@ -31,13 +31,9 @@ class TestUpstreamStreamErrorDetail(BaseBridgeTest):
         # The transport chain has usually consumed the body by the time the
         # error reaches the handler; arena's 422s are almost always its ToS
         # content filter.
-        detail = await self.main._upstream_stream_error_detail(
-            _FakeError(_FakeResponse(422, None))
-        )
+        detail = await self.main._upstream_stream_error_detail(_FakeError(_FakeResponse(422, None)))
         self.assertIn("Content violates arena.ai's terms of use", detail)
 
     async def test_consumed_body_of_other_statuses_stays_brief(self) -> None:
-        detail = await self.main._upstream_stream_error_detail(
-            _FakeError(_FakeResponse(500, None))
-        )
+        detail = await self.main._upstream_stream_error_detail(_FakeError(_FakeResponse(500, None)))
         self.assertEqual(detail, "")

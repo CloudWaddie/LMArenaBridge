@@ -12,7 +12,6 @@ import re
 import secrets
 import sys
 import time
-import traceback
 import uuid
 from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -336,8 +335,8 @@ async def _upstream_stream_error_detail(e) -> str:
         body_text = ""
     if not body_text and getattr(e.response, "status_code", 0) == HTTPStatus.UNPROCESSABLE_ENTITY:
         body_text = (
-            "Request rejected: Content violates arena.ai's terms of use "
-            "(or the payload was invalid)."
+            "Request rejected without details. Possible causes: invalid payload or "
+            '"Content violates arena.ai\'s terms of use".'
         )
     return body_text
 
@@ -1121,35 +1120,10 @@ def load_usage_stats():
 
 
 def save_config(config, *, preserve_auth_tokens: bool = True):
-    try:
-        with _config_module.CONFIG_IO_LOCK:
-            # Avoid clobbering user-provided auth tokens when multiple tasks write config.json concurrently.
-            # Background refreshes/cookie upserts shouldn't overwrite auth tokens that may have been added via the dashboard.
-            if preserve_auth_tokens:
-                try:
-                    with open(CONFIG_FILE) as f:
-                        on_disk = json.load(f)
-                except Exception:
-                    on_disk = None
-
-                if isinstance(on_disk, dict):
-                    if "auth_tokens" in on_disk and isinstance(on_disk.get("auth_tokens"), list):
-                        config["auth_tokens"] = list(on_disk.get("auth_tokens") or [])
-                    if "auth_token" in on_disk:
-                        config["auth_token"] = str(on_disk.get("auth_token") or "")
-
-            # Persist in-memory stats to the config dict before saving
-            config["usage_stats"] = dict(model_usage_stats)
-            tmp_path = f"{CONFIG_FILE}.tmp"
-            # config.json holds live Arena session cookies and the dashboard password.
-            with open(tmp_path, "w") as f:
-                json.dump(config, f, indent=4)
-            _config_module._apply_private_file_permissions(tmp_path)
-            os.replace(tmp_path, CONFIG_FILE)
-    except Exception as e:
-        debug_print(f"❌ Error saving config: {e}")
-        if os.environ.get("LMAB_VERBOSE_CONFIG_ERRORS"):
-            traceback.print_exc()
+    config["usage_stats"] = dict(model_usage_stats)
+    return _config_module.save_config(
+        config, preserve_auth_tokens=preserve_auth_tokens, path=CONFIG_FILE
+    )
 
 
 def _update_config(mutator, *, preserve_auth_tokens: bool = True) -> dict:
@@ -1162,7 +1136,8 @@ def _update_config(mutator, *, preserve_auth_tokens: bool = True) -> dict:
         config = get_config()
         if mutator(config) is False:
             return config
-        save_config(config, preserve_auth_tokens=preserve_auth_tokens)
+        if not save_config(config, preserve_auth_tokens=preserve_auth_tokens):
+            raise HTTPException(status_code=500, detail="Could not persist configuration")
         return config
 
 
@@ -1669,7 +1644,8 @@ async def startup_event():
                 "'userscript_proxy_secret' in config.json — paste it into your userscript's "
                 "X-LMBridge-Secret header."
             )
-        save_config(config)
+        if not save_config(config):
+            raise RuntimeError("Could not persist startup configuration")
         save_models(get_models())
         # Load usage stats from config
         load_usage_stats()
@@ -1764,7 +1740,15 @@ def _login_is_throttled(request: Request) -> bool:
 
 
 def _note_login_failure(request: Request) -> None:
-    _LOGIN_FAILURES[_client_host(request)].append(time.time())
+    now = time.time()
+    host = _client_host(request)
+    if host not in _LOGIN_FAILURES and len(_LOGIN_FAILURES) >= 4096:
+        for key, timestamps in list(_LOGIN_FAILURES.items()):
+            if now - timestamps[-1] >= constants.LOGIN_FAILURE_WINDOW_SECONDS:
+                del _LOGIN_FAILURES[key]
+        if len(_LOGIN_FAILURES) >= 4096:
+            _LOGIN_FAILURES.pop(next(iter(_LOGIN_FAILURES)))
+    _LOGIN_FAILURES[host].append(now)
 
 
 def _clear_login_failures(request: Request) -> None:
@@ -1946,6 +1930,8 @@ async def create_key(
             )
 
         _update_config(_add_key)
+    except HTTPException:
+        raise
     except Exception as e:
         debug_print(f"❌ Error creating key: {e}")
     return RedirectResponse(
@@ -1977,6 +1963,8 @@ async def delete_key(
 
     try:
         _update_config(_delete_key)
+    except HTTPException:
+        raise
     except Exception as e:
         debug_print(f"❌ Error deleting key: {e}")
     return RedirectResponse(
@@ -2010,6 +1998,8 @@ async def add_auth_token(
 
     try:
         _update_config(_add_token, preserve_auth_tokens=False)
+    except HTTPException:
+        raise
     except Exception as e:
         debug_print(f"❌ Error adding auth token: {e}")
     return RedirectResponse(
@@ -2048,6 +2038,8 @@ async def delete_auth_token(
 
     try:
         _update_config(_delete_token, preserve_auth_tokens=False)
+    except HTTPException:
+        raise
     except Exception as e:
         debug_print(f"❌ Error deleting auth token: {e}")
     return RedirectResponse(
@@ -2186,6 +2178,7 @@ async def save_bid_dodge(
         return RedirectResponse(
             url="/dashboard?notice=bid_dodge_invalid", status_code=status.HTTP_303_SEE_OTHER
         )
+
     def _save_bid_dodge(cfg):
         cfg["bid_dodge_turns"] = target_turns
 
@@ -2266,7 +2259,7 @@ async def userscript_poll(request: Request):
     Long-poll endpoint for the Tampermonkey/Violetmonkey proxy client (docs/lmbridge-proxy.user.js).
     Returns 204 when no jobs are available.
     """
-    _userscript_proxy_check_secret(request)
+    _userscript_proxy_check_secret(request, required=True)
 
     global USERSCRIPT_PROXY_LAST_POLL_AT, last_userscript_poll
     now = time.time()
@@ -2325,7 +2318,7 @@ async def userscript_push(request: Request):
     """
     Receives streamed lines from the userscript proxy and feeds them into the waiting request.
     """
-    _userscript_proxy_check_secret(request)
+    _userscript_proxy_check_secret(request, required=True)
 
     try:
         data = await request.json()
@@ -4337,15 +4330,11 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 )
                             else:
                                 # Append new messages to history
-                                _touch_chat_session(
-                                    chat_sessions[api_key_str][conversation_id]
-                                )
-                                chat_sessions[api_key_str][conversation_id]["messages"].append(
+                                _touch_chat_session(session)
+                                session["messages"].append(
                                     {"id": user_msg_id, "role": "user", "content": prompt}
                                 )
-                                chat_sessions[api_key_str][conversation_id]["messages"].append(
-                                    assistant_message
-                                )
+                                session["messages"].append(assistant_message)
                                 debug_print(
                                     f"💾 Updated existing session for conversation {conversation_id}"
                                 )
@@ -4713,11 +4702,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 debug_print(f"💾 Saved new session for conversation {conversation_id}")
             else:
                 # Append new messages to history
-                _touch_chat_session(chat_sessions[api_key_str][conversation_id])
-                chat_sessions[api_key_str][conversation_id]["messages"].append(
-                    {"id": user_msg_id, "role": "user", "content": prompt}
-                )
-                chat_sessions[api_key_str][conversation_id]["messages"].append(assistant_message)
+                _touch_chat_session(session)
+                session["messages"].append({"id": user_msg_id, "role": "user", "content": prompt})
+                session["messages"].append(assistant_message)
                 debug_print(f"💾 Updated existing session for conversation {conversation_id}")
 
             # Build message object with reasoning, tool_calls, and citations if present

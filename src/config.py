@@ -6,6 +6,7 @@ Handles loading, saving, and managing configuration.
 import json
 import os
 import sys
+import tempfile
 import threading
 import traceback
 from collections.abc import Callable
@@ -103,11 +104,14 @@ def update_config(
         config = get_config()
         if mutate(config) is False:
             return config
-        save_config(config, preserve_auth_tokens=preserve_auth_tokens)
+        if not save_config(config, preserve_auth_tokens=preserve_auth_tokens):
+            raise OSError("Could not persist configuration")
         return config
 
 
-def save_config(config: dict, *, preserve_auth_tokens: bool = True) -> bool:
+def save_config(
+    config: dict, *, preserve_auth_tokens: bool = True, path: str | None = None
+) -> bool:
     """
     Save configuration to file.
 
@@ -118,13 +122,14 @@ def save_config(config: dict, *, preserve_auth_tokens: bool = True) -> bool:
     Returns:
         True when the config was persisted, False when the write failed.
     """
+    path = path or _current_config_file
     try:
         with CONFIG_IO_LOCK:
             if preserve_auth_tokens:
                 try:
-                    with open(_current_config_file) as f:
+                    with open(path) as f:
                         on_disk = json.load(f)
-                except Exception:
+                except FileNotFoundError:
                     on_disk = None
 
                 if isinstance(on_disk, dict):
@@ -133,19 +138,23 @@ def save_config(config: dict, *, preserve_auth_tokens: bool = True) -> bool:
                     if "auth_token" in on_disk:
                         config["auth_token"] = str(on_disk.get("auth_token") or "")
 
-            # usage_stats will be set by the caller
-
-            tmp_path = f"{_current_config_file}.tmp"
-            # config.json holds live Arena session cookies and the dashboard password.
-            with open(tmp_path, "w") as f:
-                json.dump(config, f, indent=4)
-            _apply_private_file_permissions(tmp_path)
-            os.replace(tmp_path, _current_config_file)
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", dir=os.path.dirname(os.path.abspath(path)), delete=False
+                ) as tmp:
+                    tmp_path = tmp.name
+                    json.dump(config, tmp, indent=4)
+                _apply_private_file_permissions(tmp_path)
+                os.replace(tmp_path, path)
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
         return True
     except Exception as e:
         # A failed config write silently drops credentials and other dashboard
         # changes, so make it loud: full traceback under LMAB_VERBOSE_CONFIG_ERRORS.
-        print(f"Error saving config to {_current_config_file}: {e}", file=sys.stderr)
+        print(f"Error saving config to {path}: {e}", file=sys.stderr)
         if os.environ.get("LMAB_VERBOSE_CONFIG_ERRORS"):
             traceback.print_exc()
         return False

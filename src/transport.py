@@ -552,9 +552,11 @@ def _userscript_proxy_is_active(config: dict | None = None) -> bool:
     return delta <= float(active_window)
 
 
-def _userscript_proxy_check_secret(request: Request) -> None:
+def _userscript_proxy_check_secret(request: Request, *, required: bool = False) -> None:
     cfg = _m().get_config()
     secret = str(cfg.get("userscript_proxy_secret") or "").strip()
+    if required and not secret:
+        raise HTTPException(status_code=503, detail="Userscript proxy secret not configured")
     if secret:
         provided = str(request.headers.get("X-LMBridge-Secret") or "")
         if not hmac.compare_digest(provided.encode("utf-8"), secret.encode("utf-8")):

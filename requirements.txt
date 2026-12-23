@@ -59,6 +59,8 @@ idna==3.22
     #   anyio
     #   httpx
     #   requests
+imageio-ffmpeg==0.8.2
+    # via -r requirements.in
 indexed-zstd==1.7.2
     # via fpgen
 inquirer==3.4.1

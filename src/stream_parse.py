@@ -126,6 +126,7 @@ class ArenaStreamCollector:
         self.citations: list[dict] = []
         self.finish_reason: str | None = None
         self.unhandled_preview: list[str] = []
+        self.raw_tail: list[str] = []
         self.errors: list[Any] = []
         self.lines_seen = 0
         self.text_chunks = 0
@@ -142,6 +143,10 @@ class ArenaStreamCollector:
         line = normalize_line(raw_line)
         if not line:
             return []
+        # Bounded raw tail for diagnosing empty/odd upstream completions.
+        self.raw_tail.append(line[:300])
+        if len(self.raw_tail) > 40:
+            del self.raw_tail[:-40]
 
         if line.startswith("ag:"):
             try:
@@ -202,6 +207,33 @@ class ArenaStreamCollector:
         self.metadata_entries += 1
 
         events: list[StreamEvent] = []
+        if self.tools_active:
+            rem_text, parsed_calls = parse_tool_calls_from_text(
+                self.text,
+                mode=self.tool_mode,
+                allowed_names=self.tool_names,
+            )
+            if rem_text:
+                events.append(StreamEvent(StreamEvent.CONTENT, rem_text))
+            if parsed_calls:
+                events.append(StreamEvent(StreamEvent.TOOL_CALLS, parsed_calls))
+                finish_reason = "tool_calls"
+        self.finish_reason = finish_reason
+        events.append(StreamEvent(StreamEvent.FINISH, finish_reason))
+        return events
+
+    def finalize(self) -> list[StreamEvent]:
+        """Flush at EOF when no ``ad:`` finish line ever arrived.
+
+        Without this, a stream that ends (or is abandoned by the watchdog)
+        before the metadata line loses all buffered content/tool calls:
+        the client sees keep-alives + [DONE] and the turn ends idle.
+        Idempotent: returns [] once finish_reason is set.
+        """
+        if self.finish_reason is not None:
+            return []
+        events: list[StreamEvent] = []
+        finish_reason = "stop"
         if self.tools_active:
             rem_text, parsed_calls = parse_tool_calls_from_text(
                 self.text,

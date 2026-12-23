@@ -72,6 +72,7 @@ def _apply_config_defaults(config: dict) -> None:
     config.setdefault("camoufox_fetch_window_mode", constants.DEFAULT_CAMOUFOX_FETCH_WINDOW_MODE)
     config.setdefault("bid_dodge_turns", constants.DEFAULT_BID_DODGE_TURNS)
     config.setdefault("chrome_fetch_window_mode", constants.DEFAULT_CHROME_FETCH_WINDOW_MODE)
+    config.setdefault("playwright_browser", "chromium")
 
     # Normalize api_keys
     if isinstance(config.get("api_keys"), list):
@@ -88,6 +89,14 @@ def _apply_config_defaults(config: dict) -> None:
                     key_entry["rpm"] = constants.DEFAULT_RATE_LIMIT_RPM
                 normalized_keys.append(key_entry)
         config["api_keys"] = normalized_keys
+
+
+def get_playwright_browser_name(config: dict | None) -> str:
+    """Return the configured Playwright browser engine."""
+    name = str((config or {}).get("playwright_browser") or "chromium").strip().lower()
+    if name not in ("chromium", "firefox"):
+        raise ValueError(f"Unsupported playwright_browser: {name}")
+    return name
 
 
 def update_config(
@@ -138,6 +147,16 @@ def save_config(
                         config["auth_tokens"] = list(on_disk.get("auth_tokens") or [])
                     if "auth_token" in on_disk:
                         config["auth_token"] = str(on_disk.get("auth_token") or "")
+                    for key in (
+                        "arena_accounts",
+                        "arena_email",
+                        "arena_password",
+                        "managed_account",
+                    ):
+                        if key in on_disk:
+                            config[key] = on_disk[key]
+                        else:
+                            config.pop(key, None)
 
             tmp_path = None
             try:

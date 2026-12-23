@@ -88,7 +88,18 @@ You have two ways to authenticate with `arena.ai`:
 
 ### 1. Email & Password Auto-Refresh *(Recommended)*
 
-Configure `arena_email` and `arena_password` in `/dashboard`, `config.json`, or via `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD`. Whenever cookies expire or upstream returns `401`, the bridge automatically signs in via `POST https://arena.ai/nextjs-api/sign-in/email` and persists all returned `Set-Cookie` headers (`arena-auth-prod-v1.0`, `.1`, `__cf_bm`, `_vcrr_*`).
+Add accounts in the **Arena accounts** section of `/dashboard`, or configure `arena_accounts` in `config.json`:
+
+```json
+{
+  "arena_accounts": [
+    { "email": "first@example.com", "password": "<password>" },
+    { "email": "second@example.com", "password": "<password>" }
+  ]
+}
+```
+
+The bridge signs in to each saved account, keeps its session and refresh credentials together, and rotates available accounts for new conversations. Follow-up requests retain the account that owns their upstream conversation. Single-account `arena_email` / `arena_password` settings and `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD` remain supported. Manual tokens can still be added to the same pool.
 
 > [!TIP]
 > For security, `/dashboard` only accepts Arena password submissions over **HTTPS** or **localhost**.
@@ -124,12 +135,23 @@ Configure this in `/dashboard` (**Battle-free Sessions**) or via `bid_dodge_turn
 | Setting (`config.json`) | Env Var | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `password` | — | `"admin"` | Dashboard login password |
-| `arena_email` / `arena_password` | `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD` | `""` | Arena account for automatic HTTP sign-in & cookie refresh |
+| `arena_accounts` | — | `[]` | Saved email/password accounts with independently renewed sessions |
+| `arena_email` / `arena_password` | `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD` | `""` | Legacy single account for automatic sign-in and cookie refresh |
 | `auth_tokens` | — | `[]` | Combined `arena-auth-prod-v1` cookie tokens (auto-chunked on send) |
 | `proxy_url` | `LM_PROXY_URL` | `""` | Optional HTTP/HTTPS/SOCKS5 proxy (`scheme://user:pass@host:port` or `host:port:user:pass`) |
 | `bid_dodge_turns` | — | `80` | Battle-free follow-up turn target (`0`–`150`, 5 s search cap) |
 | `userscript_proxy_secret` | — | auto-generated on first start | Shared secret required by `/api/v1/userscript/poll` and `/push` (`X-LMBridge-Secret` header) |
 | `api_keys` | — | `[]` | Client API keys with per-key RPM rate limits |
+| `playwright_browser` | — | `"chromium"` | Browser engine for Playwright fetches, token refresh, and account recovery (`chromium` or `firefox`) |
+| `firefox_profile_dir` | — | `firefox_grecaptcha/` | Persistent profile for Playwright Firefox fetch and token refresh |
+| `firefox_executable_path` | — | `""` | Path to installed Firefox for native Firefox automation through WebDriver BiDi |
+| `firefox_window_class` | — | `""` | Dedicated Firefox application ID for window-manager rules |
+| `firefox_profile_source_dir` | — | `""` | Optional source for an Arena-only Firefox cookie snapshot |
+| `firefox_profile_sync_interval_seconds` | — | `1800` | Minimum time between profile refreshes (`0` disables automatic refresh after the initial copy) |
+
+Set `playwright_browser` to `"firefox"` in `config.json`. Use `firefox_executable_path` to launch your installed Firefox through WebDriver BiDi and `firefox_profile_dir` to use an existing profile. Close Firefox before the bridge launches that profile, since Firefox requires exclusive access. Without `firefox_executable_path`, install the Playwright-compatible Firefox build with `python -m playwright install firefox`.
+
+Use a dedicated, private `firefox_profile_dir`, never a personal profile. To opt into cookie sync, set `firefox_profile_source_dir` to a separate trusted Firefox profile. The bridge filters the cookie database in memory to `arena.ai` and `lmarena.ai` cookies before writing the managed snapshot. It does not copy extensions, passwords, browsing history or other storage. Keep this directory private: the cookies can grant access to your account. Run `python -m src.firefox_profile` to refresh the snapshot when the bridge's browser is idle.
 
 External helpers are opt-in. For video frame extraction, set `LMAB_FFMPEG_PATH` to the absolute path of a trusted, patched FFmpeg installation. For the optional local vault adapter on Unix, set `ARENA_VAULT_DIR` only to a private directory you control: its `bin/arena_browser_login.py` runs as the bridge user. Neither helper is downloaded by the bridge.
 
@@ -148,11 +170,22 @@ While logged in to `/dashboard`, open **`GET /debug`** (or click **Copy /debug o
 
 ---
 
-## Chat API Limitations
+## API compatibility
 
-The OpenAI-compatible `/api/v1/chat/completions` and Anthropic-style `/api/v1/messages` endpoints are intended for interactive chat, not as drop-in backends for coding agents that rely on native tool calling:
+The bridge serves the same inference routes under `/v1` and `/api/v1`.
 
-- **History & system prompts:** System instructions are prepended as plain text. Follow-ups reuse the active Arena conversation rather than replaying arbitrary client-edited history.
-- **Tools:** Native tool definitions, `tool_choice`, and tool-call streaming are not natively supported by Arena's evaluation endpoint.
-- **Sampling controls:** Parameters such as `max_tokens` and `reasoning_effort` are not forwarded to Arena.
-- **Rate limits:** LM Arena rate-limits new conversation creation aggressively (real `Retry-After` windows up to ~20 minutes when hammered) — keep request bursts small.
+| Client | Route | Supported behavior |
+| :--- | :--- | :--- |
+| OpenAI | `POST /chat/completions` | Text, image input on supported models, client-defined tools, streamed deltas, and optional final usage |
+| OpenAI | `POST /responses` | Stateless text and image input, client-defined function calls and outputs, and Responses SSE events. Send the full input history with each request and use `store: false` |
+| Anthropic | `POST /messages` | Text, image input on supported models, tool use and results, and Messages SSE events |
+| Anthropic | `POST /messages/count_tokens` | Local input estimate without an upstream request |
+| Both | `GET /models`, `GET /models/{model_id}` | Model listing and retrieval. Send `anthropic-version` for Anthropic's model format |
+
+Arena takes a text prompt. The bridge embeds system and developer instructions and tool schemas in that prompt, then translates structured model output into client tool calls. Tool execution stays with the client. Chat Completions and Messages can reuse Arena conversations. OpenAI Responses replays the supplied input history on each request.
+
+Treat every proposed tool call as untrusted. Only declare tools you intend to expose; validate arguments and require authorization on the client before executing anything. Malformed batches and examples embedded in prose are not repaired into calls. Do not send secrets or confidential file contents to Arena.
+
+The `X-LMArenaBridge-Usage: estimated` header identifies usage estimates. Arena does not expose its tokenizer or model sampling controls to the bridge, so token budgets, reasoning settings, and sampling parameters are advisory. The bridge supports one choice per request and text output formatting. Custom stop sequences, log probabilities, stored Responses, provider-hosted tools, embeddings, audio, and batch jobs are outside this compatibility layer.
+
+Upstream failures return protocol-specific errors. For a stream that has already started, the error arrives as a stream event. Arena continues to enforce its own access and rate limits.

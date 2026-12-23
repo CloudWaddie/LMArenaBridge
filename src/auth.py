@@ -23,6 +23,7 @@ import json
 import os
 import re
 import time
+from functools import partial
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
@@ -325,7 +326,7 @@ def normalize_user_agent_value(user_agent: object) -> str:
 
 def get_request_headers_with_token(token: str, recaptcha_v3_token: str | None = None):
     """Get request headers with a specific auth token and optional reCAPTCHA v3 token"""
-    config = _m().get_config()
+    config = arena_account_session_config(_m().get_config(), token=token)
     cf_clearance = str(config.get("cf_clearance") or "").strip()
     cf_bm = str(config.get("cf_bm") or "").strip()
     cfuvid = str(config.get("cfuvid") or "").strip()
@@ -627,6 +628,7 @@ def is_probably_valid_arena_auth_token(token: str) -> bool:
 
 
 ARENA_AUTH_REFRESH_LOCK: asyncio.Lock = asyncio.Lock()
+_ACCOUNT_RETRY_AT: dict[tuple[str, str], float] = {}
 
 # Full re-login (email/password) is the last resort after refresh and rotation failed.
 # One attempt at a time, and a failed attempt is not repeated for a while so a dead
@@ -821,25 +823,152 @@ async def browser_proxy_kwargs(config: dict | None = None) -> dict[str, dict[str
     return {"proxy": proxy} if proxy else {}
 
 
-def get_arena_email_credentials(config: dict | None = None) -> tuple[str, str]:
+def arena_token_email(token: str) -> str:
+    """Read the account identifier embedded in a session for local token association."""
+    session = _decode_arena_auth_session_token(token) or {}
+    user = session.get("user") if isinstance(session.get("user"), dict) else {}
+    claims = _decode_jwt_payload(str(session.get("access_token") or "")) or {}
+    return str(user.get("email") or claims.get("email") or "").strip().lower()
+
+
+def get_arena_accounts(config: dict | None = None) -> list[dict]:
+    """Return saved accounts, including legacy credentials until they are migrated."""
+    cfg = config if isinstance(config, dict) else {}
+    raw = cfg.get("arena_accounts")
+    if not isinstance(raw, list):
+        raw = [{"email": cfg.get("arena_email"), "password": cfg.get("arena_password")}]
+        if isinstance(cfg.get("managed_account"), dict):
+            raw.append({**cfg["managed_account"], "email": cfg["managed_account"].get("address")})
+
+    tokens = canonicalize_auth_tokens(cfg.get("auth_tokens"))
+    single = str(cfg.get("auth_token") or "").strip()
+    if single:
+        tokens.append(single)
+    cookies = cfg.get("browser_cookies")
+    if cfg.get("persist_arena_auth_cookie") and isinstance(cookies, dict):
+        browser_token = str(cookies.get("arena-auth-prod-v1") or "").strip()
+        if browser_token:
+            tokens.append(browser_token)
+    accounts = []
+    seen = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        email = str(entry.get("email") or entry.get("address") or "").strip()
+        password = str(entry.get("password") or "").strip()
+        key = email.lower()
+        if not email or not password or key in seen:
+            continue
+        seen.add(key)
+        account = {**entry, "email": email, "password": password}
+        token = str(account.get("auth_token") or "").strip()
+        if token and arena_token_email(token) not in ("", key):
+            token = ""
+        candidates = ([token] if token else []) + [t for t in tokens if arena_token_email(t) == key]
+        if candidates:
+            token = max(candidates, key=lambda t: get_arena_auth_token_expiry_epoch(t) or 0)
+        account["auth_token"] = token
+        accounts.append(account)
+    return accounts
+
+
+def synchronize_arena_account_tokens(config: dict) -> None:
+    """Include each managed account's current token in the existing round-robin pool."""
+    if not isinstance(config.get("arena_accounts"), list):
+        return
+    accounts = get_arena_accounts(config)
+    tokens = canonicalize_auth_tokens(config.get("auth_tokens"))
+    for account in accounts:
+        token = account["auth_token"]
+        if token:
+            email = account["email"].lower()
+            tokens = [t for t in tokens if t == token or arena_token_email(t) != email]
+            if token not in tokens:
+                tokens.append(token)
+    config["arena_accounts"] = accounts
+    config["auth_tokens"] = tokens
+
+
+def set_arena_accounts(config: dict, accounts: list[dict]) -> None:
+    """Save the account list and keep the original first-account fields compatible."""
+    config["arena_accounts"] = accounts
+    first = accounts[0] if accounts else {}
+    config["arena_email"] = first.get("email", "")
+    config["arena_password"] = first.get("password", "")
+    synchronize_arena_account_tokens(config)
+
+
+def clear_arena_account_token(config: dict, token: str) -> None:
+    """Invalidate a managed session so its credentials can obtain a fresh token."""
+    if not isinstance(config.get("arena_accounts"), list):
+        return
+    for account in config["arena_accounts"]:
+        if isinstance(account, dict) and account.get("auth_token") == token:
+            account["auth_token"] = ""
+
+
+def get_arena_account(config: dict, *, token: str = "", email: str = "") -> dict | None:
+    """Find the account that owns a token or has the specified email."""
+    key = email.strip().lower() or arena_token_email(token)
+    for account in get_arena_accounts(config):
+        if token and account.get("auth_token") == token:
+            return account
+        if key and account["email"].lower() == key:
+            return account
+    return None
+
+
+_ACCOUNT_SESSION_KEYS = (
+    "cf_clearance",
+    "cf_bm",
+    "cfuvid",
+    "provisional_user_id",
+    "user_agent",
+)
+
+
+def arena_account_session_config(config: dict, *, token: str = "", email: str = "") -> dict:
+    """Use the selected account's cookies and identity for its requests and refreshes."""
+    if not isinstance(config.get("arena_accounts"), list):
+        return config
+    account = get_arena_account(config, token=token, email=email)
+    if account is None:
+        return config
+    result = dict(config)
+    cookies = account.get("browser_cookies")
+    result["browser_cookies"] = dict(cookies) if isinstance(cookies, dict) else {}
+    for key in _ACCOUNT_SESSION_KEYS:
+        result[key] = account.get(key, "")
+    return result
+
+
+def get_arena_email_credentials(
+    config: dict | None = None, token: str | None = None
+) -> tuple[str, str]:
     """
     Resolve Arena email/password credentials from config or environment variables.
-    Checks config['arena_email']/['arena_password'], config['managed_account'],
-    and LM_ARENA_EMAIL / LM_ARENA_PASSWORD.
+    Uses the matching saved account when a token is supplied, with legacy and
+    environment credential support for existing configurations.
     """
     cfg = config if isinstance(config, dict) else {}
-    account = cfg.get("managed_account") if isinstance(cfg.get("managed_account"), dict) else {}
-    # Resolve complete pairs in precedence order so one source's email is never paired
-    # with another source's password.
-    for email, password in (
-        (cfg.get("arena_email"), cfg.get("arena_password")),
-        (account.get("address"), account.get("password")),
-        (os.environ.get("LM_ARENA_EMAIL"), os.environ.get("LM_ARENA_PASSWORD")),
-    ):
-        email = str(email or "").strip()
-        password = str(password or "").strip()
-        if email and password:
-            return email, password
+    accounts = get_arena_accounts(cfg)
+    if token:
+        account = get_arena_account(cfg, token=token)
+        if account:
+            return account["email"], account["password"]
+        if isinstance(cfg.get("arena_accounts"), list) or arena_token_email(token):
+            # Unassociated tokens must not be reauthenticated as a different saved account.
+            email = str(os.environ.get("LM_ARENA_EMAIL") or "").strip()
+            password = str(os.environ.get("LM_ARENA_PASSWORD") or "").strip()
+            if email and password and email.lower() == arena_token_email(token):
+                return email, password
+            return "", ""
+    if accounts:
+        return accounts[0]["email"], accounts[0]["password"]
+    email = str(os.environ.get("LM_ARENA_EMAIL") or "").strip()
+    password = str(os.environ.get("LM_ARENA_PASSWORD") or "").strip()
+    if email and password:
+        return email, password
     return "", ""
 
 
@@ -1207,6 +1336,8 @@ async def maybe_refresh_expired_auth_tokens_via_lmarena_http(
         t = str(t or "").strip()
         if not t or t in excluded:
             continue
+        if isinstance(cfg.get("arena_accounts"), list) and get_arena_account(cfg, token=t):
+            continue
         if t.startswith("base64-") and is_arena_auth_token_expired(t):
             expired_base64.append(t)
 
@@ -1228,80 +1359,133 @@ async def maybe_refresh_expired_auth_tokens_via_lmarena_http(
             if not is_arena_auth_token_expired(old):
                 continue
 
-            new_token = await _m().refresh_arena_auth_token_via_lmarena_http(old, cfg)
+            account_cfg = arena_account_session_config(cfg, token=old)
+            new_token = await _m().refresh_arena_auth_token_via_lmarena_http(old, account_cfg)
             if not new_token:
                 continue
 
             # Also prefer it immediately for subsequent requests.
+            if not _persist_refreshed_auth_token(account_cfg, old, new_token):
+                continue
             _m().EPHEMERAL_ARENA_AUTH_TOKEN = new_token
-            _persist_refreshed_auth_token(cfg, old, new_token)
             return new_token
 
     return None
 
 
 def _persist_refreshed_auth_token(
-    cfg: dict, old_token: str, new_token: str, *, managed_account: dict | None = None
-) -> None:
+    cfg: dict,
+    old_token: str,
+    new_token: str,
+    *,
+    managed_account: dict | None = None,
+    account_email: str | None = None,
+) -> bool:
     """Save a refreshed session token and any newly created managed account."""
     try:
         _m().debug_print(
             f"🔐 Persisting refreshed session {token_fp(old_token)} -> {token_fp(new_token)}"
         )
+        if account_email is None and old_token and isinstance(cfg.get("arena_accounts"), list):
+            previous_owner = get_arena_account(cfg, token=old_token)
+            if previous_owner:
+                account_email = previous_owner["email"]
         # Re-read the on-disk config and apply the swap to it: writing back the stale
         # in-memory cfg would erase credentials added via the dashboard mid-request,
         # while save_config's default merge would restore the expired token over ours.
-        disk_cfg = _m().get_config()
-        if not isinstance(disk_cfg, dict):
-            disk_cfg = cfg
-        tokens = disk_cfg.get("auth_tokens", [])
-        if not isinstance(tokens, list):
-            tokens = []
-        replaced = False
-        for i, t in enumerate(tokens):
-            if str(t or "").strip() == old_token:
-                tokens[i] = new_token
-                replaced = True
-                break
-        if not replaced and new_token not in [str(t or "").strip() for t in tokens]:
-            tokens.append(new_token)
-        disk_cfg["auth_tokens"] = tokens
-        if str(disk_cfg.get("auth_token") or "").strip() == old_token:
-            disk_cfg["auth_token"] = new_token
-        cookies = disk_cfg.get("browser_cookies")
-        if not isinstance(cookies, dict):
-            cookies = {}
-            disk_cfg["browser_cookies"] = cookies
-        previous_browser_token = str(cookies.get("arena-auth-prod-v1") or "").strip()
-        # Merge non-auth browser cookies captured during HTTP refresh/sign-in. The auth
-        # session itself lives in `auth_tokens`; a browser copy is only kept in sync when
-        # one already existed, so deleting the token in the dashboard fully removes it.
-        src_cookies = cfg.get("browser_cookies") if isinstance(cfg, dict) else None
-        if isinstance(src_cookies, dict):
-            for k, v in src_cookies.items():
-                if not k or v is None or not str(v).strip():
-                    continue
-                if str(k).startswith("arena-auth-prod-v1"):
-                    continue
-                cookies[str(k)] = str(v)
-        if previous_browser_token and previous_browser_token == old_token:
-            cookies["arena-auth-prod-v1"] = new_token
-        if isinstance(cfg, dict):
-            for top_key in (
-                "cf_clearance",
-                "cf_bm",
-                "cfuvid",
-                "provisional_user_id",
-                "arena_web_deployment",
-            ):
-                val = str(cfg.get(top_key) or "").strip()
-                if val:
-                    disk_cfg[top_key] = val
-        if managed_account is not None:
-            disk_cfg["managed_account"] = managed_account
-        _m().save_config(disk_cfg, preserve_auth_tokens=False)
+        from .config import CONFIG_IO_LOCK
+
+        with CONFIG_IO_LOCK:
+            disk_cfg = _m().get_config()
+            if not isinstance(disk_cfg, dict):
+                disk_cfg = cfg
+            owner = None
+            if isinstance(disk_cfg.get("arena_accounts"), list):
+                accounts = get_arena_accounts(disk_cfg)
+                if managed_account is not None:
+                    address = str(managed_account.get("address") or "").strip()
+                    if address and not any(a["email"].lower() == address.lower() for a in accounts):
+                        accounts.append({**managed_account, "email": address, "auth_token": ""})
+                    disk_cfg["arena_accounts"] = accounts
+                    account_email = address
+                owner = (
+                    get_arena_account(disk_cfg, email=account_email)
+                    if account_email
+                    else get_arena_account(disk_cfg, token=old_token or new_token)
+                )
+                # The saved account may have been removed while sign-in was in flight.
+                if (
+                    account_email
+                    and owner is None
+                    and account_email.lower() != str(os.environ.get("LM_ARENA_EMAIL") or "").lower()
+                ):
+                    return False
+                if owner:
+                    identity = owner["email"].lower()
+                    if arena_token_email(new_token) not in ("", identity):
+                        return False
+                    old_token = str(owner.get("auth_token") or old_token or "")
+                    owner["auth_token"] = new_token
+                    owner["browser_cookies"] = {
+                        k: v
+                        for k, v in (cfg.get("browser_cookies") or {}).items()
+                        if not k.startswith("arena-auth-prod-v1")
+                    }
+                    for key in _ACCOUNT_SESSION_KEYS:
+                        if cfg.get(key) is not None:
+                            owner[key] = cfg[key]
+                    disk_cfg["arena_accounts"] = [
+                        owner if a["email"].lower() == identity else a for a in accounts
+                    ]
+            tokens = disk_cfg.get("auth_tokens", [])
+            if not isinstance(tokens, list):
+                tokens = []
+            replaced = False
+            for i, t in enumerate(tokens):
+                if str(t or "").strip() == old_token:
+                    tokens[i] = new_token
+                    replaced = True
+                    break
+            if not replaced and new_token not in [str(t or "").strip() for t in tokens]:
+                tokens.append(new_token)
+            disk_cfg["auth_tokens"] = tokens
+            if str(disk_cfg.get("auth_token") or "").strip() == old_token:
+                disk_cfg["auth_token"] = new_token
+            cookies = disk_cfg.get("browser_cookies")
+            if not isinstance(cookies, dict):
+                cookies = {}
+                disk_cfg["browser_cookies"] = cookies
+            previous_browser_token = str(cookies.get("arena-auth-prod-v1") or "").strip()
+            # Merge non-auth browser cookies captured during HTTP refresh/sign-in. The auth
+            # session itself lives in `auth_tokens`; a browser copy is only kept in sync when
+            # one already existed, so deleting the token in the dashboard fully removes it.
+            src_cookies = cfg.get("browser_cookies") if isinstance(cfg, dict) else None
+            if not owner and isinstance(src_cookies, dict):
+                for k, v in src_cookies.items():
+                    if not k or v is None or not str(v).strip():
+                        continue
+                    if str(k).startswith("arena-auth-prod-v1"):
+                        continue
+                    cookies[str(k)] = str(v)
+            if previous_browser_token and previous_browser_token == old_token:
+                cookies["arena-auth-prod-v1"] = new_token
+            if not owner and isinstance(cfg, dict):
+                for top_key in (
+                    "cf_clearance",
+                    "cf_bm",
+                    "cfuvid",
+                    "provisional_user_id",
+                    "arena_web_deployment",
+                ):
+                    val = str(cfg.get(top_key) or "").strip()
+                    if val:
+                        disk_cfg[top_key] = val
+            if managed_account is not None:
+                disk_cfg["managed_account"] = managed_account
+            synchronize_arena_account_tokens(disk_cfg)
+            return _m().save_config(disk_cfg, preserve_auth_tokens=False) is not False
     except Exception:
-        pass
+        return False
 
 
 def has_usable_signed_in_auth_token(cfg: dict | None, exclude_tokens: set | None = None) -> bool:
@@ -1358,12 +1542,18 @@ async def relogin_arena_account(
             return None
 
         cfg = _m().get_config()
-        email, password = get_arena_email_credentials(cfg)
-        if not (email and password):
+        if not auto_relogin_enabled(cfg):
+            return None
+        managed = isinstance(cfg.get("arena_accounts"), list)
+        email, password = get_arena_email_credentials(cfg, token=old_token)
+        if managed and not (email and password):
+            return None
+        if not (email and password) and not (config or {}).get("arena_accounts"):
             # Callers may pass a config that is not on disk yet (tests, embedded use).
-            email, password = get_arena_email_credentials(config)
+            email, password = get_arena_email_credentials(config, token=old_token)
             if email and password:
                 cfg = config
+        cfg = arena_account_session_config(cfg, token=old_token, email=email)
 
         # The shared Arena vault (built by the `arena-login` skill) is the durable
         # credential store for Google-only accounts; it is optional and lives
@@ -1374,7 +1564,7 @@ async def relogin_arena_account(
             from .arena_vault import login_via_vault as _login_via_vault
             from .arena_vault import vault_available
 
-            vault_ready = vault_available()
+            vault_ready = not managed and vault_available()
             login_via_vault = _login_via_vault
         except Exception:
             vault_ready = False
@@ -1420,7 +1610,7 @@ async def relogin_arena_account(
             try:
                 from .account_recovery import login_arena_email_account
 
-                _m().debug_print("🔐 Falling back to Arena browser sign-in (Chrome)...")
+                _m().debug_print("🔐 Falling back to Arena browser sign-in...")
                 token = await asyncio.wait_for(
                     login_arena_email_account(email, password, config=cfg),
                     timeout=AUTO_RELOGIN_BROWSER_TIMEOUT_SECONDS,
@@ -1430,7 +1620,13 @@ async def relogin_arena_account(
                 token = None
 
         token = str(token or "").strip()
-        if not token or token in excluded:
+        if (
+            not token
+            or token in excluded
+            or not _persist_refreshed_auth_token(
+                cfg, old_token, token, account_email=email if managed else None
+            )
+        ):
             _AUTO_RELOGIN_LAST_FAILED_AT = time.monotonic()
             _m().debug_print(
                 "❌ Auto re-login did not produce a usable Arena session; "
@@ -1440,9 +1636,69 @@ async def relogin_arena_account(
 
         _AUTO_RELOGIN_LAST_FAILED_AT = 0.0
         _m().EPHEMERAL_ARENA_AUTH_TOKEN = token
-        _persist_refreshed_auth_token(cfg, old_token, token)
         _m().debug_print("✅ Auto re-login succeeded; retrying with the new Arena session.")
         return token
+
+
+async def refresh_configured_arena_accounts(
+    exclude_tokens: set | None = None, *, only_email: str = ""
+) -> str | None:
+    """Sign in missing accounts and refresh each expired account using its own credentials."""
+    cfg = _m().get_config()
+    if not isinstance(cfg.get("arena_accounts"), list):
+        return None
+    excluded = exclude_tokens or set()
+    accounts = get_arena_accounts(cfg)
+    if all(
+        account["auth_token"] not in excluded
+        and is_probably_valid_arena_auth_token(account["auth_token"])
+        for account in accounts
+    ):
+        return None
+    last_refreshed = None
+    async with ARENA_AUTH_REFRESH_LOCK:
+        cfg = _m().get_config()
+        for account in get_arena_accounts(cfg):
+            if only_email and account["email"].lower() != only_email.lower():
+                continue
+            old = account["auth_token"]
+            if old and old not in excluded and is_probably_valid_arena_auth_token(old):
+                continue
+            email = account["email"]
+            key = (str(_m().CONFIG_FILE), email.lower())
+            if time.monotonic() < _ACCOUNT_RETRY_AT.get(key, 0):
+                continue
+            account_cfg = arena_account_session_config(cfg, email=email)
+            refreshed = None
+            if old.startswith("base64-") and old not in excluded:
+                for refresh in (
+                    partial(_m().refresh_arena_auth_token_via_lmarena_http, old, account_cfg),
+                    partial(_m().refresh_arena_auth_token_via_supabase, old),
+                ):
+                    try:
+                        refreshed = await refresh()
+                    except Exception:
+                        refreshed = None
+                    if refreshed and refreshed not in excluded:
+                        break
+            if (not refreshed or refreshed in excluded) and auto_relogin_enabled(cfg):
+                try:
+                    refreshed = await _m().sign_in_arena_email_via_http(
+                        email, account["password"], account_cfg
+                    )
+                except Exception:
+                    refreshed = None
+            if (
+                refreshed
+                and refreshed not in excluded
+                and _persist_refreshed_auth_token(account_cfg, old, refreshed, account_email=email)
+            ):
+                _ACCOUNT_RETRY_AT.pop(key, None)
+                last_refreshed = refreshed
+                cfg = _m().get_config()
+            else:
+                _ACCOUNT_RETRY_AT[key] = time.monotonic() + 60
+    return last_refreshed
 
 
 async def maybe_refresh_expired_auth_tokens(exclude_tokens: set | None = None) -> str | None:
@@ -1454,6 +1710,9 @@ async def maybe_refresh_expired_auth_tokens(exclude_tokens: set | None = None) -
       2) Fall back to Supabase refresh_token grant (requires Supabase anon key discovered from JS bundles).
     """
     excluded = exclude_tokens or set()
+
+    if refreshed := await refresh_configured_arena_accounts(excluded):
+        return refreshed
 
     try:
         token = await maybe_refresh_expired_auth_tokens_via_lmarena_http(exclude_tokens=excluded)
@@ -1471,6 +1730,8 @@ async def maybe_refresh_expired_auth_tokens(exclude_tokens: set | None = None) -
     for t in tokens:
         t = str(t or "").strip()
         if not t or t in excluded:
+            continue
+        if isinstance(cfg.get("arena_accounts"), list) and get_arena_account(cfg, token=t):
             continue
         if t.startswith("base64-") and is_arena_auth_token_expired(t):
             expired_base64.append(t)
@@ -1493,14 +1754,18 @@ async def maybe_refresh_expired_auth_tokens(exclude_tokens: set | None = None) -
                 if not new_token:
                     continue
 
+                if not _persist_refreshed_auth_token(
+                    arena_account_session_config(cfg, token=old), old, new_token
+                ):
+                    continue
                 _m().EPHEMERAL_ARENA_AUTH_TOKEN = new_token
-                _persist_refreshed_auth_token(cfg, old, new_token)
                 return new_token
 
     # Fallback: direct HTTP email/password sign-in when configured and no valid token exists.
     email, password = get_arena_email_credentials(cfg)
     if (
-        email
+        not cfg.get("arena_accounts")
+        and email
         and password
         and auto_relogin_enabled(cfg)
         and not has_usable_signed_in_auth_token(cfg, excluded)
@@ -1508,12 +1773,19 @@ async def maybe_refresh_expired_auth_tokens(exclude_tokens: set | None = None) -
         async with ARENA_AUTH_REFRESH_LOCK:
             cfg = _m().get_config()
             email, password = get_arena_email_credentials(cfg)
-            if email and password and not has_usable_signed_in_auth_token(cfg, excluded):
+            if (
+                not cfg.get("arena_accounts")
+                and email
+                and password
+                and auto_relogin_enabled(cfg)
+                and not has_usable_signed_in_auth_token(cfg, excluded)
+            ):
                 new_token = await _m().sign_in_arena_email_via_http(email, password, cfg)
                 if new_token and new_token not in excluded:
-                    _m().EPHEMERAL_ARENA_AUTH_TOKEN = new_token
                     old_to_replace = expired_base64[0] if expired_base64 else ""
-                    _persist_refreshed_auth_token(cfg, old_to_replace, new_token)
+                    if not _persist_refreshed_auth_token(cfg, old_to_replace, new_token):
+                        return None
+                    _m().EPHEMERAL_ARENA_AUTH_TOKEN = new_token
                     return new_token
 
     return None
@@ -1656,10 +1928,12 @@ async def refresh_expiring_auth_tokens(
                     "🔐 Auth session has no refresh_token; skipping it until it is replaced."
                 )
                 continue
-            new_token = await _refresh_one_auth_token(old, cfg)
+            account_cfg = arena_account_session_config(cfg, token=old)
+            new_token = await _refresh_one_auth_token(old, account_cfg)
             if not new_token or new_token == old or new_token in excluded:
                 continue
-            _persist_refreshed_auth_token(cfg, old, new_token)
+            if not _persist_refreshed_auth_token(account_cfg, old, new_token):
+                continue
             _m().EPHEMERAL_ARENA_AUTH_TOKEN = new_token
             refreshed.append(new_token)
             if user_key:
@@ -1678,6 +1952,19 @@ async def try_refresh_arena_auth_token(
     allow_relogin: bool = True,
 ) -> str | None:
     """Refresh an `arena-auth-prod-v1` token after 401 (LMArena HTTP -> Supabase -> email HTTP sign-in -> account recovery)."""
+    async with ARENA_AUTH_REFRESH_LOCK:
+        return await _try_refresh_arena_auth_token(
+            current_token, config, same_account_only=same_account_only, allow_relogin=allow_relogin
+        )
+
+
+async def _try_refresh_arena_auth_token(
+    current_token: str,
+    config: dict | None = None,
+    *,
+    same_account_only: bool = False,
+    allow_relogin: bool = True,
+) -> str | None:
     token = str(current_token or "").strip()
     subject, session_email = _session_identity(token) if same_account_only else ("", "")
 
@@ -1700,6 +1987,13 @@ async def try_refresh_arena_auth_token(
         except Exception:
             pass
 
+    if token and isinstance(cfg.get("arena_accounts"), list):
+        account = get_arena_account(cfg, token=token)
+        latest = account.get("auth_token", "") if account else ""
+        if latest != token and accept(latest) and is_probably_valid_arena_auth_token(latest):
+            return latest
+
+    cfg = arena_account_session_config(cfg, token=token)
     if token.startswith("base64-") and not is_truncated_arena_auth_token(token):
         for refresh_fn in (
             lambda: _m().refresh_arena_auth_token_via_lmarena_http(token, cfg),
@@ -1709,9 +2003,8 @@ async def try_refresh_arena_auth_token(
                 refreshed = await refresh_fn()
             except Exception:
                 refreshed = None
-            if accept(refreshed):
+            if accept(refreshed) and _persist_refreshed_auth_token(cfg, token, refreshed):
                 _m().EPHEMERAL_ARENA_AUTH_TOKEN = refreshed
-                _persist_refreshed_auth_token(cfg, token, refreshed)
                 return refreshed
 
     if not allow_relogin:
@@ -1720,7 +2013,7 @@ async def try_refresh_arena_auth_token(
         return await relogin_arena_account(cfg, old_token=token, reason="401")
     if not auto_relogin_enabled(cfg):
         return None
-    email, password = get_arena_email_credentials(cfg)
+    email, password = get_arena_email_credentials(cfg, token=token)
     if not session_email or session_email != email.casefold():
         return None
     if email and password:
@@ -1728,9 +2021,8 @@ async def try_refresh_arena_auth_token(
             refreshed = await _m().sign_in_arena_email_via_http(email, password, cfg)
         except Exception:
             refreshed = None
-        if accept(refreshed):
+        if accept(refreshed) and _persist_refreshed_auth_token(cfg, token, refreshed):
             _m().EPHEMERAL_ARENA_AUTH_TOKEN = refreshed
-            _persist_refreshed_auth_token(cfg, token, refreshed)
             return refreshed
 
     return None
@@ -1912,6 +2204,7 @@ def remove_auth_token(token: str, force: bool = False):
         if token in auth_tokens:
             auth_tokens.remove(token)
             config["auth_tokens"] = auth_tokens
+            clear_arena_account_token(config, token)
             _m().save_config(config, preserve_auth_tokens=False)
             _m().debug_print("Removed expired session.")
     except Exception as e:

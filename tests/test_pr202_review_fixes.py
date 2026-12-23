@@ -275,6 +275,50 @@ class TestPr202ReviewFixes(BaseBridgeTest):
             self.assertNotIn("account_insecure", r.headers["location"])
         self.assertEqual(self.main.get_config()["arena_password"], ARENA_PW)
 
+    async def test_dashboard_saves_and_removes_accounts_individually(self) -> None:
+        self.setup_config(
+            {
+                "password": FIXTURE_PW,
+                "arena_email": "first@example.com",
+                "arena_password": ARENA_PW,
+                "auth_tokens": [],
+            }
+        )
+        async with self._client() as client:
+            csrf = await self._login(client)
+            added = await client.post(
+                "/save-arena-account",
+                data={
+                    "arena_email": "second@example.com",
+                    "arena_password": "second-password",
+                    "action": "save",
+                    "csrf_token": csrf,
+                },
+            )
+            self.assertIn("notice=account_saved", added.headers["location"])
+            saved = self.main.get_config()["arena_accounts"]
+            self.assertEqual(
+                [a["email"] for a in saved], ["first@example.com", "second@example.com"]
+            )
+            self.assertEqual(saved[0]["password"], ARENA_PW)
+            dashboard = await client.get("/dashboard")
+            self.assertIn("first@example.com", dashboard.text)
+            self.assertIn("second@example.com", dashboard.text)
+            self.assertNotIn("second-password", dashboard.text)
+            removed = await client.post(
+                "/save-arena-account",
+                data={
+                    "arena_email": "first@example.com",
+                    "action": "clear",
+                    "csrf_token": csrf,
+                },
+            )
+            self.assertIn("notice=account_cleared", removed.headers["location"])
+        self.assertEqual(
+            [a["email"] for a in self.main.get_config()["arena_accounts"]],
+            ["second@example.com"],
+        )
+
     async def test_stored_password_not_paired_with_new_email(self) -> None:
         self.setup_config(
             {

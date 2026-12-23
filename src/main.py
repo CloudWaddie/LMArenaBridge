@@ -3585,7 +3585,16 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # attachment processing uses the same capabilities as the payload.
         conversation_id = _derive_conversation_id(api_key["key"], model_public_name, messages)
         non_system_messages = [m for m in messages if m["role"] not in ("system", "developer")]
-        request_fingerprint = _fingerprint([messages, body.get("tools"), body.get("tool_choice")])
+        tool_mode = get_tool_calling_mode(get_config())
+        request_fingerprint = _fingerprint(
+            [
+                messages,
+                tool_mode,
+                body.get("tools"),
+                body.get("tool_choice"),
+                body.get("parallel_tool_calls"),
+            ]
+        )
         per_key_sessions = chat_sessions.setdefault(api_key["key"], {})
         # Touch the conversation in use so FIFO eviction never drops it, then enforce bounds.
         if conversation_id in per_key_sessions:
@@ -3637,7 +3646,6 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # Resolve tool calling mode & validate if tools are supplied
         tools = body.get("tools")
         tool_choice = body.get("tool_choice")
-        tool_mode = get_tool_calling_mode(get_config())
         if tools and tool_mode == "error":
             raise HTTPException(
                 status_code=400,

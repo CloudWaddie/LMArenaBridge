@@ -2288,16 +2288,21 @@ async def ollama_tags(api_key: dict = Depends(rate_limit_api_key)):
         and m.get("organization")
     ]
 
-    ollama_models = [
-        {
-            "name": model.get("publicName", ""),
-            "model": model.get("publicName", ""),
-            "modified_at": "2024-01-01T00:00:00Z",
-            "size": 0,
-        }
-        for model in valid_models
-        if model.get("publicName")
-    ]
+    seen_public_names = set()
+    ollama_models = []
+    for model in valid_models:
+        name = model.get("publicName")
+        if not name or name in seen_public_names:
+            continue
+        seen_public_names.add(name)
+        ollama_models.append(
+            {
+                "name": name,
+                "model": name,
+                "modified_at": "2024-01-01T00:00:00Z",
+                "size": 0,
+            }
+        )
     return {"models": ollama_models}
 
 
@@ -2329,6 +2334,17 @@ async def list_models(api_key: dict = Depends(rate_limit_api_key)):
             and m.get("organization")
         ]
 
+        # The scraped catalog lists the same publicName more than once (variants);
+        # OpenAI clients and routers expect one id per model.
+        seen_public_names = set()
+        deduped_models = []
+        for model in valid_models:
+            name = model.get("publicName")
+            if not name or name in seen_public_names:
+                continue
+            seen_public_names.add(name)
+            deduped_models.append(model)
+
         return {
             "object": "list",
             "data": [
@@ -2338,8 +2354,7 @@ async def list_models(api_key: dict = Depends(rate_limit_api_key)):
                     "created": int(time.time()),
                     "owned_by": model.get("organization", "lmarena"),
                 }
-                for model in valid_models
-                if model.get("publicName")
+                for model in deduped_models
             ],
         }
     except Exception as e:

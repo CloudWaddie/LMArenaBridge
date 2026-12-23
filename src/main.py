@@ -720,7 +720,7 @@ def _text_to_simple_pdf(text: str) -> bytes | None:
         lines.extend(textwrap.wrap(raw_line, 95) or [""])
     pages = [lines[i : i + 55] for i in range(0, len(lines), 55)] or [[""]]
     objs: list[bytes] = []
-    kids = " ".join(f"{3 + i * 2} 0 R" for i in range(len(pages)))
+    kids = " ".join(f"{3 + i * 3} 0 R" for i in range(len(pages)))
     objs.append(b"<< /Type /Catalog /Pages 2 0 R >>")
     objs.append(f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode())
     for page_lines in pages:
@@ -823,6 +823,9 @@ def _sanitize_zip_name(name: str) -> str:
     return base or "file"
 
 
+_MAX_FILE_BYTES = 25 * 1024 * 1024
+
+
 def _unpack_zip(
     raw: bytes, max_entries: int = 20, total_budget: int = 50 * 1024 * 1024
 ) -> tuple[list[tuple[str, bytes, str]], list[str]]:
@@ -851,11 +854,11 @@ def _unpack_zip(
                     continue
                 try:
                     with z.open(info) as fh:
-                        data = fh.read(25 * 1024 * 1024 + 1)
+                        data = fh.read(_MAX_FILE_BYTES + 1)
                 except Exception as e:
                     skipped.append(f"{name} (unreadable: {type(e).__name__})")
                     continue
-                if len(data) > 25 * 1024 * 1024:
+                if len(data) > _MAX_FILE_BYTES:
                     skipped.append(f"{name} (entry too large)")
                     continue
                 if total + len(data) > total_budget:
@@ -881,11 +884,21 @@ def _extract_docx_text(raw: bytes) -> str | None:
 
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            xml = z.read("word/document.xml").decode("utf-8", "replace")
+            info = z.getinfo("word/document.xml")
+            if info.file_size > _MAX_FILE_BYTES or info.compress_type not in (
+                zipfile.ZIP_STORED,
+                zipfile.ZIP_DEFLATED,
+            ):
+                return None
+            with z.open(info) as fh:
+                data = fh.read(_MAX_FILE_BYTES + 1)
+            if len(data) > _MAX_FILE_BYTES:
+                return None
+            xml = data.decode("utf-8", "replace")
     except Exception:
         return None
     xml = re.sub(r"</w:p>", "\n", xml)
-    xml = re.sub(r"<[^>]+>", "", xml)
+    xml = re.sub(r"<[^<>]+>", "", xml)
     import html as _html
 
     return _html.unescape(xml).strip() or None
@@ -1339,7 +1352,7 @@ async def process_message_content(content, model_capabilities: dict) -> tuple[st
                             if len(attachments) >= 12:
                                 text_parts.append(f"[attachment skipped (cap 12/message): {fname}]")
                                 continue
-                            if len(fbytes) > 25 * 1024 * 1024:
+                            if len(fbytes) > _MAX_FILE_BYTES:
                                 debug_print(f"❌ File too large: {fname} ({len(fbytes)} bytes)")
                                 text_parts.append(f"[file too large, skipped: {fname}]")
                                 continue
@@ -1376,7 +1389,7 @@ async def process_message_content(content, model_capabilities: dict) -> tuple[st
                                 debug_print(f"🎬 Video {fname}: attached {attached} frames")
                                 continue
                             if fmime.endswith("wordprocessingml.document") or fname.lower().endswith(".docx"):
-                                docx_text = _extract_docx_text(fbytes)
+                                docx_text = await asyncio.to_thread(_extract_docx_text, fbytes)
                                 if docx_text:
                                     fbytes = docx_text.encode("utf-8")
                                     fmime = "text/plain"
@@ -1388,7 +1401,9 @@ async def process_message_content(content, model_capabilities: dict) -> tuple[st
                                 # Arena's zod schema rejects text attachments; PDF is accepted and read.
                                 # Non-latin-1 text cannot become a simple PDF: inline it instead
                                 # of uploading text/* (which Arena would reject opaquely).
-                                converted = _text_to_simple_pdf(fbytes.decode("utf-8", "replace"))
+                                converted = await asyncio.to_thread(
+                                    _text_to_simple_pdf, fbytes.decode("utf-8", "replace")
+                                )
                                 if converted:
                                     fbytes, fmime = converted, "application/pdf"
                                     fname = fname.rsplit(".", 1)[0] + ".pdf"
@@ -3892,9 +3907,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # Headers are prepared after selecting an auth token (or when falling back to browser-only transports).
         headers: dict[str, str] = {}
 
-        # Check if conversation exists for this API key (robust to tests patching chat_sessions to a plain dict)
-        # Detect retry: if session exists and last message is same user message (no assistant response after it)
-        is_retry = False
+        retry_assistant = None
         retry_message_id = None
 
         if session and len(session.get("messages", [])) >= 2:
@@ -3920,7 +3933,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 and stored_messages[-1]["content"] == prompt
             ) or _fp_match_last:
                 # This is a retry - client sent same message again without assistant response
-                is_retry = True
+                user_msg_id = _last_stored["id"]
                 retry_message_id = stored_messages[-1]["id"]
                 # Get the assistant message ID that needs to be regenerated
                 if len(stored_messages) >= 2 and stored_messages[-2]["role"] == "assistant":
@@ -3946,13 +3959,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 # fingerprint -- not prompt equality -- identifies the retry.
                 # The length guard prevents a genuinely new identical turn
                 # (which would make incoming longer than stored) matching.
-                is_retry = True
+                user_msg_id = stored_messages[-2]["id"]
+                retry_assistant = _last_stored
                 retry_message_id = _last_stored.get("id")
                 debug_print(
                     f"🔁 RETRY DETECTED (fingerprint) - Regenerating assistant message {retry_message_id}"
                 )
 
-        if is_retry and retry_message_id:
+        if retry_message_id:
+            model_msg_id = retry_message_id
             debug_print("🔁 Using RETRY endpoint")
             # Use LMArena's retry endpoint
             # Format: PUT /nextjs-api/stream/retry-evaluation-session-message/{sessionId}/messages/{messageId}
@@ -3967,10 +3982,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             # posting the full-history prompt into the existing Arena session
             # would duplicate the whole history inside Arena. Force a fresh
             # Arena session for the full prompt instead.
-            _force_new_arena = bool(
-                session and not is_followup_session and len(non_system_messages) > 1
-            )
-            if not session or _force_new_arena:
+            if not is_followup_session and len(non_system_messages) > 1:
+                session = None
+            if not session:
                 debug_print("🆕 Creating NEW conversation session")
                 # Generate session_id before message IDs so UUIDv7 timestamps stay monotonic.
                 session_id, _bid = await asyncio.to_thread(
@@ -3988,7 +4002,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             model_msg_id = str(uuid7())
             payload = {
                 "id": conv_id,
-                **({"mode": "direct-battle"} if (not session or _force_new_arena) else {}),
+                **({"mode": "direct-battle"} if not session else {}),
                 "modelAId": model_id,
                 "userMessageId": user_msg_id,
                 "modelAMessageId": model_msg_id,
@@ -4003,6 +4017,54 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print(f"📤 Target URL: {url}")
             debug_print(f"🔍 Full payload: {json.dumps(payload, indent=2)}")
             http_method = "POST"
+
+        def _save_turn(response_text, reasoning_text, citations):
+            assistant_message = {
+                "id": model_msg_id,
+                "role": "assistant",
+                "content": _redact_inline_data_uris_for_history(response_text.strip()),
+            }
+            if reasoning_text:
+                assistant_message["reasoning_content"] = reasoning_text.strip()
+            if citations:
+                unique_citations = []
+                seen_urls = set()
+                for citation in citations:
+                    citation_url = citation.get("url")
+                    if citation_url and citation_url not in seen_urls:
+                        seen_urls.add(citation_url)
+                        unique_citations.append(citation)
+                assistant_message["citations"] = unique_citations
+
+            if retry_message_id:
+                if retry_assistant is not None:
+                    retry_assistant.clear()
+                    retry_assistant.update(assistant_message)
+                else:
+                    session["messages"].append(assistant_message)
+                return
+
+            user_message = {
+                "id": user_msg_id,
+                "role": "user",
+                "content": prompt,
+                "raw_last_user_fingerprint": raw_last_user_fingerprint,
+            }
+            if not session:
+                per_key_sessions[conversation_id] = {
+                    "conversation_id": session_id,
+                    "model": model_public_name,
+                    "model_id": model_id,
+                    "model_capabilities": model_capabilities,
+                    "messages": [user_message, assistant_message],
+                    "last_used": time.time(),
+                }
+                debug_print(f"💾 Saved new session for conversation {conversation_id}")
+            else:
+                session["messages"].extend([user_message, assistant_message])
+                _touch_chat_session(session)
+                debug_print(f"💾 Updated existing session for conversation {conversation_id}")
+            _prune_chat_sessions(per_key_sessions)
 
         debug_print("\n🚀 Making API request to LMArena...")
         debug_print("⏱️  Timeout set to: 120 seconds")
@@ -5628,54 +5690,6 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         yield ka
                                 continue
 
-                            # Update session - Store message history with IDs (including reasoning and citations if present)
-                            assistant_message = {
-                                "id": model_msg_id,
-                                "role": "assistant",
-                                "content": _redact_inline_data_uris_for_history(
-                                    response_text.strip()
-                                ),
-                            }
-                            if reasoning_text:
-                                assistant_message["reasoning_content"] = reasoning_text.strip()
-                            if citations:
-                                # Deduplicate citations by URL
-                                unique_citations = []
-                                seen_urls = set()
-                                for citation in citations:
-                                    citation_url = citation.get("url")
-                                    if citation_url and citation_url not in seen_urls:
-                                        seen_urls.add(citation_url)
-                                        unique_citations.append(citation)
-                                assistant_message["citations"] = unique_citations
-
-                            if not session:
-                                chat_sessions[api_key_str][conversation_id] = {
-                                    "conversation_id": session_id,
-                                    "model": model_public_name,
-                                    "model_id": model_id,
-                                    "model_capabilities": model_capabilities,
-                                    "last_used": time.time(),
-                                    "messages": [
-                                        {"id": user_msg_id, "role": "user", "content": prompt, "raw_last_user_fingerprint": raw_last_user_fingerprint},
-                                        assistant_message,
-                                    ],
-                                }
-                                _prune_chat_sessions(chat_sessions[api_key_str])
-                                debug_print(
-                                    f"💾 Saved new session for conversation {conversation_id}"
-                                )
-                            else:
-                                # Append new messages to history
-                                _touch_chat_session(session)
-                                session["messages"].append(
-                                    {"id": user_msg_id, "role": "user", "content": prompt, "raw_last_user_fingerprint": raw_last_user_fingerprint}
-                                )
-                                session["messages"].append(assistant_message)
-                                debug_print(
-                                    f"💾 Updated existing session for conversation {conversation_id}"
-                                )
-
                             if (
                                 not str(response_text or "").strip()
                                 and not str(reasoning_text or "").strip()
@@ -5692,6 +5706,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 )
                                 return
 
+                            _save_turn(response_text, reasoning_text, citations)
                             _clear_token_auth_cooldown(current_token)
                             yield "data: [DONE]\n\n"
                             debug_print(f"✅ Stream completed - {len(response_text)} chars sent")
@@ -6022,48 +6037,6 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             else:
                 debug_print(f"✅ Response text preview: {response_text[:200]}...")
 
-            # Update session - Store message history with IDs (including reasoning and citations if present)
-            assistant_message = {
-                "id": model_msg_id,
-                "role": "assistant",
-                "content": _redact_inline_data_uris_for_history(response_text.strip()),
-            }
-            if reasoning_text:
-                assistant_message["reasoning_content"] = reasoning_text.strip()
-            if citations:
-                # Deduplicate citations by URL
-                unique_citations = []
-                seen_urls = set()
-                for citation in citations:
-                    citation_url = citation.get("url")
-                    if citation_url and citation_url not in seen_urls:
-                        seen_urls.add(citation_url)
-                        unique_citations.append(citation)
-                assistant_message["citations"] = unique_citations
-
-            if not session:
-                chat_sessions[api_key_str][conversation_id] = {
-                    "conversation_id": session_id,
-                    "model": model_public_name,
-                    "model_id": model_id,
-                    "model_capabilities": model_capabilities,
-                    "last_used": time.time(),
-                    "messages": [
-                        {"id": user_msg_id, "role": "user", "content": prompt, "raw_last_user_fingerprint": raw_last_user_fingerprint},
-                        assistant_message,
-                    ],
-                }
-                _prune_chat_sessions(chat_sessions[api_key_str])
-                debug_print(f"💾 Saved new session for conversation {conversation_id}")
-            else:
-                # Append new messages to history
-                _touch_chat_session(session)
-                session["messages"].append(
-                    {"id": user_msg_id, "role": "user", "content": prompt, "raw_last_user_fingerprint": raw_last_user_fingerprint}
-                )
-                session["messages"].append(assistant_message)
-                debug_print(f"💾 Updated existing session for conversation {conversation_id}")
-
             # Build message object with reasoning, tool_calls, and citations if present
             parsed_tool_calls: list[dict] = []
             final_text = response_text.strip()
@@ -6133,6 +6106,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     detail="Upstream returned an empty completion (no content, no tool calls).",
                 )
 
+            _save_turn(response_text, reasoning_text, citations)
             final_response = {
                 "id": f"chatcmpl-{uuid.uuid4()}",
                 "object": "chat.completion",

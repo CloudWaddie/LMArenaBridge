@@ -131,6 +131,10 @@ Configure this in `/dashboard` (**Battle-free Sessions**) or via `bid_dodge_turn
 | `userscript_proxy_secret` | — | auto-generated on first start | Shared secret required by `/api/v1/userscript/poll` and `/push` (`X-LMBridge-Secret` header) |
 | `api_keys` | — | `[]` | Client API keys with per-key RPM rate limits |
 
+External helpers are opt-in. For video frame extraction, set `LMAB_FFMPEG_PATH` to the absolute path of a trusted, patched FFmpeg installation. For the optional local vault adapter on Unix, set `ARENA_VAULT_DIR` only to a private directory you control: its `bin/arena_browser_login.py` runs as the bridge user. Neither helper is downloaded by the bridge.
+
+Tool calls are suggestions from an untrusted upstream model. The bridge checks the tool name and call envelope but cannot verify intent. Clients must validate arguments, isolate tool execution, and require approval before sensitive actions, including when a prompt includes a document or tool result.
+
 See [`CLAUDE.md`](CLAUDE.md) for architecture details, transport fallback order, and test commands.
 
 ---

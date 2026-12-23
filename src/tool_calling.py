@@ -190,25 +190,52 @@ def _compact_tool_block(prompt: str, level: int = 1) -> str:
     except Exception:
         return prompt
 
-    def shrink(obj, depth=0, key=None, in_params=False):
-        if isinstance(obj, str):
-            # Only `description` values may be truncated: truncating enum
-            # values, names, defaults, etc. would invent invalid values.
-            if key == "description" and len(obj) > 240:
-                return obj[:240] + "…"
-            return obj
-        if isinstance(obj, dict):
-            out = {}
-            for k, v in obj.items():
-                if level >= 2 and in_params and k in ("description", "examples", "default"):
-                    continue
-                out[k] = shrink(v, depth + 1, key=k, in_params=in_params or k == "parameters")
-            return out
-        if isinstance(obj, list):
-            return [shrink(v, depth + 1, key=key, in_params=in_params) for v in obj]
-        return obj
+    schema_maps = {
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "dependencies",
+    }
+    subschemas = {
+        "items",
+        "prefixItems",
+        "additionalItems",
+        "contains",
+        "unevaluatedItems",
+        "additionalProperties",
+        "unevaluatedProperties",
+        "propertyNames",
+        "contentSchema",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "not",
+        "if",
+        "then",
+        "else",
+    }
 
-    compact = json.dumps(shrink(specs), ensure_ascii=False, separators=(",", ":"))
+    def shrink(obj, *, is_tool=False):
+        if isinstance(obj, list):
+            return [shrink(v, is_tool=is_tool) for v in obj]
+        if not isinstance(obj, dict):
+            return obj
+        out = {}
+        for k, v in obj.items():
+            if level >= 2 and not is_tool and k in ("description", "examples", "default"):
+                continue
+            if k == "description" and isinstance(v, str) and len(v) > 240:
+                v = v[:240] + "…"
+            elif k in schema_maps and isinstance(v, dict):
+                v = {name: shrink(schema) for name, schema in v.items()}
+            elif (is_tool and k == "parameters") or k in subschemas:
+                v = shrink(v)
+            out[k] = v
+        return out
+
+    compact = json.dumps(shrink(specs, is_tool=True), ensure_ascii=False, separators=(",", ":"))
     return prompt[:start] + compact + prompt[start + end:]
 
 

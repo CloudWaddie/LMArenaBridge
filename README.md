@@ -73,7 +73,7 @@ curl http://localhost:5102/api/v1/chat/completions \
 
 Every API request must carry one of the configured keys, as either `Authorization: Bearer <api-key>` or `x-api-key: <api-key>` (the latter is what the Anthropic SDK sends to `/api/v1/messages`). Calls without a valid key are rejected with `401`.
 
-On first start the bridge generates a key if you have none and prints it to the console, so there is always something to authenticate with. The key is also listed in `/dashboard`. If you deliberately remove every key, the API is open again until the process restarts and reproduces a key — so keep at least one configured.
+On first start the bridge generates a key if you have none and prints it to the console, so there is always something to authenticate with. The key is also listed in `/dashboard`. The dashboard refuses to delete the last configured key, since without one the API would accept anonymous traffic; edit `config.json` directly only if you accept that risk, and the next restart re-provisions a key anyway.
 
 The same first start provisions a `userscript_proxy_secret` in `config.json`. Every call to the userscript-proxy endpoints (`/api/v1/userscript/poll` and `/api/v1/userscript/push`) must carry it in an `X-LMBridge-Secret` header — paste the generated value into your userscript. With no secret configured those endpoints are open, so don't remove it.
 

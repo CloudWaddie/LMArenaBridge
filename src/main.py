@@ -1021,7 +1021,7 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
                 or not upload_data.get("uploadUrl")
                 or not upload_data.get("key")
             ):
-                debug_print(f"❌ Failed to get upload URL: {response.text[:200]}")
+                debug_print(f"Failed to get upload URL: HTTP {response.status_code}")
                 return None
 
             upload_url = upload_data["uploadUrl"]
@@ -1072,11 +1072,11 @@ async def upload_image_to_lmarena(image_data: bytes, mime_type: str, filename: s
         try:
             download_data = response.json()
             if not isinstance(download_data, dict) or not download_data.get("url"):
-                debug_print(f"❌ Failed to get download URL: {response.text[:200]}")
+                debug_print(f"Failed to get download URL: HTTP {response.status_code}")
                 return None
 
             download_url = download_data["url"]
-            debug_print(f"✅ Got signed download URL: {download_url[:100]}...")
+            debug_print("Received signed download URL.")
 
             # Cache the uploaded image by MD5 to avoid redundant uploads.
             expiry_ts = _get_signed_url_expiry(download_url)
@@ -1131,161 +1131,33 @@ def _coerce_message_content_to_text(content) -> str:
     return str(content)
 
 
-_SESSION_KEY_VOLATILE_RE = re.compile(
-    r"(^\s*(cwd|current working directory|working directory|date|time|timestamp)\b.*$)"
-    r"|(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-
-def _normalize_session_key_text(text: str) -> str:
-    """Strip per-turn volatile lines (timestamps, cwd) before session hashing.
-
-    Harnesses inject these into system/first-user templates; without
-    normalization every such change forks a new Arena session. Content lines
-    are otherwise preserved verbatim (only trailing whitespace trimmed).
-    """
-    cleaned = _SESSION_KEY_VOLATILE_RE.sub("", str(text or ""))
-    lines = [ln.rstrip() for ln in cleaned.splitlines()]
-    return "\n".join(ln for ln in lines if ln.strip() or True).strip()
+def _fingerprint(value) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def _derive_conversation_id(api_key: str, model_public_name: str, messages) -> str:
-    """Stable thread id from api_key + model + FULL system text + FULL first user text.
-
-    The old derivation truncated the first user message to 100 chars; agent
-    harnesses (towa) send an identical templated first user message on every
-    thread, so distinct threads collided into one Arena session. System +
-    first-user text are unchanged across turns of a thread, so this stays
-    stable. Fail-safe: any error falls back to the legacy derivation.
-    """
-    try:
-        system_text = "\n\n".join(
-            _coerce_message_content_to_text(m.get("content"))
-            for m in (messages or [])
-            if isinstance(m, dict) and m.get("role") == "system"
-        )
-        first_user_text = ""
-        for m in messages or []:
-            if isinstance(m, dict) and m.get("role") == "user":
-                first_user_text = _coerce_message_content_to_text(m.get("content"))
-                break
-        material = "\x00".join(
-            [
-                str(api_key),
-                str(model_public_name),
-                _normalize_session_key_text(system_text),
-                _normalize_session_key_text(first_user_text),
-            ]
-        )
-        return hashlib.sha256(material.encode()).hexdigest()[:16]
-    except Exception:
-        try:
-            first_user = str(
-                next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
-            )
-        except Exception:
-            first_user = ""
-        return hashlib.sha256(
-            f"{api_key}_{model_public_name}_{first_user[:100]}".encode()
-        ).hexdigest()[:16]
+    instructions = [m for m in messages if m["role"] in ("system", "developer")]
+    first_user = next((m for m in messages if m["role"] == "user"), None)
+    return _fingerprint([api_key, model_public_name, instructions, first_user])[:32]
 
 
-def _raw_last_user_fingerprint(messages) -> str:
-    """Hash of the coerced text of the last incoming *user* message (raw, pre-truncation)."""
-    try:
-        for m in reversed(messages or []):
-            if isinstance(m, dict) and m.get("role") == "user":
-                text = _coerce_message_content_to_text(m.get("content"))
-                return hashlib.sha256(text.encode()).hexdigest()
-    except Exception:
-        pass
-    return ""
-
-
-def _texts_prefix_consistent(stored_text: str, incoming_text: str) -> bool:
-    """Containment-based equality: stored user entries hold the *built* prompt
-    (system/header/history wrappers, possibly middle-truncated), so exact
-    equality with the raw incoming text is too strict. Truncation markers
-    make an index unverifiable -> treat as consistent."""
-    if not stored_text or not incoming_text:
+def _matches_turn(session, turns, request_fingerprint):
+    if session.get("request_fingerprint") == request_fingerprint:
         return True
-    if stored_text == incoming_text or incoming_text in stored_text or stored_text in incoming_text:
-        return True
-    if "[...proxy truncated" in stored_text or "[...proxy truncated" in incoming_text:
-        return True
-    if len(incoming_text) > 400 and (
-        incoming_text[:200] in stored_text or incoming_text[-200:] in stored_text
-    ):
-        return True
-    return len(stored_text) > 400 and (
-        stored_text[:200] in incoming_text or stored_text[-200:] in incoming_text
+    if len(turns) < 3 or turns[-1]["role"] != "user" or turns[-2]["role"] != "assistant":
+        return False
+    if any(m.get("tool_calls") or m["role"] == "tool" for m in turns):
+        return False
+    stored = session.get("messages", [])
+    if len(stored) < 2 or stored[-1].get("role") != "assistant":
+        return False
+    if turns[-2].get("content") != stored[-1].get("content"):
+        return False
+    return session.get("turn_fingerprint") == _fingerprint(turns[:-2]) or (
+        len(stored) == 2 and len(turns) == 3 and turns[0]["role"] == "user"
     )
-
-
-def _stored_session_is_prefix_consistent(session, messages) -> bool:
-    """Guard against conversation-id collisions: True iff stored history looks
-    like a prefix of the incoming non-system history. Fail-safe (True) on any
-    doubt/exception so current behaviour is preserved."""
-    try:
-        if not isinstance(session, dict):
-            return True
-        stored = [m for m in (session.get("messages") or []) if isinstance(m, dict)]
-        incoming = [
-            m
-            for m in (messages or [])
-            if isinstance(m, dict) and m.get("role") in ("user", "assistant")
-        ]
-        if not stored or not incoming:
-            return True
-        comparable = [
-            (s, i)
-            for s, i in zip(stored, incoming, strict=False)
-            if str(s.get("role") or "") == str(i.get("role") or "")
-        ]
-        if not comparable:
-            return True
-        if all(
-            _texts_prefix_consistent(
-                str(s.get("content") or ""), _coerce_message_content_to_text(i.get("content"))
-            )
-            for s, i in comparable
-        ):
-            return True
-        # Sliding-window / harness-compacted histories: align from the END.
-        # Consistent if the last K stored entries match the last K incoming
-        # entries pairwise (roles equal + text containment).
-        k = min(len(stored), len(incoming), 5)
-        if k >= 2:
-            tail_pairs = list(zip(stored[-k:], incoming[-k:], strict=True))
-            if all(
-                str(s.get("role") or "") == str(i.get("role") or "")
-                and _texts_prefix_consistent(
-                    str(s.get("content") or ""), _coerce_message_content_to_text(i.get("content"))
-                )
-                for s, i in tail_pairs
-            ):
-                return True
-        # Index alignment may be off if the client trims/slides its history
-        # window: accept if stored texts match incoming as a subsequence.
-        stored_user_texts = [
-            str(s.get("content") or "") for s in stored if s.get("role") in ("user", "assistant")
-        ]
-        incoming_texts = [_coerce_message_content_to_text(i.get("content")) for i in incoming]
-        pos = 0
-        for stext in stored_user_texts:
-            matched = False
-            while pos < len(incoming_texts):
-                itext = incoming_texts[pos]
-                pos += 1
-                if _texts_prefix_consistent(stext, itext):
-                    matched = True
-                    break
-            if not matched:
-                return False
-        return True
-    except Exception:
-        return True
 
 
 class _ArchiveBudget:
@@ -3560,6 +3432,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # Parse request body with error handling
         try:
             body = await request.json()
+        except HTTPException:
+            raise
         except json.JSONDecodeError as e:
             debug_print(f"❌ Invalid JSON in request body: {e}")
             raise HTTPException(
@@ -3709,25 +3583,15 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # one evaluation session. Must happen before process_message_content so
         # attachment processing uses the same capabilities as the payload.
         conversation_id = _derive_conversation_id(api_key["key"], model_public_name, messages)
-        # Fingerprint of the raw last user message, stored on the session user
-        # entries at save time; lets retry detection survive prompt truncation.
-        raw_last_user_fingerprint = _raw_last_user_fingerprint(messages)
+        non_system_messages = [m for m in messages if m["role"] not in ("system", "developer")]
+        request_fingerprint = _fingerprint([messages, body.get("tools"), body.get("tool_choice")])
         per_key_sessions = chat_sessions.setdefault(api_key["key"], {})
         # Touch the conversation in use so FIFO eviction never drops it, then enforce bounds.
         if conversation_id in per_key_sessions:
             per_key_sessions[conversation_id] = per_key_sessions.pop(conversation_id)
         _prune_chat_sessions(per_key_sessions)
         session = per_key_sessions.get(conversation_id)
-        # Prefix-consistency guard: if a different thread collided into this
-        # conversation_id, its stored history will not match the incoming
-        # history. Drop the session so we create a fresh Arena conversation
-        # (full history is then sent in the prompt) instead of posting into
-        # the wrong Arena session. The stale entry is overwritten at save.
-        if session and not _stored_session_is_prefix_consistent(session, messages):
-            debug_print(
-                f"⚠️  Session {conversation_id} history is not prefix-consistent with "
-                "incoming messages (possible conversation-id collision); treating as new session"
-            )
+        if session and not _matches_turn(session, non_system_messages, request_fingerprint):
             session = None
         if session and session.get("model") == model_public_name and session.get("model_id"):
             _saved_caps = session.get("model_capabilities") or {}
@@ -3787,14 +3651,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # Compute follow-up state BEFORE processing content: on a follow-up
         # Arena already holds earlier-turn files, so earlier attachments are
         # only collected for new sessions (below).
-        non_system_messages = [m for m in messages if m.get("role") != "system"]
-        stored_count = len(session.get("messages", [])) if isinstance(session, dict) else 0
-        # Only treat as an Arena follow-up when Arena already holds the prior turns.
-        is_followup_session = (
-            bool(session)
-            and len(non_system_messages) > 1
-            and stored_count >= len(non_system_messages) - 1
-        )
+        is_followup_session = bool(session) and len(non_system_messages) > 1
 
         # Process last message content (may include images)
         try:
@@ -3953,60 +3810,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         retry_assistant = None
         retry_message_id = None
 
-        if session and len(session.get("messages", [])) >= 2:
-            stored_messages = session["messages"]
-            # Check if last stored message is from user with same content.
-            # Prompt equality alone misses retries after prompt-fit truncation
-            # (stored truncated prompt != client-resent full prompt), so also
-            # compare the fingerprint of the raw last user message. Old
-            # sessions without the field simply skip the fingerprint check.
-            _last_stored = stored_messages[-1] if isinstance(stored_messages[-1], dict) else {}
-            # Fingerprint alone is not enough: identical raw user text with a
-            # changed built prompt (e.g. tool mode toggled between attempts)
-            # is a new request, not a retry. Require the built-prompt head to
-            # match too (truncation preserves the head, mode changes don't).
-            _fp_match_last = (
-                bool(raw_last_user_fingerprint)
-                and _last_stored.get("role") == "user"
-                and _last_stored.get("raw_last_user_fingerprint") == raw_last_user_fingerprint
-                and str(_last_stored.get("content", ""))[:200] == prompt[:200]
-            )
-            if (
-                stored_messages[-1]["role"] == "user" and stored_messages[-1]["content"] == prompt
-            ) or _fp_match_last:
-                # This is a retry - client sent same message again without assistant response
-                user_msg_id = _last_stored["id"]
-                retry_message_id = stored_messages[-1]["id"]
-                # Get the assistant message ID that needs to be regenerated
-                if len(stored_messages) >= 2 and stored_messages[-2]["role"] == "assistant":
-                    # There was a previous assistant response - we'll retry that one
-                    retry_message_id = stored_messages[-2]["id"]
-                    debug_print(
-                        f"🔁 RETRY DETECTED - Regenerating assistant message {retry_message_id}"
-                    )
-            elif (
-                _last_stored.get("role") == "assistant"
-                and len(stored_messages) >= 2
-                and isinstance(stored_messages[-2], dict)
-                and stored_messages[-2].get("role") == "user"
-                and bool(raw_last_user_fingerprint)
-                and stored_messages[-2].get("raw_last_user_fingerprint")
-                == raw_last_user_fingerprint
-                and str(stored_messages[-2].get("content", ""))[:200] == prompt[:200]
-                and len(non_system_messages) <= len(stored_messages)
-            ):
-                # Client resent the same final user turn (e.g. never saw the
-                # reply) and stored history ends with its assistant reply. The
-                # stored user prompt may have been truncated, so the raw-text
-                # fingerprint -- not prompt equality -- identifies the retry.
-                # The length guard prevents a genuinely new identical turn
-                # (which would make incoming longer than stored) matching.
-                user_msg_id = stored_messages[-2]["id"]
-                retry_assistant = _last_stored
-                retry_message_id = _last_stored.get("id")
-                debug_print(
-                    f"🔁 RETRY DETECTED (fingerprint) - Regenerating assistant message {retry_message_id}"
-                )
+        if session and session.get("request_fingerprint") == request_fingerprint:
+            history = session["messages"]
+            if len(history) >= 2 and history[-2]["content"] == prompt:
+                user_msg_id = history[-2]["id"]
+                retry_assistant = history[-1]
+                retry_message_id = retry_assistant["id"]
+            else:
+                session = None
 
         if retry_message_id:
             model_msg_id = retry_message_id
@@ -4089,7 +3900,6 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 "id": user_msg_id,
                 "role": "user",
                 "content": prompt,
-                "raw_last_user_fingerprint": raw_last_user_fingerprint,
             }
             if not session:
                 per_key_sessions[conversation_id] = {
@@ -4105,6 +3915,12 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 session["messages"].extend([user_message, assistant_message])
                 _touch_chat_session(session)
                 debug_print(f"💾 Updated existing session for conversation {conversation_id}")
+            if session and per_key_sessions.get(conversation_id) is not session:
+                return
+            per_key_sessions[conversation_id]["request_fingerprint"] = request_fingerprint
+            per_key_sessions[conversation_id]["turn_fingerprint"] = _fingerprint(
+                non_system_messages
+            )
             _prune_chat_sessions(per_key_sessions)
 
         debug_print("\n🚀 Making API request to LMArena...")

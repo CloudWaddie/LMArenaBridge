@@ -545,7 +545,9 @@ async def bounded_camoufox(camoufox_cm):
             camoufox_launch_semaphore.release()
 
 
-async def launch_persistent_context_with_retry(playwright, *, attempts: int = 3, delay_seconds: float = 3.0, **kwargs):
+async def launch_persistent_context_with_retry(
+    playwright, *, attempts: int = 3, delay_seconds: float = 3.0, **kwargs
+):
     """Launch a persistent Chrome context, retrying while another instance holds the profile.
 
     Two concurrent launches on the same user-data-dir fail with
@@ -559,7 +561,9 @@ async def launch_persistent_context_with_retry(playwright, *, attempts: int = 3,
         except Exception as e:
             last_exc = e
             message = str(e)
-            retryable = ("closed" in message) or ("in use" in message.lower()) or ("Singleton" in message)
+            retryable = (
+                ("closed" in message) or ("in use" in message.lower()) or ("Singleton" in message)
+            )
             if attempt == max(1, int(attempts)) - 1 or not retryable:
                 raise
             await asyncio.sleep(float(delay_seconds))

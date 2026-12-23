@@ -12,10 +12,10 @@ import unittest
 from unittest import mock
 
 from src.main import (
-    _StreamWatchdogTimeout,
     _aiter_with_stream_watchdog,
     _is_stream_content_line,
     _stream_watchdog_timeout,
+    _StreamWatchdogTimeout,
 )
 
 
@@ -39,9 +39,9 @@ class TestIsStreamContentLine(unittest.TestCase):
             "   ",
             ": keep-alive",
             ": ping",
-            "a1:{\"model\":\"x\"}",
-            "a0:\"\"",
-            "ag:\"\"",
+            'a1:{"model":"x"}',
+            'a0:""',
+            'ag:""',
             "a0:",
             "not a stream line",
         ):
@@ -49,13 +49,13 @@ class TestIsStreamContentLine(unittest.TestCase):
 
     def test_real_output_is_content(self) -> None:
         for line in (
-            "a0:\"hello\"",
-            "ag:\"thinking\"",
-            "a2:{\"url\":\"https://example.com/i.png\"}",
-            "ak:{\"url\":\"https://example.com/f.mp4\"}",
-            "ac:[{\"url\":\"https://example.com\"}]",
-            "a3:{\"error\":\"boom\"}",
-            "ad:{\"finishReason\":\"stop\"}",
+            'a0:"hello"',
+            'ag:"thinking"',
+            'a2:{"url":"https://example.com/i.png"}',
+            'ak:{"url":"https://example.com/f.mp4"}',
+            'ac:[{"url":"https://example.com"}]',
+            'a3:{"error":"boom"}',
+            'ad:{"finishReason":"stop"}',
             '{"choices":[{"delta":{"content":"hi"}}]}',
         ):
             self.assertTrue(_is_stream_content_line(line), line)
@@ -63,19 +63,21 @@ class TestIsStreamContentLine(unittest.TestCase):
 
 class TestWatchdogTimeoutResolution(unittest.TestCase):
     def test_env_overrides_config(self) -> None:
-        with mock.patch.dict(os.environ, {"LM_TEST_TIMEOUT": "42"}):
-            with mock.patch(
+        with (
+            mock.patch.dict(os.environ, {"LM_TEST_TIMEOUT": "42"}),
+            mock.patch(
                 "src.main.get_config",
                 return_value={"stream_first_delta_timeout_seconds": 99},
-            ):
-                self.assertEqual(
-                    _stream_watchdog_timeout(
-                        "LM_TEST_TIMEOUT",
-                        120,
-                        config_key="stream_first_delta_timeout_seconds",
-                    ),
-                    42,
-                )
+            ),
+        ):
+            self.assertEqual(
+                _stream_watchdog_timeout(
+                    "LM_TEST_TIMEOUT",
+                    120,
+                    config_key="stream_first_delta_timeout_seconds",
+                ),
+                42,
+            )
 
     def test_config_used_when_env_missing(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -115,7 +117,7 @@ class TestStreamWatchdog(unittest.IsolatedAsyncioTestCase):
     async def test_metadata_trickle_does_not_mask_stall(self) -> None:
         with self.assertRaises(_StreamWatchdogTimeout) as ctx:
             await _collect(
-                _trickle(["a1:{\"model\":\"x\"}"]),
+                _trickle(['a1:{"model":"x"}']),
                 first_token_timeout=0.3,
                 idle_timeout=0.3,
             )
@@ -123,10 +125,10 @@ class TestStreamWatchdog(unittest.IsolatedAsyncioTestCase):
 
     async def test_idle_timeout_after_content(self) -> None:
         async def _once_then_metadata():
-            yield "a0:\"hi\""
+            yield 'a0:"hi"'
             for _ in range(100):
                 await asyncio.sleep(0.02)
-                yield "a1:{\"seq\":1}"
+                yield 'a1:{"seq":1}'
 
         with self.assertRaises(_StreamWatchdogTimeout) as ctx:
             await _collect(
@@ -138,22 +140,18 @@ class TestStreamWatchdog(unittest.IsolatedAsyncioTestCase):
 
     async def test_content_stream_completes(self) -> None:
         async def _stream():
-            for line in ("a0:\"hel\"", "a0:\"lo\"", "ad:{\"finishReason\":\"stop\"}"):
+            for line in ('a0:"hel"', 'a0:"lo"', 'ad:{"finishReason":"stop"}'):
                 await asyncio.sleep(0.01)
                 yield line
 
-        out = await _collect(
-            _stream(), first_token_timeout=0.5, idle_timeout=0.5
-        )
-        self.assertEqual(
-            out, ["a0:\"hel\"", "a0:\"lo\"", "ad:{\"finishReason\":\"stop\"}"]
-        )
+        out = await _collect(_stream(), first_token_timeout=0.5, idle_timeout=0.5)
+        self.assertEqual(out, ['a0:"hel"', 'a0:"lo"', 'ad:{"finishReason":"stop"}'])
 
     async def test_slow_but_alive_content_is_not_killed(self) -> None:
         async def _slow():
             for _ in range(4):
                 await asyncio.sleep(0.1)
-                yield "a0:\"x\""
+                yield 'a0:"x"'
 
         out = await _collect(_slow(), first_token_timeout=0.3, idle_timeout=0.3)
         self.assertEqual(len(out), 4)
@@ -164,7 +162,7 @@ class TestStreamWatchdog(unittest.IsolatedAsyncioTestCase):
         async def _metadata_forever():
             while True:
                 await asyncio.sleep(0.02)
-                yield "a1:{\"seq\":1}"
+                yield 'a1:{"seq":1}'
 
         deadline = time.monotonic() + 0.4
         with self.assertRaises(_StreamWatchdogTimeout) as ctx:
@@ -181,10 +179,10 @@ class TestStreamWatchdog(unittest.IsolatedAsyncioTestCase):
         """Once content arrives, a long answer is bounded by idle, not the deadline."""
 
         async def _stream():
-            yield "a0:\"hel\""
+            yield 'a0:"hel"'
             for _ in range(4):
                 await asyncio.sleep(0.15)
-                yield "a0:\"lo\""
+                yield 'a0:"lo"'
 
         out = await _collect(
             _stream(),

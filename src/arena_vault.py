@@ -100,7 +100,8 @@ def vault_config() -> dict:
 def account_slugs() -> list[str]:
     try:
         return sorted(
-            d for d in os.listdir(_accounts_dir())
+            d
+            for d in os.listdir(_accounts_dir())
             if os.path.isdir(os.path.join(_accounts_dir(), d))
         )
     except OSError:
@@ -112,7 +113,10 @@ def load_account(slug: str) -> dict:
     return {
         "slug": slug,
         "email": _read_text(os.path.join(base, "email")),
-        "has_password": bool(os.path.isfile(os.path.join(base, "google-password")) and os.path.getsize(os.path.join(base, "google-password"))),
+        "has_password": bool(
+            os.path.isfile(os.path.join(base, "google-password"))
+            and os.path.getsize(os.path.join(base, "google-password"))
+        ),
         "token": _read_text(os.path.join(base, "arena-token")),
         "meta": _read_json(os.path.join(base, "meta.json")),
     }
@@ -123,8 +127,7 @@ def vault_available() -> bool:
     if not os.environ.get("ARENA_VAULT_DIR") or fcntl is None or not os.path.isfile(_helper_path()):
         return False
     return any(
-        acc["email"] and acc["has_password"]
-        for acc in (load_account(s) for s in account_slugs())
+        acc["email"] and acc["has_password"] for acc in (load_account(s) for s in account_slugs())
     )
 
 
@@ -135,7 +138,7 @@ def token_info(token: str) -> dict:
     raw = str(token or "").strip()
     if not raw:
         return out
-    body = raw[len("base64-"):] if raw.startswith("base64-") else raw
+    body = raw[len("base64-") :] if raw.startswith("base64-") else raw
     body += "=" * (-len(body) % 4)
     try:
         outer = json.loads(base64.urlsafe_b64decode(body))
@@ -274,10 +277,14 @@ async def _run_helper(account: dict) -> int:
         proc = await _spawn(
             sys.executable,
             _helper_path(),
-            "--slug", account["slug"],
-            "--port", str(port),
-            "--mode", "password",
-            "--vault", vault,
+            "--slug",
+            account["slug"],
+            "--port",
+            str(port),
+            "--mode",
+            "password",
+            "--vault",
+            vault,
             stdout=logf,
             stderr=logf,
             env=env,
@@ -321,8 +328,10 @@ async def login_via_vault(
             from .auth import has_usable_signed_in_auth_token
 
             if has_usable_signed_in_auth_token(config, excluded):
-                _debug("browser sign-in skipped: a live Arena session is still in the pool "
-                       "(a Chrome refresh would revoke it).")
+                _debug(
+                    "browser sign-in skipped: a live Arena session is still in the pool "
+                    "(a Chrome refresh would revoke it)."
+                )
                 return None
         except Exception:
             pass
@@ -339,15 +348,21 @@ async def login_via_vault(
                 return None
             account = pick_account()
             if account is None:
-                _update_state(last_attempt_at=int(time.time()), last_result="no_account",
-                              next_allowed_at=int(time.time()) + cooldown_seconds())
+                _update_state(
+                    last_attempt_at=int(time.time()),
+                    last_result="no_account",
+                    next_allowed_at=int(time.time()) + cooldown_seconds(),
+                )
                 _debug("browser sign-in skipped: no vault account with a password.")
                 return None
 
             started = int(time.time())
-            _update_state(last_attempt_at=started, last_account=account["slug"],
-                          last_result="running",
-                          next_allowed_at=started + cooldown_seconds())
+            _update_state(
+                last_attempt_at=started,
+                last_account=account["slug"],
+                last_result="running",
+                next_allowed_at=started + cooldown_seconds(),
+            )
             _debug(f"starting browser sign-in for {account['slug']} after {reason}.")
             rc = await _run_helper(account)
 
@@ -365,8 +380,10 @@ async def login_via_vault(
                 failures = _account_failures()
                 failures.pop(account["slug"], None)
                 _update_state(
-                    last_attempt_at=started, last_account=account["slug"],
-                    last_result="ok", last_success_at=now,
+                    last_attempt_at=started,
+                    last_account=account["slug"],
+                    last_result="ok",
+                    last_success_at=now,
                     # Even after a success, keep the hard floor between browser
                     # logins: a token that dies instantly must not reopen Chrome
                     # on every request.
@@ -385,9 +402,13 @@ async def login_via_vault(
             # turn.
             failures = _account_failures()
             failures[account["slug"]] = now
-            _update_state(last_attempt_at=started, last_account=account["slug"],
-                          last_result=result, next_allowed_at=now + cooldown,
-                          failed_accounts=failures)
+            _update_state(
+                last_attempt_at=started,
+                last_account=account["slug"],
+                last_result=result,
+                next_allowed_at=now + cooldown,
+                failed_accounts=failures,
+            )
             _debug(
                 f"browser sign-in for {account['slug']} ended with rc={rc} ({result}); "
                 f"next attempt in {cooldown}s."

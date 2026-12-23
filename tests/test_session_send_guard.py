@@ -65,5 +65,5 @@ class TestSessionSendGuard(BaseBridgeTest):
         with self.assertRaises(ValueError):
             async with self.main.SessionSendGuard(cm):
                 raise ValueError("inside")
-        (exc_type, _exc, _tb), = cm.exited
+        ((exc_type, _exc, _tb),) = cm.exited
         self.assertIs(exc_type, ValueError)

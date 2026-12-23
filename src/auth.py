@@ -1354,9 +1354,7 @@ async def relogin_arena_account(
             _AUTO_RELOGIN_LAST_FAILED_AT
             and now - _AUTO_RELOGIN_LAST_FAILED_AT < AUTO_RELOGIN_FAILURE_COOLDOWN_SECONDS
         ):
-            _m().debug_print(
-                "🔐 Auto re-login skipped: the previous attempt failed recently."
-            )
+            _m().debug_print("🔐 Auto re-login skipped: the previous attempt failed recently.")
             return None
 
         cfg = _m().get_config()
@@ -1428,9 +1426,7 @@ async def relogin_arena_account(
                     timeout=AUTO_RELOGIN_BROWSER_TIMEOUT_SECONDS,
                 )
             except Exception as exc:
-                _m().debug_print(
-                    f"⚠️ Arena browser sign-in failed: {type(exc).__name__}: {exc}"
-                )
+                _m().debug_print(f"⚠️ Arena browser sign-in failed: {type(exc).__name__}: {exc}")
                 token = None
 
         token = str(token or "").strip()
@@ -1605,9 +1601,7 @@ async def refresh_expiring_auth_tokens(
     excluded = set(exclude_tokens or set())
     prefer = str(prefer_token or "").strip()
     refreshed: list[str] = []
-    deadline = (
-        time.monotonic() + float(timeout_seconds) if timeout_seconds is not None else None
-    )
+    deadline = time.monotonic() + float(timeout_seconds) if timeout_seconds is not None else None
 
     def _expiry(token: str) -> int:
         try:
@@ -1905,9 +1899,7 @@ def remove_auth_token(token: str, force: bool = False):
         prune_enabled = config.get("prune_invalid_tokens", False)
 
         if not prune_enabled and not force:
-            _m().debug_print(
-                f"🔒 Token failed but pruning is disabled. Keep in config: {token[:20]}..."
-            )
+            _m().debug_print("Token failed but pruning is disabled.")
             return
 
         auth_tokens = config.get("auth_tokens", [])
@@ -1915,6 +1907,6 @@ def remove_auth_token(token: str, force: bool = False):
             auth_tokens.remove(token)
             config["auth_tokens"] = auth_tokens
             _m().save_config(config, preserve_auth_tokens=False)
-            _m().debug_print(f"🗑️  Removed expired token from list: {token[:20]}...")
+            _m().debug_print("Removed expired session.")
     except Exception as e:
         _m().debug_print(f"⚠️  Error removing auth token: {e}")

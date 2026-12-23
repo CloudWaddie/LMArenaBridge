@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .browser_utils import bounded_camoufox
+from .chrome_pool import ChromePoolBusyError
 
 
 def _m():
@@ -560,7 +561,8 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                         actual_token = ""
                         for group in groups.values():
                             joined = group["base"] + "".join(
-                                group["chunks"][k] for k in sorted(group["chunks"]))
+                                group["chunks"][k] for k in sorted(group["chunks"])
+                            )
                             if len(joined) > len(actual_token):
                                 actual_token = joined
 
@@ -684,6 +686,8 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                         continue
                     raise
             return None
+    except ChromePoolBusyError:
+        raise
     except Exception as e:
         _m().debug_print(f"⚠️ Chrome reCAPTCHA retrieval failed: {e}")
         return None
@@ -793,17 +797,15 @@ async def get_recaptcha_v3_token() -> str | None:
         if chrome_token:
             _m().RECAPTCHA_TOKEN = chrome_token
             _m().RECAPTCHA_EXPIRY = datetime.now(timezone.utc) + timedelta(seconds=110)
-            _m().debug_print(
-                f"✅ Token captured in Chrome pool ({len(chrome_token)} chars)"
-            )
+            _m().debug_print(f"✅ Token captured in Chrome pool ({len(chrome_token)} chars)")
             return chrome_token
 
         # Fallback: mint inside the long-lived proxy browser (same arena session).
         proxy_mint_token = ""
         try:
-            proxy_mint_token = await _m().mint_recaptcha_via_proxy_browser(
-                timeout_seconds=30.0
-            ) or ""
+            proxy_mint_token = (
+                await _m().mint_recaptcha_via_proxy_browser(timeout_seconds=30.0) or ""
+            )
         except Exception as e:
             _m().debug_print(f"  ⚠️ Proxy-browser mint failed: {e}")
         if proxy_mint_token:
@@ -992,6 +994,8 @@ async def get_recaptcha_v3_token() -> str | None:
                 _m().debug_print("❌ No token returned from reCAPTCHA.")
                 return None
 
+    except ChromePoolBusyError:
+        raise
     except Exception as e:
         _m().debug_print(f"❌ Unexpected error: {e}")
         return None
@@ -1117,6 +1121,9 @@ async def _refresh_recaptcha_token_locked(force_new: bool = False):
             )
         mint_timeout = max(10.0, min(mint_timeout, 120.0))
         new_token = await asyncio.wait_for(get_recaptcha_v3_token(), timeout=mint_timeout)
+    except ChromePoolBusyError:
+        _m().debug_print("Browser profile busy; no challenge attempted.")
+        return None
     except asyncio.TimeoutError:
         _m().debug_print(
             f"❌ Recaptcha mint timed out after {mint_timeout:.0f}s; giving up on this mint."

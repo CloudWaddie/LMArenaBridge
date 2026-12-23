@@ -652,9 +652,7 @@ async def mint_recaptcha_via_proxy_browser(timeout_seconds: float = 30.0) -> str
     if _PROXY_BROWSER_CONTEXT is None:
         return None
     try:
-        token = await asyncio.wait_for(
-            _mint_in_proxy_context(), timeout=float(timeout_seconds)
-        )
+        token = await asyncio.wait_for(_mint_in_proxy_context(), timeout=float(timeout_seconds))
     except asyncio.TimeoutError:
         _m().debug_print("🦊 Camoufox proxy: mint timed out.")
         return None
@@ -1296,9 +1294,7 @@ async def fetch_lmarena_stream_via_chrome(
             # Apply to the current on-disk config: `config` was loaded before browser I/O and
             # may predate dashboard edits (credentials, proxy) made while we awaited.
             disk_cfg = _m().get_config()
-            if _m()._upsert_browser_session_into_config(
-                disk_cfg, fresh_cookies, user_agent=ua_now
-            ):
+            if _m()._upsert_browser_session_into_config(disk_cfg, fresh_cookies, user_agent=ua_now):
                 _m().save_config(disk_cfg)
         except Exception:
             pass
@@ -2015,7 +2011,7 @@ _WORKER_BACKOFF_MAX_SECONDS = 300.0
 def _worker_backoff_seconds(consecutive_failures: int) -> float:
     """Bounded exponential delay between Camoufox worker relaunch attempts."""
     failures = max(0, int(consecutive_failures))
-    return min(5.0 * (2 ** failures), _WORKER_BACKOFF_MAX_SECONDS)
+    return min(5.0 * (2**failures), _WORKER_BACKOFF_MAX_SECONDS)
 
 
 async def camoufox_proxy_worker():
@@ -2075,9 +2071,7 @@ async def camoufox_proxy_worker():
                     # Checked between jobs (top of the loop), never mid-request.
                     try:
                         max_lifetime = float(
-                            _m().get_config().get(
-                                "camoufox_proxy_max_lifetime_seconds", 3600
-                            )
+                            _m().get_config().get("camoufox_proxy_max_lifetime_seconds", 3600)
                         )
                     except Exception:
                         max_lifetime = 3600.0

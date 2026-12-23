@@ -38,6 +38,11 @@ from .browser_utils import (
 ROLES = ("mint", "fetch")
 DEFAULT_MAX_LIFETIME_SECONDS = 3600.0
 PROBE_TIMEOUT_SECONDS = 5.0
+MINT_QUEUE_TIMEOUT_SECONDS = 3.0
+
+
+class ChromePoolBusyError(RuntimeError):
+    """A live operation still owns the shared browser profile."""
 
 
 def _max_lifetime_seconds(config: dict | None) -> float:
@@ -65,7 +70,7 @@ class ChromeLease:
     really over (for streams: after the response body is consumed/closed).
     """
 
-    def __init__(self, pool: "ChromePool", page: Any, context: Any) -> None:
+    def __init__(self, pool: ChromePool, page: Any, context: Any) -> None:
         self._pool = pool
         self.page = page
         self.context = context
@@ -176,9 +181,7 @@ class ChromePool:
         except Exception as e:
             return False, f"new_cdp_session failed: {type(e).__name__}: {e}"
         try:
-            await asyncio.wait_for(
-                cdp.send("Browser.getVersion"), timeout=PROBE_TIMEOUT_SECONDS
-            )
+            await asyncio.wait_for(cdp.send("Browser.getVersion"), timeout=PROBE_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             return False, f"CDP Browser.getVersion timed out ({PROBE_TIMEOUT_SECONDS:.0f}s)"
         except Exception as e:
@@ -222,8 +225,9 @@ class ChromePool:
             return self._context
 
     async def _launch(self, config: dict, proxy_url: str) -> None:
-        from . import main as _main
         from playwright.async_api import async_playwright
+
+        from . import main as _main
 
         chrome_path = _main.find_chrome_executable()
         if not chrome_path:
@@ -276,9 +280,7 @@ class ChromePool:
                 context, config, mode_key="chrome_fetch_window_mode", headless=False
             )
         except Exception as e:
-            _main.debug_print(
-                f"❌ Chrome pool: launch failed: {type(e).__name__}: {e}"
-            )
+            _main.debug_print(f"❌ Chrome pool: launch failed: {type(e).__name__}: {e}")
             if context is not None:
                 with contextlib.suppress(Exception):
                     await context.close()
@@ -300,7 +302,13 @@ class ChromePool:
         if role not in ROLES:
             raise ValueError(f"unknown Chrome pool role: {role!r}")
         op_lock = self._locks()[1]
-        await op_lock.acquire()
+        if role == "mint":
+            try:
+                await asyncio.wait_for(op_lock.acquire(), MINT_QUEUE_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError as exc:
+                raise ChromePoolBusyError("Browser profile in use") from exc
+        else:
+            await op_lock.acquire()
         try:
             context = await self._ensure_context()
             page = self._pages.get(role)

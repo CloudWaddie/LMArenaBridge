@@ -163,17 +163,6 @@ def _format_single_message(msg: dict, *, override_text: str | None = None) -> st
     return f"User:\n{text}"
 
 
-def _truncate_middle(text: str, max_length: int, head_ratio: float = 0.65) -> str:
-    if len(text) <= max_length:
-        return text
-    marker_tmpl = "\n\n[...proxy truncated {n} characters to fit LMArena limit...]\n\n"
-    budget = max_length - len(marker_tmpl.format(n=len(text)))
-    head = int(budget * head_ratio)
-    tail = budget - head
-    dropped = len(text) - budget
-    return text[:head] + marker_tmpl.format(n=dropped) + text[-tail:]
-
-
 def _compact_tool_block(prompt: str, level: int = 1) -> str:
     """Shrink JSON specs inside `Available tools:`.
 
@@ -236,56 +225,13 @@ def _compact_tool_block(prompt: str, level: int = 1) -> str:
         return out
 
     compact = json.dumps(shrink(specs, is_tool=True), ensure_ascii=False, separators=(",", ":"))
-    return prompt[:start] + compact + prompt[start + end:]
-
-
-def _compact_skills_catalog(prompt: str) -> str:
-    """Towa-style system prompts inline a huge skills list; keep name+path, drop prose.
-
-    Only lines inside a ``<skills>...</skills>`` section are compressed. Without
-    such a section, look-alike lines elsewhere are real content, not a catalog,
-    so the prompt is returned unchanged (callers fall through to other fitting).
-    """
-    if not re.search(r"<skills\b[^>]*>", prompt, re.IGNORECASE):
-        return prompt
-    out = []
-    in_skills = False
-    for line in prompt.split("\n"):
-        lower = line.lower()
-        if re.search(r"</skills\s*>", lower):
-            in_skills = False
-            out.append(line)
-            continue
-        if re.search(r"<skills\b[^>]*>", lower):
-            in_skills = True
-            out.append(line)
-            continue
-        if in_skills:
-            m = re.match(r"^- ([\w.\-]+): (.+)$", line)
-            if m and len(line) > 200:
-                path_m = re.search(r"(\(/[^)]+SKILL\.md\))", line)
-                line = f"- {m.group(1)}: {path_m.group(1)}" if path_m else f"- {m.group(1)}:"
-        out.append(line)
-    return "\n".join(out)
+    return prompt[:start] + compact + prompt[start + end :]
 
 
 def _fit_to_limit(prompt: str, max_length: int) -> str:
-    """Guarantee len(prompt) <= max_length.
-
-    Stages (each logged at debug level via the marker comment channel):
-    skills-catalog -> tool descriptions (240) -> tool schema keys dropped ->
-    middle-out truncation (head-heavy: preserves tail instruction/choice notes).
-    """
-    if len(prompt) <= max_length:
-        return prompt
-    fitted = _compact_skills_catalog(prompt)
-    if len(fitted) > max_length:
-        fitted = _compact_tool_block(fitted, level=1)
-    if len(fitted) > max_length:
-        fitted = _compact_tool_block(fitted, level=2)
-    if len(fitted) > max_length:
-        fitted = _truncate_middle(fitted, max_length, head_ratio=0.55)
-    return fitted
+    if len(prompt) > max_length:
+        raise ValueError(f"Prompt exceeds {max_length} characters; shorten the request.")
+    return prompt
 
 
 def build_prompt_from_messages(
@@ -399,9 +345,7 @@ def build_prompt_from_messages(
         history_units.pop(0)
         # Never leave the remaining history starting with a Tool result:
         # drop whole leading units that begin with a Tool entry.
-        while history_units and (
-            history_units[0][0].startswith("Tool (")
-        ):
+        while history_units and (history_units[0][0].startswith("Tool (")):
             history_units.pop(0)
         prompt = _assemble(history_units)
     return _fit_to_limit(prompt, max_length)
@@ -414,17 +358,26 @@ def _normalize_tool_call_item(item: Any, allowed_names: set[str] | None) -> dict
     if not isinstance(fn, dict) or item.get("type", "function") != "function":
         return None
     name = fn.get("name")
-    if not isinstance(name, str) or not name or (allowed_names is not None and name not in allowed_names):
+    if (
+        not isinstance(name, str)
+        or not name
+        or (allowed_names is not None and name not in allowed_names)
+    ):
         return None
     args = fn.get("arguments", fn.get("input"))
-    if isinstance(args, str):
-        args = json.loads(args)
+    encoded = args if isinstance(args, str) else None
+    if encoded is not None:
+        args = json.loads(encoded)
     if not isinstance(args, dict):
         return None
+    validated = json.dumps(args, ensure_ascii=False, allow_nan=False)
     return {
         "id": f"call_{uuid.uuid4().hex[:24]}",
         "type": "function",
-        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)},
+        "function": {
+            "name": name,
+            "arguments": encoded or validated,
+        },
     }
 
 
@@ -443,7 +396,7 @@ def parse_tool_calls_from_text(
             items = []
             pos = 0
             for match in _XML_TOOL_CALL_RE.finditer(content):
-                if content[pos:match.start()].strip():
+                if content[pos : match.start()].strip():
                     return text, []
                 items.append(json.loads(match.group(1)))
                 pos = match.end()
@@ -492,9 +445,7 @@ def _anthropic_images_to_openai_parts(content: Any) -> list[dict[str, Any]]:
                 if data.startswith("data:"):
                     url = data
                 else:
-                    media_type = (
-                        source.get("media_type") or source.get("mime_type") or "image/png"
-                    )
+                    media_type = source.get("media_type") or source.get("mime_type") or "image/png"
                     url = f"data:{media_type};base64,{data}"
             elif isinstance(source.get("url"), str) and source.get("url"):
                 url = str(source["url"])

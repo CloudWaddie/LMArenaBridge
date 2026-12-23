@@ -115,9 +115,7 @@ class TestChromePool(BaseBridgeTest):
 
         lease = AsyncMock()
         done = asyncio.Event()
-        resp = BrowserFetchStreamResponse(
-            200, {}, lines_queue=asyncio.Queue(), done_event=done
-        )
+        resp = BrowserFetchStreamResponse(200, {}, lines_queue=asyncio.Queue(), done_event=done)
         await _attach_pool_lease(resp, lease)
         lease.release.assert_not_awaited()
         done.set()
@@ -149,7 +147,10 @@ class TestChromePool(BaseBridgeTest):
         playwright.__aenter__.return_value = playwright
         with (
             patch("playwright.async_api.async_playwright", return_value=playwright),
-            patch("src.chrome_pool.launch_persistent_context_with_retry", AsyncMock(return_value=context)),
+            patch(
+                "src.chrome_pool.launch_persistent_context_with_retry",
+                AsyncMock(return_value=context),
+            ),
             patch("src.chrome_pool.hide_chrome_window_if_needed", AsyncMock(return_value=True)),
             patch.object(self.main, "find_chrome_executable", return_value="/chrome"),
         ):
@@ -197,7 +198,10 @@ class TestChromePool(BaseBridgeTest):
 
         with (
             patch("playwright.async_api.async_playwright", return_value=playwright),
-            patch("src.chrome_pool.launch_persistent_context_with_retry", AsyncMock(return_value=context)),
+            patch(
+                "src.chrome_pool.launch_persistent_context_with_retry",
+                AsyncMock(return_value=context),
+            ),
             patch("src.chrome_pool.hide_chrome_window_if_needed", _hide),
             patch.object(self.main, "find_chrome_executable", return_value="/chrome"),
         ):

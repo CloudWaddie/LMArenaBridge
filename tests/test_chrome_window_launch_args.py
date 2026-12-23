@@ -13,9 +13,7 @@ class TestChromeWindowLaunchArgs(BaseBridgeTest):
 
     async def test_headless_has_no_offscreen_args(self) -> None:
         with patch("src.browser_utils._is_windows", return_value=False):
-            args = chrome_window_launch_args(
-                {"chrome_fetch_window_mode": "hide"}, headless=True
-            )
+            args = chrome_window_launch_args({"chrome_fetch_window_mode": "hide"}, headless=True)
         self.assertEqual([], args)
 
     async def test_visible_mode_has_no_offscreen_args(self) -> None:
@@ -71,7 +69,6 @@ class TestChromeWindowLaunchArgs(BaseBridgeTest):
         self.assertIn("--window-size=800,600", launch_kwargs["args"])
         hide_mock.assert_awaited()
 
-
     async def test_mint_retries_on_same_tab_after_timeout(self) -> None:
         mock_context = AsyncMock()
         mock_page = AsyncMock()
@@ -122,7 +119,11 @@ class TestChromeWindowLaunchArgs(BaseBridgeTest):
 
     async def test_hide_minimizes_window_on_darwin(self) -> None:
         cdp = AsyncMock()
-        cdp.send.side_effect = [{"windowId": 7}, {}, {"windowId": 7, "bounds": {"windowState": "minimized"}}]
+        cdp.send.side_effect = [
+            {"windowId": 7},
+            {},
+            {"windowId": 7, "bounds": {"windowState": "minimized"}},
+        ]
         context = AsyncMock()
         context.pages = [AsyncMock()]
         context.new_cdp_session = AsyncMock(return_value=cdp)

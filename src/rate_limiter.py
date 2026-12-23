@@ -56,7 +56,7 @@ def account_key_for_token(token: str) -> str:
 
         email = str(token_info(raw).get("email") or "").lower()
         if email:
-            return email
+            return hashlib.sha256(email.encode("utf-8")).hexdigest()[:12]
     except Exception:
         pass
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:12]

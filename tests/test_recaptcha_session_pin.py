@@ -6,7 +6,6 @@ tracked per token and the request re-mints when they differ.
 """
 
 import os
-import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch

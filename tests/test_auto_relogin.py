@@ -167,9 +167,7 @@ class TestAutoRelogin(BaseBridgeTest):
                         200, text='a0:"Hello stream after relogin"\nad:{"finishReason":"stop"}\n'
                     )
                 )
-            return FakeStreamContext(
-                FakeStreamResponse(401, text='{"error":"Unauthorized"}')
-            )
+            return FakeStreamContext(FakeStreamResponse(401, text='{"error":"Unauthorized"}'))
 
         signin = AsyncMock(return_value=new_tok)
         with (

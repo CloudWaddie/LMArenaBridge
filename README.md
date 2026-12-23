@@ -75,6 +75,8 @@ Every API request must carry one of the configured keys, as either `Authorizatio
 
 On first start the bridge generates a key if you have none and prints it to the console, so there is always something to authenticate with. The key is also listed in `/dashboard`. If you deliberately remove every key, the API is open again until the process restarts and reproduces a key — so keep at least one configured.
 
+The same first start provisions a `userscript_proxy_secret` in `config.json`. Every call to the userscript-proxy endpoints (`/api/v1/userscript/poll` and `/api/v1/userscript/push`) must carry it in an `X-LMBridge-Secret` header — paste the generated value into your userscript. With no secret configured those endpoints are open, so don't remove it.
+
 > [!CAUTION]
 > Change the default dashboard `password` (`admin`) in `config.json` before exposing the bridge beyond `localhost`. `config.json` stores live credentials and is gitignored — **never commit it**. It is written with `0600` permissions, and the server logs a warning at startup if the default password is still set while bound to a non-loopback address.
 
@@ -126,6 +128,7 @@ Configure this in `/dashboard` (**Battle-free Sessions**) or via `bid_dodge_turn
 | `auth_tokens` | — | `[]` | Combined `arena-auth-prod-v1` cookie tokens (auto-chunked on send) |
 | `proxy_url` | `LM_PROXY_URL` | `""` | Optional HTTP/HTTPS/SOCKS5 proxy (`scheme://user:pass@host:port` or `host:port:user:pass`) |
 | `bid_dodge_turns` | — | `80` | Battle-free follow-up turn target (`0`–`150`, 5 s search cap) |
+| `userscript_proxy_secret` | — | auto-generated on first start | Shared secret required by `/api/v1/userscript/poll` and `/push` (`X-LMBridge-Secret` header) |
 | `api_keys` | — | `[]` | Client API keys with per-key RPM rate limits |
 
 See [`CLAUDE.md`](CLAUDE.md) for architecture details, transport fallback order, and test commands.

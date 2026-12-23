@@ -1641,6 +1641,15 @@ def _ensure_default_api_key(config: dict) -> bool:
     return True
 
 
+def _ensure_userscript_proxy_secret(config: dict) -> bool:
+    """Provision a userscript-proxy secret on a fresh install so the poll/push
+    endpoints are never left open. Returns True when a secret was generated."""
+    if str(config.get("userscript_proxy_secret") or "").strip():
+        return False
+    config["userscript_proxy_secret"] = secrets.token_urlsafe(32)
+    return True
+
+
 async def startup_event():
     # Prevent unit tests (TestClient/ASGITransport) from clobbering the user's real config.json
     # and running slow browser/network startup routines.
@@ -1653,6 +1662,12 @@ async def startup_event():
         if _ensure_default_api_key(config):
             safe_print(
                 f"🔑 Generated an initial API key for this install: {config['api_keys'][0]['key']}"
+            )
+        if _ensure_userscript_proxy_secret(config):
+            safe_print(
+                "🔒 Generated a userscript proxy secret for this install: it is stored as "
+                "'userscript_proxy_secret' in config.json — paste it into your userscript's "
+                "X-LMBridge-Secret header."
             )
         save_config(config)
         save_models(get_models())

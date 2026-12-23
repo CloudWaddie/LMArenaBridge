@@ -120,6 +120,8 @@ class ArenaStreamCollector:
         tools_active: bool = False,
         tool_mode: str = "off",
         tool_names: set[str] | None = None,
+        parallel_tools: bool = True,
+        require_tool: bool = False,
     ) -> None:
         self.text = ""
         self.reasoning = ""
@@ -135,6 +137,8 @@ class ArenaStreamCollector:
         self.tools_active = tools_active
         self.tool_mode = tool_mode
         self.tool_names = tool_names
+        self.parallel_tools = parallel_tools
+        self.require_tool = require_tool
 
     def feed(self, raw_line: Any) -> list[StreamEvent]:
         """Consume one raw line and return the events it produced."""
@@ -200,7 +204,12 @@ class ArenaStreamCollector:
         except json.JSONDecodeError:
             return []
         self.metadata_entries += 1
+        return self.finish(finish_reason)
 
+    def finish(self, finish_reason: str = "stop") -> list[StreamEvent]:
+        """Finalize buffered content once, including on an upstream EOF."""
+        if self.finish_reason is not None:
+            return []
         events: list[StreamEvent] = []
         if self.tools_active:
             rem_text, parsed_calls = parse_tool_calls_from_text(
@@ -208,10 +217,17 @@ class ArenaStreamCollector:
                 mode=self.tool_mode,
                 allowed_names=self.tool_names,
             )
+            if self.require_tool and not parsed_calls:
+                rem_text = ""
             if rem_text:
                 events.append(StreamEvent(StreamEvent.CONTENT, rem_text))
             if parsed_calls:
-                events.append(StreamEvent(StreamEvent.TOOL_CALLS, parsed_calls))
+                events.append(
+                    StreamEvent(
+                        StreamEvent.TOOL_CALLS,
+                        parsed_calls if self.parallel_tools else parsed_calls[:1],
+                    )
+                )
                 finish_reason = "tool_calls"
         self.finish_reason = finish_reason
         events.append(StreamEvent(StreamEvent.FINISH, finish_reason))
@@ -243,7 +259,22 @@ class ArenaStreamCollector:
             self.text += chunk
             if not self.tools_active:
                 events.append(StreamEvent(StreamEvent.CONTENT, chunk))
+        if reason := choices[0].get("finish_reason"):
+            events.extend(self.finish(reason))
         return events
+
+
+async def collect_stream(iterator: AsyncIterator[Any], collector: ArenaStreamCollector):
+    """Feed the collector and flush buffered content at EOF."""
+    async for line in aiter_with_keepalive(iterator):
+        if line is None:
+            yield None
+        else:
+            for event in collector.feed(line):
+                yield event
+    if not collector.errors:
+        for event in collector.finish():
+            yield event
 
 
 async def aiter_with_keepalive(

@@ -163,11 +163,20 @@ While logged in to `/dashboard`, open **`GET /debug`** (or click **Copy /debug o
 
 ---
 
-## Chat API Limitations
+## API compatibility
 
-The OpenAI-compatible `/api/v1/chat/completions` and Anthropic-style `/api/v1/messages` endpoints are intended for interactive chat, not as drop-in backends for coding agents that rely on native tool calling:
+The bridge serves the same inference routes under `/v1` and `/api/v1`.
 
-- **History & system prompts:** System instructions are prepended as plain text. Follow-ups reuse the active Arena conversation rather than replaying arbitrary client-edited history.
-- **Tools:** Arena's evaluation endpoint accepts text prompts. The bridge emulates tool calls by adding the client's available tool schemas to the prompt and converting the model's structured text into OpenAI or Anthropic tool-call responses. Tool execution takes place in the client, and successful calls depend on the upstream model following the instructions. The bridge logs `Client tools: N (mode=json, active=True)` when tools are supplied and enabled.
-- **Sampling controls:** Parameters such as `max_tokens` and `reasoning_effort` are not forwarded to Arena.
-- **Rate limits:** LM Arena rate-limits new conversation creation aggressively (real `Retry-After` windows up to ~20 minutes when hammered) — keep request bursts small.
+| Client | Route | Supported behavior |
+| :--- | :--- | :--- |
+| OpenAI | `POST /chat/completions` | Text, image input on supported models, client-defined tools, streamed deltas, and optional final usage |
+| OpenAI | `POST /responses` | Stateless text and image input, client-defined function calls and outputs, and Responses SSE events. Send the full input history with each request and use `store: false` |
+| Anthropic | `POST /messages` | Text, image input on supported models, tool use and results, and Messages SSE events |
+| Anthropic | `POST /messages/count_tokens` | Local input estimate without an upstream request |
+| Both | `GET /models`, `GET /models/{model_id}` | Model listing and retrieval. Send `anthropic-version` for Anthropic's model format |
+
+Arena takes a text prompt. The bridge embeds system and developer instructions and tool schemas in that prompt, then translates structured model output into client tool calls. Tool execution stays with the client. Chat Completions and Messages can reuse Arena conversations. OpenAI Responses replays the supplied input history on each request.
+
+The `X-LMArenaBridge-Usage: estimated` header identifies usage estimates. Arena does not expose its tokenizer or model sampling controls to the bridge, so token budgets, reasoning settings, and sampling parameters are advisory. The bridge supports one choice per request and text output formatting. Custom stop sequences, log probabilities, stored Responses, provider-hosted tools, embeddings, audio, and batch jobs are outside this compatibility layer.
+
+Upstream failures return protocol-specific errors. For a stream that has already started, the error arrives as a stream event. Arena continues to enforce its own access and rate limits.

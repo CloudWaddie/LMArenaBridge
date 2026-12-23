@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -34,7 +35,7 @@ class TestStreamNoDeltaNewSessionRegeneratesIds(BaseBridgeTest):
                     FakeStreamResponse(
                         status_code=200,
                         headers={},
-                        text='a3:"Resource exhausted. Please try again later."\n',
+                        text='a3:"Resource exhausted. Please try again later."\nad:{"finishReason":"stop"}\n',
                     )
                 )
 
@@ -107,6 +108,18 @@ class TestStreamNoDeltaNewSessionRegeneratesIds(BaseBridgeTest):
         self.assertEqual(response.status_code, 200)
         self.assertIn("Hello", response.text)
         self.assertIn("[DONE]", response.text)
+        events = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        reasons = [
+            choice["finish_reason"]
+            for event in events
+            for choice in event["choices"]
+            if choice["finish_reason"]
+        ]
+        self.assertEqual(reasons, ["stop"])
         self.assertGreaterEqual(len(payloads), 2)
         self.assertEqual(picker_targets, [47, 47])
         # modelBMessageId is intentionally absent: arena.ai rejects it now.

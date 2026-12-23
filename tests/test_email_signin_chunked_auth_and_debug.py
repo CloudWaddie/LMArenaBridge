@@ -373,7 +373,7 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
                     },
                 )
 
-        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.status_code, 401)
         msg = res.json()["error"]["message"]
         self.assertIn("User not found", msg)
         self.assertIn("arena-auth-prod-v1.0", msg)

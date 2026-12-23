@@ -18,6 +18,8 @@ import re
 import uuid
 from typing import Any
 
+from .api_compat import anthropic_stop_reason, anthropic_usage
+
 VALID_TOOL_CALLING_MODES = ("json", "xml", "off", "error")
 DEFAULT_TOOL_CALLING_MODE = "json"
 
@@ -154,7 +156,10 @@ def _format_single_message(msg: dict, *, override_text: str | None = None) -> st
                     if isinstance(args, str):
                         with contextlib.suppress(Exception):
                             args = json.loads(args)
-                    calls_compact.append({"name": fn["name"], "arguments": args})
+                    call = {"name": fn["name"], "arguments": args}
+                    if tc.get("id"):
+                        call["id"] = tc["id"]
+                    calls_compact.append(call)
             if calls_compact:
                 parts.append(
                     f"```json\n{json.dumps({'tool_calls': calls_compact}, ensure_ascii=False)}\n```"
@@ -174,9 +179,12 @@ def build_prompt_from_messages(
     max_length: int = 113567,
 ) -> str:
     """Build the Arena `userMessage.content` prompt while preserving history and tool schemas."""
-    system_parts = [_coerce_text(m.get("content")) for m in messages if m.get("role") == "system"]
+    instruction_roles = ("system", "developer")
+    system_parts = [
+        _coerce_text(m.get("content")) for m in messages if m.get("role") in instruction_roles
+    ]
     system_prompt = "\n\n".join(p for p in system_parts if p)
-    non_system = [m for m in messages if m.get("role") != "system"]
+    non_system = [m for m in messages if m.get("role") not in instruction_roles]
     tool_block = format_tools_instructions(tools, tool_choice, mode=tool_mode)
 
     if is_followup_session and non_system:
@@ -243,11 +251,18 @@ def _normalize_tool_call_item(item: Any, allowed_names: set[str] | None) -> dict
     if not name or (allowed_names is not None and name not in allowed_names):
         return None
     args = fn.get("arguments", fn.get("input", {}))
-    args_str = (
-        args
-        if isinstance(args, str)
-        else json.dumps(args if args is not None else {}, ensure_ascii=False)
-    )
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        args_str = args
+    elif args is None or isinstance(args, dict):
+        args_str = json.dumps(args or {}, ensure_ascii=False)
+    else:
+        return None
     return {
         "id": f"call_{uuid.uuid4().hex[:24]}",
         "type": "function",
@@ -357,7 +372,7 @@ def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
         role = msg.get("role", "user")
         content = msg.get("content", "")
         if isinstance(content, list):
-            text_parts: list[str] = []
+            parts: list[dict[str, Any]] = []
             tool_calls: list[dict[str, Any]] = []
             tool_results: list[dict[str, Any]] = []
             for block in content:
@@ -365,7 +380,20 @@ def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
                     continue
                 btype = block.get("type")
                 if btype == "text":
-                    text_parts.append(str(block.get("text") or ""))
+                    parts.append({"type": "text", "text": str(block.get("text") or "")})
+                elif btype == "image":
+                    source = block.get("source") or {}
+                    if (
+                        source.get("type") == "base64"
+                        and source.get("media_type")
+                        and source.get("data")
+                    ):
+                        url = f"data:{source['media_type']};base64,{source['data']}"
+                    elif source.get("type") == "url" and source.get("url"):
+                        url = source["url"]
+                    else:
+                        raise ValueError("An image requires a base64 or URL source.")
+                    parts.append({"type": "image_url", "image_url": {"url": url}})
                 elif btype == "tool_use":
                     tool_calls.append(
                         {
@@ -382,15 +410,25 @@ def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
                         {
                             "role": "tool",
                             "tool_call_id": str(block.get("tool_use_id") or ""),
-                            "content": _coerce_text(block.get("content")),
+                            "content": (
+                                "Tool reported an error:\n" if block.get("is_error") else ""
+                            )
+                            + _coerce_text(block.get("content")),
                         }
                     )
+                elif btype not in ("thinking", "redacted_thinking"):
+                    raise ValueError(f"Unsupported Messages content block type: {btype}.")
+            translated_content = (
+                parts
+                if any(part["type"] == "image_url" for part in parts)
+                else "\n".join(part["text"] for part in parts)
+            )
             if tool_results:
                 openai_messages.extend(tool_results)
-                if text_parts:
-                    openai_messages.append({"role": role, "content": "\n".join(text_parts)})
+                if translated_content:
+                    openai_messages.append({"role": role, "content": translated_content})
             else:
-                entry: dict[str, Any] = {"role": role, "content": "\n".join(text_parts)}
+                entry: dict[str, Any] = {"role": role, "content": translated_content}
                 if tool_calls:
                     entry["tool_calls"] = tool_calls
                 openai_messages.append(entry)
@@ -400,12 +438,18 @@ def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
     openai_body: dict[str, Any] = {
         "model": request.model,
         "messages": openai_messages,
-        "max_tokens": request.max_tokens,
-        "stream": request.stream,
+        "max_tokens": getattr(request, "max_tokens", None),
+        "stream": getattr(request, "stream", False),
+        "stream_options": {"include_usage": True},
     }
     if request.temperature is not None:
         openai_body["temperature"] = request.temperature
     if getattr(request, "tools", None):
+        if any(
+            not t.get("name") or not isinstance(t.get("input_schema", t.get("parameters")), dict)
+            for t in request.tools
+        ):
+            raise ValueError("Messages supports client-defined tools with an input_schema.")
         openai_body["tools"] = [
             {
                 "type": "function",
@@ -420,6 +464,8 @@ def anthropic_to_openai_request(request: Any) -> dict[str, Any]:
         ]
     tc = getattr(request, "tool_choice", None)
     if isinstance(tc, dict):
+        if tc.get("disable_parallel_tool_use"):
+            openai_body["parallel_tool_calls"] = False
         t_type = tc.get("type")
         if t_type == "any":
             openai_body["tool_choice"] = "required"
@@ -445,8 +491,10 @@ def openai_response_to_anthropic(result: dict[str, Any], model: str) -> dict[str
         raw_args = fn.get("arguments", "{}")
         try:
             parsed_input = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-        except Exception:
+        except (ValueError, TypeError):
             parsed_input = {"raw": raw_args}
+        if not isinstance(parsed_input, dict):
+            parsed_input = {"raw": parsed_input}
         blocks.append(
             {
                 "type": "tool_use",
@@ -460,14 +508,14 @@ def openai_response_to_anthropic(result: dict[str, Any], model: str) -> dict[str
 
     usage = result.get("usage") or {}
     return {
-        "id": result.get("id", f"msg_{uuid.uuid4()}"),
+        "id": f"msg_{uuid.uuid4().hex}",
         "type": "message",
         "role": "assistant",
         "content": blocks,
         "model": model,
-        "stop_reason": "tool_use" if tool_calls else "end_turn",
-        "usage": {
-            "input_tokens": usage.get("prompt_tokens", 0),
-            "output_tokens": usage.get("completion_tokens", len(text_content)),
-        },
+        "stop_reason": "tool_use"
+        if tool_calls
+        else anthropic_stop_reason(choices[0].get("finish_reason") if choices else None),
+        "stop_sequence": None,
+        "usage": anthropic_usage(usage),
     }

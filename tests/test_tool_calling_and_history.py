@@ -92,6 +92,7 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             patch.object(self.main, "refresh_recaptcha_token", new=AsyncMock(return_value="rc")),
             patch.object(self.main, "get_cached_recaptcha_token", return_value="rc"),
             patch.object(cloudscraper, "create_scraper", return_value=FakeScraper()),
+            patch.object(self.main, "debug_print") as debug_log,
         ):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=self.main.app), base_url="http://test"
@@ -125,6 +126,9 @@ class TestToolCallingAndHistory(BaseBridgeTest):
                 )
 
         self.assertEqual(res.status_code, 200)
+        logged = "\n".join(str(call.args[0]) for call in debug_log.call_args_list if call.args)
+        self.assertNotIn("test-key", logged)
+        self.assertNotIn("SENTINEL_7F3A", logged)
         outgoing = captured["payload"]["userMessage"]["content"]
         for sentinel in (
             "SYSTEM_SENTINEL_7F3A",
@@ -348,6 +352,7 @@ class TestToolCallingAndHistory(BaseBridgeTest):
                             }
                         ],
                         "stream": True,
+                        "stream_options": {"include_usage": True},
                     },
                 )
 
@@ -363,5 +368,10 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             if e.get("choices") and e["choices"][0].get("delta", {}).get("tool_calls")
         ]
         self.assertTrue(tool_deltas)
+        self.assertEqual(events[0]["choices"][0]["delta"]["role"], "assistant")
+        self.assertEqual(len({event["id"] for event in events}), 1)
         self.assertEqual(tool_deltas[0][0]["function"]["name"], "probe_tool")
-        self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(events[-2]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(events[-1]["choices"], [])
+        self.assertGreater(events[-1]["usage"]["total_tokens"], 0)
+        self.assertTrue(all(event["usage"] is None for event in events[:-1]))

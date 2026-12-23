@@ -26,10 +26,19 @@ import requests
 import uvicorn
 from camoufox.async_api import AsyncCamoufox
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, Response, status
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel
-from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 
 from . import config as _config_module
 
@@ -37,6 +46,16 @@ from . import config as _config_module
 from . import constants
 from . import dashboard as _dashboard_module
 from . import state as _state_module
+from .api_compat import (
+    anthropic_events,
+    chat_to_response,
+    error_response,
+    responses_events,
+    responses_to_chat,
+    sse,
+    stream_response,
+    usage_estimate,
+)
 from .auth import (
     ARENA_AUTH_COOKIE_CHUNK_SIZE,
     ARENA_AUTH_REFRESH_LOCK,
@@ -117,6 +136,7 @@ from .stream_parse import (
     ArenaStreamCollector,
     StreamEvent,
     aiter_with_keepalive,
+    collect_stream,
 )
 from .stream_parse import (
     extract_media_markdown as _extract_arena_media_markdown,
@@ -1010,6 +1030,55 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+def _uses_anthropic_format(request: Request) -> bool:
+    path = request.url.path.removesuffix("/")
+    return (
+        path.endswith("/messages")
+        or path.endswith("/messages/count_tokens")
+        or ("/models" in path and "anthropic-version" in request.headers)
+    )
+
+
+def _is_inference_route(request: Request) -> bool:
+    path = request.url.path.removesuffix("/")
+    if not path.startswith(("/api/v1/", "/v1/")):
+        return False
+    resource = path.removeprefix("/api").removeprefix("/v1/")
+    return resource in {
+        "chat/completions",
+        "messages",
+        "messages/count_tokens",
+        "responses",
+        "models",
+    } or resource.startswith("models/")
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _inference_http_error(request: Request, exc: StarletteHTTPException):
+    if not _is_inference_route(request):
+        return await http_exception_handler(request, exc)
+    return error_response(
+        {"message": exc.detail},
+        status=exc.status_code,
+        headers=exc.headers,
+        anthropic=_uses_anthropic_format(request),
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def _inference_validation_error(request: Request, exc: RequestValidationError):
+    if not _is_inference_route(request):
+        return await request_validation_exception_handler(request, exc)
+    error = exc.errors()[0]
+    path = ".".join(str(part) for part in error["loc"] if part != "body")
+    return error_response(
+        {"message": f"{path or 'request'}: {error['msg']}"},
+        status=400,
+        anthropic=_uses_anthropic_format(request),
+    )
+
 
 # Add CORS middleware to handle preflight requests and avoid 405 errors
 app.add_middleware(
@@ -2383,8 +2452,60 @@ async def ollama_version(api_key: dict = Depends(rate_limit_api_key)):
     return {"version": "0.1.0"}
 
 
+@app.get("/v1/models")
 @app.get("/api/v1/models")
-async def list_models(api_key: dict = Depends(rate_limit_api_key)):
+async def list_models(request: Request, api_key: dict = Depends(rate_limit_api_key)):
+    models = _model_catalog()
+    if _uses_anthropic_format(request):
+        params = request.query_params
+        try:
+            limit = int(params.get("limit", "20"))
+        except ValueError as exc:
+            raise HTTPException(400, "limit must be an integer from 1 to 1000.") from exc
+        if not 1 <= limit <= 1000 or (params.get("after_id") and params.get("before_id")):
+            raise HTTPException(400, "Invalid model pagination parameters.")
+        ids = [model["id"] for model in models]
+        first, end = 0, len(models)
+        for cursor in ("after_id", "before_id"):
+            if value := params.get(cursor):
+                if value not in ids:
+                    raise HTTPException(400, "Invalid model pagination cursor.")
+                index = ids.index(value)
+                if cursor == "after_id":
+                    first = index + 1
+                else:
+                    first, end = max(0, index - limit), index
+        page = [_anthropic_model(model) for model in models[first : min(end, first + limit)]]
+        return {
+            "data": page,
+            "first_id": page[0]["id"] if page else None,
+            "last_id": page[-1]["id"] if page else None,
+            "has_more": first > 0 if params.get("before_id") else first + limit < end,
+        }
+    return {"object": "list", "data": models}
+
+
+def _anthropic_model(model: dict) -> dict:
+    return {
+        "id": model["id"],
+        "type": "model",
+        "display_name": model["id"],
+        "created_at": "1970-01-01T00:00:00Z",
+    }
+
+
+@app.get("/v1/models/{model_id:path}")
+@app.get("/api/v1/models/{model_id:path}")
+async def retrieve_model(
+    model_id: str, request: Request, api_key: dict = Depends(rate_limit_api_key)
+):
+    for model in _model_catalog():
+        if model["id"] == model_id:
+            return _anthropic_model(model) if _uses_anthropic_format(request) else model
+    raise HTTPException(404, "Model not found.")
+
+
+def _model_catalog():
     try:
         models = get_models()
 
@@ -2401,19 +2522,19 @@ async def list_models(api_key: dict = Depends(rate_limit_api_key)):
             and m.get("organization")
         ]
 
-        return {
-            "object": "list",
-            "data": [
-                {
-                    "id": model.get("publicName"),
-                    "object": "model",
-                    "created": int(time.time()),
-                    "owned_by": model.get("organization", "lmarena"),
-                }
-                for model in valid_models
-                if model.get("publicName")
-            ],
-        }
+        catalog = {}
+        for model in valid_models:
+            if name := model.get("publicName"):
+                catalog.setdefault(
+                    name,
+                    {
+                        "id": name,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": model["organization"],
+                    },
+                )
+        return list(catalog.values())
     except Exception as e:
         debug_print(f"❌ Error listing models: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to load models: {str(e)}") from e
@@ -2438,8 +2559,26 @@ def _redact_inline_data_uris_for_history(text: str) -> str:
     return _INLINE_IMAGE_DATA_URI_RE.sub(r"\1[omitted]", text)
 
 
+@app.post("/v1/chat/completions")
 @app.post("/api/v1/chat/completions")
 async def api_chat_completions(request: Request, api_key: dict = Depends(rate_limit_api_key)):
+    result = await _complete_chat(request, api_key)
+    if isinstance(result, dict) and (error := result.get("error")):
+        return error_response(error, headers=_retry_after_headers(result))
+    if isinstance(result, dict):
+        return _estimated_json(result)
+    return result
+
+
+def _retry_after_headers(result: dict) -> dict | None:
+    return {"Retry-After": str(result["retry_after"])} if result.get("retry_after") else None
+
+
+def _estimated_json(result: dict) -> JSONResponse:
+    return JSONResponse(result, headers={"X-LMArenaBridge-Usage": "estimated"})
+
+
+async def _complete_chat(request, api_key: dict, *, stateless: bool = False):
     debug_print("\n" + "=" * 80)
     debug_print("🔵 NEW API REQUEST RECEIVED")
     debug_print("=" * 80)
@@ -2459,6 +2598,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 status_code=400, detail=f"Failed to read request body: {str(e)}"
             ) from e
 
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Request body must be an object.")
         debug_print(f"📥 Request body keys: {list(body.keys())}")
 
         # Validate required fields
@@ -2468,9 +2609,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
         debug_print(f"🌊 Stream mode: {stream}")
         debug_print(f"🤖 Requested model: {model_public_name}")
-        debug_print(f"💬 Number of messages: {len(messages)}")
-
-        if not model_public_name:
+        if not isinstance(model_public_name, str) or not model_public_name.strip():
             debug_print("❌ Missing 'model' in request")
             raise HTTPException(status_code=400, detail="Missing 'model' in request body.")
 
@@ -2478,13 +2617,33 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             debug_print("❌ Missing 'messages' in request")
             raise HTTPException(status_code=400, detail="Missing 'messages' in request body.")
 
-        if not isinstance(messages, list):
+        if not isinstance(messages, list) or any(
+            not isinstance(message, dict) for message in messages
+        ):
             debug_print("❌ 'messages' must be an array")
             raise HTTPException(status_code=400, detail="'messages' must be an array.")
 
-        if len(messages) == 0:
-            debug_print("❌ 'messages' array is empty")
-            raise HTTPException(status_code=400, detail="'messages' array cannot be empty.")
+        if not isinstance(stream, bool):
+            raise HTTPException(400, "stream must be a boolean.")
+        if body.get("n", 1) != 1:
+            raise HTTPException(400, "Only one completion per request is supported.")
+        if body.get("logprobs") or body.get("top_logprobs"):
+            raise HTTPException(400, "Token log probabilities are unavailable.")
+        response_format = body.get("response_format") or {"type": "text"}
+        if not isinstance(response_format, dict) or response_format.get("type") != "text":
+            raise HTTPException(400, "Only text response_format is supported.")
+        if body.get("stop"):
+            raise HTTPException(400, "Custom stop sequences are unavailable.")
+        if any(
+            m.get("role") not in ("system", "developer", "user", "assistant", "tool")
+            for m in messages
+        ):
+            raise HTTPException(400, "Unsupported message role.")
+        stream_options = body.get("stream_options") or {}
+        if not isinstance(stream_options, dict):
+            raise HTTPException(400, "stream_options must be an object.")
+        include_usage = stream_options.get("include_usage") is True
+        debug_print(f"💬 Number of messages: {len(messages)}")
 
         # Find model ID from public name
         try:
@@ -2596,11 +2755,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # switch variants (e.g. image-edit <-> text-only) while upstream keeps
         # one evaluation session. Must happen before process_message_content so
         # attachment processing uses the same capabilities as the payload.
-        conversation_id = hashlib.sha256(
-            f"{api_key['key']}_{model_public_name}_{str(next((m.get('content', '') for m in messages if m.get('role') == 'user'), ''))[:100]}".encode()
-        ).hexdigest()[:16]
+        first_user_message = next(
+            (m.get("content", "") for m in messages if m.get("role") == "user"), ""
+        )
+        instructions = [m for m in messages if m["role"] in ("system", "developer")]
+        conversation_key = json.dumps(
+            [model_public_name, instructions, first_user_message], sort_keys=True
+        )
+        conversation_id = hashlib.sha256(conversation_key.encode()).hexdigest()[:16]
         per_key_sessions = chat_sessions.setdefault(api_key["key"], {})
-        session = per_key_sessions.get(conversation_id)
+        has_history = any(m["role"] in ("assistant", "tool") for m in messages)
+        session = per_key_sessions.get(conversation_id) if has_history and not stateless else None
         account_cfg = get_config()
         if account_cfg.get("arena_accounts"):
             await refresh_configured_arena_accounts()
@@ -2656,6 +2821,14 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # Resolve tool calling mode & validate if tools are supplied
         tools = body.get("tools")
         tool_choice = body.get("tool_choice")
+        if tools is not None and not isinstance(tools, list):
+            raise HTTPException(400, "tools must be an array.")
+        if isinstance(tool_choice, dict):
+            named_function = tool_choice.get("function")
+            if not isinstance(named_function, dict) or not named_function.get("name"):
+                raise HTTPException(400, "tool_choice must name a function.")
+        elif tool_choice not in (None, "auto", "none", "required"):
+            raise HTTPException(400, "Unsupported tool_choice.")
         tool_mode = get_tool_calling_mode(get_config())
         if tools and tool_mode == "error":
             raise HTTPException(
@@ -2664,6 +2837,17 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             )
         tool_names = extract_tool_names(tools)
         tools_active = bool(tool_names) and tool_mode in ("json", "xml") and tool_choice != "none"
+        require_tool = isinstance(tool_choice, dict) or tool_choice == "required"
+        if require_tool and not tools_active:
+            raise HTTPException(
+                400, "A required tool call needs at least one enabled function tool."
+            )
+        if isinstance(tool_choice, dict):
+            forced = tool_choice["function"]["name"]
+            if not isinstance(forced, str) or forced not in tool_names:
+                raise HTTPException(400, "The requested function is not in tools.")
+            tool_names = {forced}
+        parallel_tools = body.get("parallel_tool_calls", True) is not False
         debug_print(f"🛠️ Client tools: {len(tool_names)} (mode={tool_mode}, active={tools_active})")
 
         # Process last message content (may include images)
@@ -2679,7 +2863,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     status_code=400, detail=f"Invalid message content: {str(e)}"
                 ) from e
 
-            non_system_messages = [m for m in messages if m.get("role") != "system"]
+            non_system_messages = [m for m in messages if m["role"] not in ("system", "developer")]
             stored_count = len(session.get("messages", [])) if isinstance(session, dict) else 0
             # Only treat as an Arena follow-up when Arena already holds the prior turns.
             is_followup_session = (
@@ -2713,11 +2897,6 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # Log prompt length for debugging character limit issues
         debug_print(f"📝 User prompt length: {len(prompt)} characters")
         debug_print(f"🖼️  Attachments: {len(experimental_attachments)} images")
-        debug_print(
-            f"📝 User prompt preview: {prompt[:100]}..."
-            if len(prompt) > 100
-            else f"📝 User prompt: {prompt}"
-        )
 
         # Check for reasonable character limit (LMArena appears to have limits)
         # Typical limit seems to be around 32K-64K characters based on testing
@@ -2769,19 +2948,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 debug_print(f"🔑 Using reCAPTCHA v3 token: {recaptcha_token[:20]}...")
         # -----------------------------------------------
 
-        # Generate conversation ID from context (API key + model + first user message)
-        first_user_message = next(
-            (m.get("content", "") for m in messages if m.get("role") == "user"), ""
-        )
-        if isinstance(first_user_message, list):
-            # Handle array content format
-            first_user_message = str(first_user_message)
-        conversation_key = f"{api_key_str}_{model_public_name}_{first_user_message[:100]}"
-        conversation_id = hashlib.sha256(conversation_key.encode()).hexdigest()[:16]
-
-        debug_print(f"🔑 API Key: {api_key_str[:20]}...")
         debug_print(f"💭 Auto-generated Conversation ID: {conversation_id}")
-        debug_print(f"🔑 Conversation key: {conversation_key[:100]}...")
 
         # Headers are prepared after selecting an auth token (or when falling back to browser-only transports).
         headers: dict[str, str] = {}
@@ -2847,7 +3014,6 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 "recaptchaV3Token": recaptcha_token,
             }
             debug_print(f"📤 Target URL: {url}")
-            debug_print(f"🔍 Full payload: {json.dumps(payload, indent=2)}")
             http_method = "POST"
 
         debug_print("\n🚀 Making API request to LMArena...")
@@ -3076,9 +3242,29 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         yield ": keep-alive\n\n"
 
                 chunk_id = f"chatcmpl-{uuid.uuid4()}"
+                created = int(time.time())
+                sent_role = False
 
-                def _sse_chunk(delta: dict, finish_reason=None) -> str:
-                    return f"data: {json.dumps({'id': chunk_id, 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': model_public_name, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish_reason}]})}\n\n"
+                def _sse_chunk(delta: dict, finish_reason=None, *, usage=None) -> str:
+                    chunk = {
+                        "id": chunk_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_public_name,
+                        "choices": []
+                        if usage is not None
+                        else [
+                            {
+                                "index": 0,
+                                "delta": delta,
+                                "finish_reason": finish_reason,
+                                "logprobs": None,
+                            }
+                        ],
+                    }
+                    if include_usage:
+                        chunk["usage"] = usage
+                    return sse(chunk)
 
                 def _sse_error(message: str, error_type: str, code=None) -> str:
                     err = {"message": message, "type": error_type}
@@ -3227,6 +3413,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     response_text = ""
                     reasoning_text = ""
                     citations = []
+                    visible_output = False
                     unhandled_preview: list[str] = []
 
                     try:
@@ -4025,44 +4212,73 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     tools_active=tools_active,
                                     tool_mode=tool_mode,
                                     tool_names=tool_names,
+                                    parallel_tools=parallel_tools,
+                                    require_tool=require_tool,
                                 )
-                                async for maybe_line in aiter_with_keepalive(
-                                    response.aiter_lines().__aiter__()
+
+                                def render_delta(event):
+                                    if event.kind == StreamEvent.CONTENT:
+                                        return {"content": event.value}
+                                    if event.kind == StreamEvent.REASONING:
+                                        return {"reasoning_content": event.value}
+                                    if event.kind == StreamEvent.TOOL_CALLS:
+                                        return {
+                                            "tool_calls": [
+                                                {"index": i, **tc}
+                                                for i, tc in enumerate(event.value)
+                                            ]
+                                        }
+                                    return None
+
+                                async for event in collect_stream(
+                                    response.aiter_lines().__aiter__(), collector
                                 ):
-                                    if maybe_line is None:
+                                    if event is None:
                                         yield ": keep-alive\n\n"
                                         continue
-
-                                    for event in collector.feed(maybe_line):
-                                        if event.kind == StreamEvent.CONTENT:
-                                            yield _sse_chunk({"content": event.value})
-                                        elif event.kind == StreamEvent.REASONING:
-                                            yield _sse_chunk({"reasoning_content": event.value})
-                                        elif event.kind == StreamEvent.TOOL_CALLS:
-                                            yield _sse_chunk(
-                                                {
-                                                    "tool_calls": [
-                                                        {"index": i, **tc}
-                                                        for i, tc in enumerate(event.value)
-                                                    ]
-                                                }
-                                            )
-                                        elif event.kind == StreamEvent.FINISH:
-                                            yield _sse_chunk({}, finish_reason=event.value)
+                                    delta = render_delta(event)
+                                    if delta is not None:
+                                        if delta.get("content", "").strip() or delta.get(
+                                            "tool_calls"
+                                        ):
+                                            visible_output = True
+                                        if not sent_role:
+                                            sent_role = True
+                                            yield _sse_chunk({"role": "assistant", "content": ""})
+                                        yield _sse_chunk(delta)
 
                                 response_text = collector.text
                                 reasoning_text = collector.reasoning
                                 citations = collector.citations
                                 unhandled_preview = collector.unhandled_preview
-                                if collector.finish_reason is not None:
-                                    finish_reason = collector.finish_reason
+                                if collector.errors and sent_role:
+                                    yield _sse_error(
+                                        "Upstream stream failed after sending data.",
+                                        "upstream_error",
+                                        502,
+                                    )
+                                    return
+                                if (
+                                    require_tool
+                                    and not visible_output
+                                    and collector.finish_reason is not None
+                                ):
+                                    yield _sse_error(
+                                        "The model did not return a valid requested tool call.",
+                                        "upstream_error",
+                                        502,
+                                    )
+                                    return
 
                             # If we got no usable deltas, treat it as an upstream failure and retry.
-                            if (
-                                (not response_text.strip())
-                                and (not reasoning_text.strip())
-                                and (not citations)
-                            ):
+                            if not visible_output and not citations:
+                                if sent_role:
+                                    yield _sse_error(
+                                        "Upstream returned no answer or tool call.",
+                                        "upstream_error",
+                                        502,
+                                    )
+                                    return
                                 upstream_hint: str | None = None
                                 proxy_status: int | None = None
                                 proxy_headers: dict | None = None
@@ -4263,7 +4479,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         unique_citations.append(citation)
                                 assistant_message["citations"] = unique_citations
 
-                            if not session:
+                            if not stateless and not session:
                                 chat_sessions[api_key_str][conversation_id] = {
                                     "conversation_id": session_id,
                                     "model": model_public_name,
@@ -4278,7 +4494,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 debug_print(
                                     f"💾 Saved new session for conversation {conversation_id}"
                                 )
-                            else:
+                            elif not stateless:
                                 # Append new messages to history
                                 chat_sessions[api_key_str][conversation_id]["messages"].append(
                                     {"id": user_msg_id, "role": "user", "content": prompt}
@@ -4290,6 +4506,13 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     f"💾 Updated existing session for conversation {conversation_id}"
                                 )
 
+                            if not sent_role:
+                                yield _sse_chunk({"role": "assistant", "content": ""})
+                            yield _sse_chunk({}, finish_reason=collector.finish_reason or "stop")
+                            if include_usage:
+                                yield _sse_chunk(
+                                    {}, usage=usage_estimate(prompt, response_text, reasoning_text)
+                                )
                             yield "data: [DONE]\n\n"
                             debug_print(f"✅ Stream completed - {len(response_text)} chars sent")
                             return  # Success, exit retry loop
@@ -4419,7 +4642,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         yield _sse_error(str(e), "internal_error")
                         return
 
-            return StreamingResponse(generate_stream(), media_type="text/event-stream")
+            response = stream_response(generate_stream())
+            response.bridge_input_tokens = usage_estimate(prompt, "")["prompt_tokens"]
+            return response
 
         # Handle non-streaming mode with retry
         try:
@@ -4549,10 +4774,6 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             response_text_body = response_bytes.decode("utf-8", errors="replace")
 
             debug_print(f"📏 Response length: {len(response_text_body)} characters")
-            debug_print(f"📋 Response headers: {dict(response.headers)}")
-
-            debug_print("🔍 Processing response...")
-            debug_print(f"📄 First 500 chars of response:\n{response_text_body[:500]}")
 
             # Process response in lmarena format
             # Format: ag:"thinking" for reasoning, a0:"text chunk" for content, ac:{...} for citations, ad:{...} for metadata
@@ -4587,7 +4808,6 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
             if not response_text:
                 debug_print("\n⚠️  WARNING: Empty response text!")
-                debug_print(f"📄 Full raw response:\n{response_text_body}")
                 if error_message:
                     error_detail = f"LMArena API error: {error_message}"
                     print(f"❌ {error_detail}")
@@ -4610,8 +4830,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             "code": "empty_response",
                         }
                     }
-            else:
-                debug_print(f"✅ Response text preview: {response_text[:200]}...")
+            # Parse the visible answer and tool calls before saving conversation state.
+            parsed_tool_calls: list[dict] = []
+            final_text = response_text.strip()
+            if tools_active:
+                final_text, parsed_tool_calls = parse_tool_calls_from_text(
+                    final_text, mode=tool_mode, allowed_names=tool_names
+                )
+                if require_tool and not parsed_tool_calls:
+                    return {
+                        "error": {
+                            "message": "The model did not return a valid requested tool call.",
+                            "code": "http_502",
+                        }
+                    }
+                if not parallel_tools:
+                    parsed_tool_calls = parsed_tool_calls[:1]
 
             # Update session - Store message history with IDs (including reasoning and citations if present)
             assistant_message = {
@@ -4632,7 +4866,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                         unique_citations.append(citation)
                 assistant_message["citations"] = unique_citations
 
-            if not session:
+            if not stateless and not session:
                 chat_sessions[api_key_str][conversation_id] = {
                     "conversation_id": session_id,
                     "model": model_public_name,
@@ -4645,7 +4879,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     ],
                 }
                 debug_print(f"💾 Saved new session for conversation {conversation_id}")
-            else:
+            elif not stateless:
                 # Append new messages to history
                 chat_sessions[api_key_str][conversation_id]["messages"].append(
                     {"id": user_msg_id, "role": "user", "content": prompt}
@@ -4653,13 +4887,6 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 chat_sessions[api_key_str][conversation_id]["messages"].append(assistant_message)
                 debug_print(f"💾 Updated existing session for conversation {conversation_id}")
 
-            # Build message object with reasoning, tool_calls, and citations if present
-            parsed_tool_calls: list[dict] = []
-            final_text = response_text.strip()
-            if tools_active:
-                final_text, parsed_tool_calls = parse_tool_calls_from_text(
-                    final_text, mode=tool_mode, allowed_names=tool_names
-                )
             message_obj: dict[str, Any] = {
                 "role": "assistant",
                 "content": final_text if (final_text or not parsed_tool_calls) else None,
@@ -4692,20 +4919,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             # Image models already have markdown formatting from parsing
             # No additional conversion needed
 
-            # Calculate token counts (including reasoning tokens)
-            prompt_tokens = len(prompt)
-            completion_tokens = len(response_text)
-            reasoning_tokens = len(reasoning_text)
-            total_tokens = prompt_tokens + completion_tokens + reasoning_tokens
-
-            # Build usage object with reasoning tokens if present
-            usage_obj = {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens,
-            }
-            if reasoning_tokens > 0:
-                usage_obj["reasoning_tokens"] = reasoning_tokens
+            usage_obj = usage_estimate(prompt, response_text, reasoning_text)
 
             final_response = {
                 "id": f"chatcmpl-{uuid.uuid4()}",
@@ -4776,19 +4990,19 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 error_type = "upstream_error"
 
             print("\n❌ HTTP STATUS ERROR")
-            print(f"📛 Error detail: {error_detail}")
+            print(f"📛 HTTP {e.response.status_code} ({error_type})")
             print(f"📤 Request URL: {url}")
-            debug_print(f"📤 Request payload (truncated): {json.dumps(payload, indent=2)[:500]}")
-            debug_print(f"📥 Response text: {e.response.text[:500]}")
             print("=" * 80 + "\n")
 
             # Return OpenAI-compatible error response
+            retry_after = e.response.headers.get("Retry-After")
             return {
                 "error": {
                     "message": error_detail,
                     "type": error_type,
                     "code": f"http_{e.response.status_code}",
-                }
+                },
+                "retry_after": retry_after,
             }
 
         except (httpx.TimeoutException, requests.exceptions.Timeout):
@@ -4830,174 +5044,98 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}") from e
 
 
-# Anthropic API Models
-
-
 class AnthropicMessageRequest(BaseModel):
     model: str
     messages: list[dict[str, Any]]
-    max_tokens: int
     system: Any | None = None
     temperature: float | None = None
-    stream: bool | None = False
     tools: list[dict[str, Any]] | None = None
-    tool_choice: Any | None = None
-    thinking: dict[str, Any] | None = None
-    metadata: dict[str, Any] | None = None
+    tool_choice: dict[str, Any] | None = None
 
 
+class AnthropicCreateRequest(AnthropicMessageRequest):
+    max_tokens: int
+    stream: bool = False
+    stop_sequences: list[str] | None = None
+
+
+class _TranslatedRequest:
+    """Supply translated JSON while delegating disconnect checks to the client request."""
+
+    def __init__(self, request: Request, body: dict):
+        self.request = request
+        self.body = body
+
+    async def json(self):
+        return self.body
+
+    async def is_disconnected(self):
+        return await self.request.is_disconnected()
+
+
+@app.post("/v1/messages")
 @app.post("/api/v1/messages")
 async def anthropic_messages(
-    request: AnthropicMessageRequest,
+    request: AnthropicCreateRequest,
     raw_request: Request,
     api_key: dict = Depends(rate_limit_api_key),
 ):
-    """
-    Anthropic Messages API endpoint.
-    Translates Anthropic-style requests to OpenAI-style and processes through LMArena.
-    """
-    debug_print("\n" + "=" * 80)
-    debug_print("🟣 ANTHROPIC MESSAGES REQUEST RECEIVED")
-    debug_print("=" * 80)
-    debug_print(f"🤖 Model: {request.model}")
-    debug_print(f"💬 Messages: {len(request.messages)}")
-    debug_print(f"🌊 Stream: {request.stream}")
+    if request.max_tokens <= 0:
+        raise HTTPException(400, "max_tokens must be positive.")
+    if request.stop_sequences:
+        raise HTTPException(400, "Custom stop sequences are unavailable.")
+    try:
+        body = anthropic_to_openai_request(request)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    result = await _complete_chat(_TranslatedRequest(raw_request, body), api_key)
+    if isinstance(result, StreamingResponse):
+        return stream_response(anthropic_events(result, request.model, result.bridge_input_tokens))
+    if error := result.get("error"):
+        return error_response(error, anthropic=True, headers=_retry_after_headers(result))
+    return _estimated_json(openai_response_to_anthropic(result, request.model))
 
-    openai_body = anthropic_to_openai_request(request)
-    openai_messages = openai_body["messages"]
-    debug_print("📦 Converted to OpenAI format")
 
-    # Create a mock request object for the chat completions handler
-    class MockRequest:
-        def __init__(self, body):
-            self._body = body
+@app.post("/v1/messages/count_tokens")
+@app.post("/api/v1/messages/count_tokens")
+async def anthropic_count_tokens(
+    request: AnthropicMessageRequest, api_key: dict = Depends(rate_limit_api_key)
+):
+    if not any(model["id"] == request.model for model in _model_catalog()):
+        raise HTTPException(404, "Model not found.")
+    if not request.messages:
+        raise HTTPException(400, "messages must be a nonempty array.")
+    try:
+        body = anthropic_to_openai_request(request)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    messages = body["messages"]
+    prompt = build_prompt_from_messages(
+        messages,
+        _coerce_message_content_to_text(messages[-1].get("content")),
+        tools=body.get("tools"),
+        tool_choice=body.get("tool_choice"),
+        tool_mode=get_tool_calling_mode(get_config()),
+    )
+    return _estimated_json({"input_tokens": usage_estimate(prompt, "")["prompt_tokens"]})
 
-        async def json(self):
-            return self._body
 
-        async def is_disconnected(self):
-            return await raw_request.is_disconnected()
-
-    mock_request = MockRequest(openai_body)
-
-    if request.stream:
-        # Streaming response - convert OpenAI SSE to Anthropic format
-        async def anthropic_stream_generator():
-            message_id = f"msg_{uuid.uuid4()}"
-            accumulated_text = ""
-            emitted_tool_calls: list[dict[str, Any]] = []
-            buffer = ""
-            block_idx = 0
-            text_block_started = False
-
-            yield f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': message_id, 'type': 'message', 'role': 'assistant', 'content': [], 'model': request.model, 'stop_reason': None, 'usage': {'input_tokens': sum(len(str(m.get('content', ''))) for m in openai_messages), 'output_tokens': 0}}})}\n\n"
-
-            try:
-                result = await api_chat_completions(mock_request, api_key)
-
-                if isinstance(result, dict) and result.get("error"):
-                    yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'message': result['error'].get('message', 'Unknown error'), 'type': result['error'].get('type', 'invalid_request_error')}})}\n\n"
-                    return
-
-                if isinstance(result, StreamingResponse):
-                    async for chunk in result.body_iterator:
-                        chunk_str = (
-                            chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
-                        )
-                        buffer += chunk_str
-                        while "\n" in buffer:
-                            line, buffer = buffer.split("\n", 1)
-                            line = line.strip()
-                            if not line.startswith("data: "):
-                                continue
-                            data = line[6:]
-                            if data == "[DONE]":
-                                break
-                            try:
-                                chunk_data = json.loads(data)
-                                delta = chunk_data.get("choices", [{}])[0].get("delta", {})
-                                if "content" in delta and delta["content"]:
-                                    if not text_block_started:
-                                        yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_idx, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
-                                        text_block_started = True
-                                    content = delta["content"]
-                                    accumulated_text += content
-                                    yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_idx, 'delta': {'type': 'text_delta', 'text': content}})}\n\n"
-                                if delta.get("tool_calls"):
-                                    emitted_tool_calls.extend(delta["tool_calls"])
-                            except json.JSONDecodeError:
-                                continue
-                else:
-                    yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'message': 'Unexpected non-streaming response from API', 'type': 'internal_error'}})}\n\n"
-                    return
-
-            except Exception as e:
-                yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'message': str(e), 'type': 'internal_error'}})}\n\n"
-                return
-
-            if text_block_started:
-                yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_idx})}\n\n"
-                block_idx += 1
-
-            for tc in emitted_tool_calls:
-                fn = tc.get("function") or {}
-                raw_args = fn.get("arguments", "{}")
-                yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_idx, 'content_block': {'type': 'tool_use', 'id': tc.get('id', f'toolu_{uuid.uuid4().hex[:24]}'), 'name': fn.get('name', ''), 'input': {}}})}\n\n"
-                yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_idx, 'delta': {'type': 'input_json_delta', 'partial_json': raw_args if isinstance(raw_args, str) else json.dumps(raw_args)}})}\n\n"
-                yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_idx})}\n\n"
-                block_idx += 1
-
-            stop_reason = "tool_use" if emitted_tool_calls else "end_turn"
-            yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason}, 'usage': {'output_tokens': len(accumulated_text)}})}\n\n"
-            yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
-
-        return StreamingResponse(
-            anthropic_stream_generator(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
-    else:
-        # Non-streaming response
-        result = await api_chat_completions(mock_request, api_key)
-
-        if isinstance(result, StreamingResponse):
-            # Read streaming response
-            full_text = ""
-            async for chunk in result.body_iterator:
-                chunk_str = chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
-                for line in chunk_str.strip().split("\n"):
-                    if line.startswith("data: "):
-                        data = line[6:]
-                        if data == "[DONE]":
-                            break
-                        try:
-                            chunk_data = json.loads(data)
-                            delta = chunk_data.get("choices", [{}])[0].get("delta", {})
-                            if "content" in delta:
-                                full_text += delta["content"]
-                        except json.JSONDecodeError:
-                            continue
-
-            return {
-                "id": f"msg_{uuid.uuid4()}",
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "text", "text": full_text}],
-                "model": request.model,
-                "stop_reason": "end_turn",
-                "usage": {"input_tokens": 0, "output_tokens": len(full_text.split())},
-            }
-
-        if isinstance(result, dict) and "error" in result:
-            raise HTTPException(
-                status_code=400, detail=result["error"].get("message", "Unknown error")
-            )
-
-        return openai_response_to_anthropic(result, request.model)
+@app.post("/v1/responses")
+@app.post("/api/v1/responses")
+async def openai_responses(request: Request, api_key: dict = Depends(rate_limit_api_key)):
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid JSON request body.") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Request body must be an object.")
+    chat = responses_to_chat(body)
+    result = await _complete_chat(_TranslatedRequest(request, chat), api_key, stateless=True)
+    if isinstance(result, StreamingResponse):
+        return stream_response(responses_events(body, result))
+    if error := result.get("error"):
+        return error_response(error, headers=_retry_after_headers(result))
+    return _estimated_json(chat_to_response(body, result))
 
 
 if __name__ == "__main__":

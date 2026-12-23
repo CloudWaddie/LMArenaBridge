@@ -185,7 +185,7 @@ class TestNonStream401TokenRefresh(BaseBridgeTest):
                 patch.object(cloudscraper, "create_scraper", return_value=FakeScraper()),
             ],
         )
-        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.status_code, 401)
         err = res.json()["error"]
         self.assertEqual(err["type"], "authentication_error")
         self.assertEqual(err["code"], "http_401")

@@ -125,7 +125,15 @@ def format_tools_instructions(
             "Do not fabricate tool results; wait for the tool output to be provided."
         )
 
-    return f"Available tools:\n{json.dumps(specs, ensure_ascii=False)}\n{fmt}{choice_note}"
+    execution = (
+        "The listed tools are available through the external host agent. The host converts "
+        "your call block into native tool calls, executes them with the agent's permissions, "
+        "and returns the actual results. Use the listed tools to perform requested actions, "
+        "including inspecting files, running commands, and checking the current environment "
+        "when the corresponding tools are provided. Report a capability as unavailable only "
+        "when its tool is absent or the host reports that it cannot be used."
+    )
+    return f"Available tools:\n{json.dumps(specs, ensure_ascii=False)}\n{execution}\n{fmt}{choice_note}"
 
 
 def _format_single_message(msg: dict, *, override_text: str | None = None) -> str:
@@ -180,8 +188,12 @@ def build_prompt_from_messages(
                 else:
                     break
             trailing_tools.reverse()
-            return "\n\n".join(_format_single_message(m) for m in trailing_tools)
-        return last_message_text
+            current_turn = "\n\n".join(_format_single_message(m) for m in trailing_tools)
+        else:
+            current_turn = last_message_text
+        # Tool availability and schemas belong to the current client request.
+        # Arena's stored conversation may predate those definitions or permissions.
+        return "\n\n".join(p for p in (tool_block, current_turn) if p)
 
     # Single-turn without tools: keep exact legacy format for full backward compatibility.
     if len(non_system) <= 1 and not tool_block:
@@ -226,10 +238,11 @@ def build_prompt_from_messages(
 def _normalize_tool_call_item(item: Any, allowed_names: set[str] | None) -> dict | None:
     if not isinstance(item, dict):
         return None
-    name = str(item.get("name") or "").strip()
-    if not name or (allowed_names and name not in allowed_names):
+    fn = item.get("function") if isinstance(item.get("function"), dict) else item
+    name = str(fn.get("name") or "").strip()
+    if not name or (allowed_names is not None and name not in allowed_names):
         return None
-    args = item.get("arguments", item.get("input", {}))
+    args = fn.get("arguments", fn.get("input", {}))
     args_str = (
         args
         if isinstance(args, str)
@@ -240,6 +253,13 @@ def _normalize_tool_call_item(item: Any, allowed_names: set[str] | None) -> dict
         "type": "function",
         "function": {"name": name, "arguments": args_str},
     }
+
+
+def _is_single_tool_call(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    fn = item.get("function") if isinstance(item.get("function"), dict) else item
+    return "name" in fn and ("arguments" in fn or "input" in fn)
 
 
 def parse_tool_calls_from_text(
@@ -285,7 +305,7 @@ def parse_tool_calls_from_text(
                 if parsed:
                     found.extend(parsed)
                     spans_to_strip.append(m.span())
-            elif isinstance(obj, dict) and "name" in obj and ("arguments" in obj or "input" in obj):
+            elif _is_single_tool_call(obj):
                 tc = _normalize_tool_call_item(obj, allowed_names)
                 if tc:
                     found.append(tc)
@@ -306,6 +326,10 @@ def parse_tool_calls_from_text(
                     ]
                     if parsed:
                         return "", parsed
+                elif _is_single_tool_call(obj) and (
+                    tc := _normalize_tool_call_item(obj, allowed_names)
+                ):
+                    return "", [tc]
 
     if not found:
         return text, []

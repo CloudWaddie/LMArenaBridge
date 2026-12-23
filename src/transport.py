@@ -22,6 +22,9 @@ import httpx
 from fastapi import HTTPException, Request
 
 from . import constants as _constants
+from .auth import arena_account_session_config, arena_token_email, get_arena_account
+from .browser_utils import firefox_window_options, playwright_persistent_context
+from .config import get_playwright_browser_name
 
 HTTPStatus = _constants.HTTPStatus
 
@@ -174,6 +177,7 @@ def _build_desired_arena_cookies(
     config: dict, auth_token: str = "", *, include_grecaptcha: bool = True
 ) -> list[dict]:
     """Build Playwright cookie specs for .lmarena.ai and .arena.ai from config."""
+    config = arena_account_session_config(config, token=auth_token)
     cookie_store = config.get("browser_cookies")
     cookie_map = (
         {str(k): str(v) for k, v in cookie_store.items() if k and v}
@@ -214,6 +218,33 @@ def _build_desired_arena_cookies(
         else:
             desired_cookies.extend(_arena_auth_cookie_specs(auth_token))
     return desired_cookies
+
+
+def _browser_matches_managed_account(config: dict, requested_token: str, actual_token: str) -> bool:
+    """Prevent a browser's existing session from replacing a selected saved account."""
+    if not config.get("arena_accounts") or not requested_token:
+        return True
+    account = get_arena_account(config, token=requested_token)
+    if not account:
+        return True
+    return bool(
+        actual_token
+        and (
+            actual_token == requested_token
+            or arena_token_email(actual_token) == account["email"].lower()
+        )
+    )
+
+
+def _browser_auth_token(cookies: list[dict]) -> str:
+    return _m()._combine_split_arena_auth_cookies(cookies) or next(
+        (
+            str(c.get("value") or "").strip()
+            for c in cookies
+            if c.get("name") == "arena-auth-prod-v1"
+        ),
+        "",
+    )
 
 
 async def _run_in_page_streaming_fetch(
@@ -1006,7 +1037,7 @@ async def fetch_lmarena_stream_via_chrome(
     max_recaptcha_attempts: int = 3,
 ) -> BrowserFetchStreamResponse | None:
     """
-    Fallback transport: perform the stream request via in-browser fetch (Chrome/Edge via Playwright).
+    Fallback transport: perform the stream request via the configured Playwright browser.
     This tends to align cookies/UA/TLS with what LMArena expects and can reduce reCAPTCHA flakiness.
     """
     try:
@@ -1014,14 +1045,16 @@ async def fetch_lmarena_stream_via_chrome(
     except Exception:
         return None
 
-    chrome_path = _m().find_chrome_executable()
-    if not chrome_path:
+    config = arena_account_session_config(_m().get_config(), token=auth_token)
+    use_firefox = get_playwright_browser_name(config) == "firefox"
+    chrome_path = None if use_firefox else _m().find_chrome_executable()
+    if not use_firefox and not chrome_path:
         return None
 
-    config = _m().get_config()
+    browser_label = "Firefox" if use_firefox else "Chrome"
     recaptcha_sitekey, recaptcha_action = _m().get_recaptcha_settings(config)
 
-    # Prefer the Chrome persistent profile's own Cloudflare/BM cookies when present.
+    # Prefer the persistent profile's own Cloudflare/BM cookies when present.
     # We only inject missing cookies to avoid overwriting a valid cf_clearance/__cf_bm with stale values
     # coming from a different browser fingerprint.
     desired_cookies = _build_desired_arena_cookies(config, auth_token)
@@ -1043,20 +1076,18 @@ async def fetch_lmarena_stream_via_chrome(
 
     max_recaptcha_attempts = max(1, min(int(max_recaptcha_attempts), 10))
 
-    profile_dir = Path(_m().CONFIG_FILE).with_name("chrome_grecaptcha")
-    async with async_playwright() as p:
-        context = await p.chromium.launch_persistent_context(
-            user_data_dir=str(profile_dir),
-            executable_path=chrome_path,
+    async with (
+        async_playwright() as p,
+        playwright_persistent_context(
+            p,
+            config,
+            _m().CONFIG_FILE,
             headless=bool(headless),
             user_agent=user_agent or None,
             **(await _m().browser_proxy_kwargs(config)),
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-first-run",
-                "--no-default-browser-check",
-            ],
-        )
+            **({"executable_path": chrome_path} if chrome_path else {}),
+        ) as context,
+    ):
         try:
             # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.
             with contextlib.suppress(Exception):
@@ -1110,7 +1141,7 @@ async def fetch_lmarena_stream_via_chrome(
                 page,
                 config,
                 mode_key="chrome_fetch_window_mode",
-                marker="LMArenaBridge Chrome Fetch",
+                marker=f"LMArenaBridge {browser_label} Fetch",
                 headless=bool(headless),
             )
             await page.goto(
@@ -1124,7 +1155,7 @@ async def fetch_lmarena_stream_via_chrome(
                     if "Just a moment" not in title:
                         break
                     _m().debug_print(
-                        f"  ⏳ Waiting for Cloudflare challenge in Chrome... (attempt {i + 1}/10)"
+                        f"  ⏳ Waiting for Cloudflare challenge in {browser_label}... (attempt {i + 1}/10)"
                     )
                     await _m().click_turnstile(page)
                     await asyncio.sleep(3)
@@ -1151,6 +1182,11 @@ async def fetch_lmarena_stream_via_chrome(
                 fresh_cookies = await _get_arena_context_cookies(
                     context, page_url=str(getattr(page, "url", "") or "")
                 )
+                if not _browser_matches_managed_account(
+                    config, auth_token, _browser_auth_token(fresh_cookies)
+                ):
+                    _m().debug_print("Browser session does not match the selected Arena account.")
+                    return None
                 _m()._capture_ephemeral_arena_auth_token_from_cookies(fresh_cookies)
                 try:
                     ua_now = await page.evaluate("() => navigator.userAgent")
@@ -1259,14 +1295,12 @@ async def fetch_lmarena_stream_via_chrome(
                 is_recaptcha_failed=_is_recaptcha_validation_failed,
                 mint_v3=_mint_recaptcha_v3_token,
                 mint_v2=_mint_recaptcha_v2_token,
-                label="Chrome",
+                label=browser_label,
                 on_recaptcha_retry=_chrome_recaptcha_retry,
             )
         except Exception as e:
-            _m().debug_print(f"??? Chrome fetch transport failed: {e}")
+            _m().debug_print(f"??? {browser_label} fetch transport failed: {e}")
             return None
-        finally:
-            await context.close()
 
 
 async def fetch_lmarena_stream_via_camoufox(
@@ -1292,6 +1326,7 @@ async def fetch_lmarena_stream_via_camoufox(
             or _m().EPHEMERAL_ARENA_AUTH_TOKEN
             or ""
         )
+    config = arena_account_session_config(config, token=auth_token)
     desired_cookies = _build_desired_arena_cookies(config, auth_token)
     user_agent = _m().normalize_user_agent_value(config.get("user_agent"))
 
@@ -1317,7 +1352,10 @@ async def fetch_lmarena_stream_via_camoufox(
             headless = True
 
         async with _m().AsyncCamoufox(
-            headless=headless, main_world_eval=True, **(await _m().browser_proxy_kwargs(config))
+            headless=headless,
+            main_world_eval=True,
+            **(await _m().browser_proxy_kwargs(config)),
+            **firefox_window_options(config),
         ) as browser:
             context = await browser.new_context(user_agent=user_agent or None)
             # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.
@@ -1468,6 +1506,11 @@ async def fetch_lmarena_stream_via_camoufox(
                 fresh_cookies = await _get_arena_context_cookies(
                     context, page_url=str(getattr(page, "url", "") or "")
                 )
+                if not _browser_matches_managed_account(
+                    config, auth_token, _browser_auth_token(fresh_cookies)
+                ):
+                    _m().debug_print("Browser session does not match the selected Arena account.")
+                    return None
                 _m()._capture_ephemeral_arena_auth_token_from_cookies(fresh_cookies)
                 try:
                     ua_now = await page.evaluate("() => navigator.userAgent")
@@ -1627,6 +1670,10 @@ async def fetch_via_proxy_queue(
     """
     Fallback transport: delegates the request to a connected Userscript via the Task Queue.
     """
+    config = _m().get_config()
+    managed_account = bool(
+        config.get("arena_accounts") and get_arena_account(config, token=auth_token)
+    )
     # Prefer the streaming-capable proxy endpoints when available.
     proxy_stream = await _m().fetch_lmarena_stream_via_userscript_proxy(
         http_method=http_method,
@@ -1644,6 +1691,10 @@ async def fetch_via_proxy_queue(
         async with proxy_stream as response:
             async for line in response.aiter_lines():
                 collected_lines.append(str(line))
+            if managed_account:
+                job = _m()._USERSCRIPT_PROXY_JOBS.get(getattr(proxy_stream, "job_id", ""))
+                if isinstance(job, dict) and job.get("error"):
+                    return None
 
         return BrowserFetchStreamResponse(
             status_code=getattr(proxy_stream, "status_code", 200),
@@ -1652,6 +1703,11 @@ async def fetch_via_proxy_queue(
             method=http_method,
             url=url,
         )
+
+    if managed_account:
+        # The legacy polling protocol has no account token field; use a different
+        # transport rather than allowing it to use whichever browser is signed in.
+        return None
 
     task_id = str(uuid.uuid4())
     future = asyncio.Future()
@@ -1957,12 +2013,14 @@ async def camoufox_proxy_worker():
                         persistent_context=True,
                         user_data_dir=str(profile_dir),
                         **(await _m().browser_proxy_kwargs(cfg)),
+                        **firefox_window_options(cfg),
                     )
                 else:
                     browser_cm = _m().AsyncCamoufox(
                         headless=headless,
                         main_world_eval=True,
                         **(await _m().browser_proxy_kwargs(cfg)),
+                        **firefox_window_options(cfg),
                     )
 
                 try:
@@ -1980,6 +2038,7 @@ async def camoufox_proxy_worker():
                             headless=headless,
                             main_world_eval=True,
                             **(await _m().browser_proxy_kwargs(cfg)),
+                            **firefox_window_options(cfg),
                         )
                         browser = await asyncio.wait_for(
                             browser_cm.__aenter__(), timeout=launch_timeout
@@ -2430,18 +2489,23 @@ async def camoufox_proxy_worker():
 
             _m().debug_print(f"🦊 Camoufox proxy: running job {job_id[:8]}...")
 
+            auth_token = str(job.get("arena_auth_token") or "").strip()
+            job_config = _m().get_config()
+            managed = bool(
+                job_config.get("arena_accounts") and get_arena_account(job_config, token=auth_token)
+            )
             try:
                 # Use existing browser cookie if valid, to avoid clobbering fresh anonymous sessions
                 browser_auth_cookie = ""
                 with contextlib.suppress(Exception):
                     browser_auth_cookie = await _camoufox_proxy_auth_cookie_value(page, context)
 
-                auth_token = str(job.get("arena_auth_token") or "").strip()
-
                 use_job_token = False
                 if auth_token:
                     # Only use the job's token if we don't have a valid one, or if the job's token is explicitly fresher (hard to tell, so prefer browser's if valid).
-                    if not browser_auth_cookie:
+                    if not browser_auth_cookie or not _browser_matches_managed_account(
+                        job_config, auth_token, browser_auth_cookie
+                    ):
                         use_job_token = True
                     else:
                         try:
@@ -2505,6 +2569,18 @@ async def camoufox_proxy_worker():
                 )
             except Exception:
                 needs_signup = not bool(current_cookie)
+            if managed and (
+                needs_signup
+                or not _browser_matches_managed_account(job_config, auth_token, current_cookie)
+            ):
+                await push_proxy_chunk(
+                    job_id,
+                    {
+                        "error": "Browser session does not match a valid selected Arena account.",
+                        "done": True,
+                    },
+                )
+                continue
             # Unit tests stub out the browser; avoid slow/interactive signup flows there.
             if needs_signup and not os.environ.get("PYTEST_CURRENT_TEST"):
                 with contextlib.suppress(Exception):

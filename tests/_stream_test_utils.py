@@ -76,6 +76,8 @@ class BaseBridgeTest(unittest.IsolatedAsyncioTestCase):
 
         self._orig_config_file = self.main.CONFIG_FILE
         self._orig_token_index = getattr(self.main, "current_token_index", 0)
+        self._orig_ephemeral_token = self.main.EPHEMERAL_ARENA_AUTH_TOKEN
+        self.main.EPHEMERAL_ARENA_AUTH_TOKEN = None
 
         self._temp_dir = tempfile.TemporaryDirectory()
         self._config_path = Path(self._temp_dir.name) / "config.json"
@@ -96,6 +98,7 @@ class BaseBridgeTest(unittest.IsolatedAsyncioTestCase):
         self.main.CONFIG_FILE = self._orig_config_file
         if hasattr(self.main, "current_token_index"):
             self.main.current_token_index = self._orig_token_index
+        self.main.EPHEMERAL_ARENA_AUTH_TOKEN = self._orig_ephemeral_token
         if self._orig_pytest_current_test is None:
             os.environ.pop("PYTEST_CURRENT_TEST", None)
         else:

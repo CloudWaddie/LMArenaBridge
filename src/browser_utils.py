@@ -11,9 +11,90 @@ Handles:
 
 import asyncio
 import contextlib
+import logging
 import os
 import sys
+from pathlib import Path
 from typing import Optional
+
+from .config import get_playwright_browser_name
+from .firefox_profile import firefox_profile_lock, is_synced_profile, sync_firefox_profile
+
+_FIREFOX_PROFILE_LOCK = asyncio.Lock()
+
+
+def firefox_window_options(config: dict | None) -> dict:
+    """Set a distinct Firefox application ID for window-manager rules."""
+    window_class = str((config or {}).get("firefox_window_class") or "").strip()
+    if not window_class:
+        return {}
+    return {"env": {**os.environ, "MOZ_APP_REMOTINGNAME": window_class}}
+
+
+def firefox_launch_options(config: dict | None) -> dict:
+    """Use native Firefox through the BiDi channel when an executable is configured."""
+    executable = (config or {}).get("firefox_executable_path")
+    if not executable:
+        return firefox_window_options(config)
+    return {
+        "channel": "moz-firefox",
+        "executable_path": str(Path(executable).expanduser()),
+        "args": ["--no-remote"],
+        **firefox_window_options(config),
+    }
+
+
+@contextlib.asynccontextmanager
+async def playwright_persistent_context(playwright, config: dict, config_file: str, **kwargs):
+    """Launch the configured engine with its persistent browser profile."""
+    if get_playwright_browser_name(config) == "firefox":
+        profile_dir = config.get("firefox_profile_dir") or Path(config_file).with_name(
+            "firefox_grecaptcha"
+        )
+        native_options = firefox_launch_options(config)
+        if native_options.get("channel") == "moz-firefox":
+            # Keep the actual user agent of the installed browser and profile.
+            kwargs.pop("user_agent", None)
+        async with _FIREFOX_PROFILE_LOCK:
+            profile_dir = Path(profile_dir).expanduser()
+            source = config.get("firefox_profile_source_dir")
+            with firefox_profile_lock(profile_dir) if source else contextlib.nullcontext():
+                if source:
+                    sync_task = asyncio.create_task(
+                        asyncio.to_thread(sync_firefox_profile, config, profile_dir)
+                    )
+                    try:
+                        await asyncio.shield(sync_task)
+                    except asyncio.CancelledError:
+                        # The worker must finish before the profile lock is released.
+                        with contextlib.suppress(Exception):
+                            await sync_task
+                        raise
+                    except Exception as exc:
+                        if not is_synced_profile(profile_dir, Path(source).expanduser()):
+                            raise
+                        logging.getLogger(__name__).warning("Firefox profile sync failed: %s", exc)
+                context = await playwright.firefox.launch_persistent_context(
+                    user_data_dir=str(profile_dir), **native_options, **kwargs
+                )
+                try:
+                    yield context
+                finally:
+                    await context.close()
+    else:
+        context = await playwright.chromium.launch_persistent_context(
+            user_data_dir=str(Path(config_file).with_name("chrome_grecaptcha")),
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ],
+            **kwargs,
+        )
+        try:
+            yield context
+        finally:
+            await context.close()
 
 
 def _is_windows() -> bool:

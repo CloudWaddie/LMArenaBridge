@@ -49,9 +49,14 @@ from .auth import (
     _format_arena_auth_cookie_pairs,
     _parse_set_cookie_pairs,
     _upsert_browser_session_into_config,
+    arena_account_session_config,
+    arena_token_email,
     browser_proxy_kwargs,
     canonicalize_auth_tokens,
+    clear_arena_account_token,
     extract_supabase_anon_key_from_text,
+    get_arena_account,
+    get_arena_accounts,
     get_arena_auth_token_expiry_epoch,
     get_arena_email_credentials,
     get_httpx_proxy_kwargs,
@@ -72,8 +77,11 @@ from .auth import (
     normalize_user_agent_value,
     refresh_arena_auth_token_via_lmarena_http,
     refresh_arena_auth_token_via_supabase,
+    refresh_configured_arena_accounts,
     remove_auth_token,
+    set_arena_accounts,
     sign_in_arena_email_via_http,
+    synchronize_arena_account_tokens,
     try_refresh_arena_auth_token,
     validate_proxy_url,
 )
@@ -85,10 +93,12 @@ from .browser_utils import (
     _normalize_camoufox_window_mode,
     _windows_apply_window_mode_by_title_substring,
     click_turnstile,
+    firefox_window_options,
     is_execution_context_destroyed_error,
+    playwright_persistent_context,
     safe_page_evaluate,
 )
-from .config import get_models, save_models
+from .config import get_models, get_playwright_browser_name, save_models
 from .recaptcha import (
     _camoufox_proxy_signup_anonymous_user,
     _maybe_inject_arena_auth_cookie_from_localstorage,
@@ -1076,6 +1086,7 @@ def get_config():
     if isinstance(config.get("auth_tokens"), list):
         try:
             config["auth_tokens"] = canonicalize_auth_tokens(config["auth_tokens"])
+            synchronize_arena_account_tokens(config)
         except Exception as e:
             debug_print(f"⚠️  Error normalizing auth tokens: {e}")
 
@@ -1109,6 +1120,9 @@ def save_config(config, *, preserve_auth_tokens: bool = True):
                     config["auth_tokens"] = list(on_disk.get("auth_tokens") or [])
                 if "auth_token" in on_disk:
                     config["auth_token"] = str(on_disk.get("auth_token") or "")
+                for key in ("arena_accounts", "arena_email", "arena_password", "managed_account"):
+                    if key in on_disk:
+                        config[key] = on_disk[key]
 
         # Persist in-memory stats to the config dict before saving
         config["usage_stats"] = dict(model_usage_stats)
@@ -1281,9 +1295,30 @@ async def get_initial_data():
     debug_print("Starting initial data retrieval...")
     await _refresh_public_model_catalog()
     try:
-        async with AsyncCamoufox(
-            headless=True, main_world_eval=True, **(await browser_proxy_kwargs(get_config()))
-        ) as browser:
+        cfg = get_config()
+        async with AsyncExitStack() as stack:
+            if get_playwright_browser_name(cfg) == "firefox":
+                from playwright.async_api import async_playwright
+
+                playwright = await stack.enter_async_context(async_playwright())
+                browser = await stack.enter_async_context(
+                    playwright_persistent_context(
+                        playwright,
+                        cfg,
+                        CONFIG_FILE,
+                        headless=True,
+                        **(await browser_proxy_kwargs(cfg)),
+                    )
+                )
+            else:
+                browser = await stack.enter_async_context(
+                    AsyncCamoufox(
+                        headless=True,
+                        main_world_eval=True,
+                        **(await browser_proxy_kwargs(cfg)),
+                        **firefox_window_options(cfg),
+                    )
+                )
             page = await browser.new_page()
 
             # Set up route interceptor BEFORE navigating
@@ -1367,7 +1402,7 @@ async def get_initial_data():
                 # Even if the challenge didn't clear, persist any cookies we did get.
                 # Sometimes Cloudflare/BM cookies are still set and can help subsequent attempts.
                 try:
-                    cookies = await page.context.cookies()
+                    cookies = await _get_arena_context_cookies(page.context, page_url=page.url)
                     _capture_ephemeral_arena_auth_token_from_cookies(cookies)
                     try:
                         user_agent = await page.evaluate("() => navigator.userAgent")
@@ -1390,7 +1425,7 @@ async def get_initial_data():
             await asyncio.sleep(5)
 
             # Persist cookies + UA for downstream httpx/chrome-fetch alignment.
-            cookies = await page.context.cookies()
+            cookies = await _get_arena_context_cookies(page.context, page_url=page.url)
             _capture_ephemeral_arena_auth_token_from_cookies(cookies)
             try:
                 user_agent = await page.evaluate("() => navigator.userAgent")
@@ -1545,6 +1580,7 @@ async def periodic_refresh_task():
             debug_print("🔄 Starting scheduled 30-minute refresh...")
             debug_print("=" * 60)
             await get_initial_data()
+            await refresh_configured_arena_accounts()
             debug_print("✅ Scheduled refresh completed")
             debug_print("=" * 60 + "\n")
         except Exception as e:
@@ -1906,6 +1942,7 @@ async def delete_auth_token(
             removed = str(auth_tokens.pop(token_index) or "").strip()
             config["auth_tokens"] = auth_tokens
             if removed and removed not in auth_tokens:
+                clear_arena_account_token(config, removed)
                 if str(config.get("auth_token") or "").strip() == removed:
                     config["auth_token"] = ""
                 cookie_store = config.get("browser_cookies")
@@ -1934,47 +1971,83 @@ async def save_arena_account(
     action: str = Form("save_and_login"),
     csrf_token: str = Form(""),
 ):
+    global EPHEMERAL_ARENA_AUTH_TOKEN
     if not session:
         return RedirectResponse(url="/login")
     _require_csrf(request, csrf_token)
     config = get_config()
+    accounts = get_arena_accounts(config)
+    email = arena_email.strip()
+    account = next((a for a in accounts if a["email"].lower() == email.lower()), None)
     if action == "clear":
-        config["arena_email"] = ""
-        config["arena_password"] = ""
+        if not email and len(accounts) == 1:
+            account = accounts[0]
+        if account:
+            identity = account["email"].lower()
+            owned_token = account.get("auth_token")
+            removed = {
+                t
+                for t in config.get("auth_tokens", [])
+                if t == owned_token or arena_token_email(t) == identity
+            }
+            config["auth_tokens"] = [t for t in config.get("auth_tokens", []) if t not in removed]
+            if config.get("auth_token") in removed:
+                config["auth_token"] = ""
+            cookies = config.get("browser_cookies")
+            if isinstance(cookies, dict) and cookies.get("arena-auth-prod-v1") in removed:
+                for key in list(cookies):
+                    if key.startswith("arena-auth-prod-v1"):
+                        cookies.pop(key, None)
+            if EPHEMERAL_ARENA_AUTH_TOKEN in removed:
+                EPHEMERAL_ARENA_AUTH_TOKEN = None
+            managed = config.get("managed_account")
+            if isinstance(managed, dict) and str(managed.get("address") or "").lower() == identity:
+                config.pop("managed_account", None)
+            accounts = [a for a in accounts if a["email"].lower() != identity]
+        set_arena_accounts(config, accounts)
         save_config(config, preserve_auth_tokens=False)
         return RedirectResponse(
             url="/dashboard?notice=account_cleared", status_code=status.HTTP_303_SEE_OTHER
         )
 
-    email = arena_email.strip()
     new_pw = arena_password.strip()
     if new_pw and not _is_secure_or_loopback_request(request):
         return RedirectResponse(
             url="/dashboard?notice=account_insecure", status_code=status.HTTP_303_SEE_OTHER
         )
     # Only reuse the stored password for the same account; never pair it with a different email.
-    stored_email = str(config.get("arena_email") or "").strip()
-    pw = new_pw or (
-        str(config.get("arena_password") or "").strip()
-        if email.lower() == stored_email.lower()
-        else ""
-    )
+    pw = new_pw or (str(account.get("password") or "").strip() if account else "")
     if not email or not pw:
         return RedirectResponse(
             url="/dashboard?notice=account_incomplete", status_code=status.HTTP_303_SEE_OTHER
         )
-    config["arena_email"] = email
-    config["arena_password"] = pw
+    if account is None:
+        account = {"email": email, "password": pw, "auth_token": ""}
+        accounts.append(account)
+    else:
+        account["password"] = pw
+    set_arena_accounts(config, accounts)
     save_config(config, preserve_auth_tokens=False)
 
     if action == "save_and_login":
-        new_token = await sign_in_arena_email_via_http(email, pw, config)
-        if new_token:
-            global EPHEMERAL_ARENA_AUTH_TOKEN
-            EPHEMERAL_ARENA_AUTH_TOKEN = new_token
+        async with ARENA_AUTH_REFRESH_LOCK:
             from .auth import _persist_refreshed_auth_token
 
-            _persist_refreshed_auth_token(config, "", new_token)
+            latest = get_config()
+            account = get_arena_account(latest, email=email)
+            new_token = None
+            saved = False
+            if account and account["password"] == pw:
+                account_cfg = arena_account_session_config(latest, email=email)
+                new_token = await sign_in_arena_email_via_http(email, pw, account_cfg)
+                saved = bool(
+                    new_token
+                    and _persist_refreshed_auth_token(
+                        account_cfg, account.get("auth_token", ""), new_token, account_email=email
+                    )
+                )
+        if saved:
+            EPHEMERAL_ARENA_AUTH_TOKEN = new_token
             return RedirectResponse(
                 url="/dashboard?notice=account_signed_in", status_code=status.HTTP_303_SEE_OTHER
             )
@@ -2528,6 +2601,19 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         ).hexdigest()[:16]
         per_key_sessions = chat_sessions.setdefault(api_key["key"], {})
         session = per_key_sessions.get(conversation_id)
+        account_cfg = get_config()
+        if account_cfg.get("arena_accounts"):
+            await refresh_configured_arena_accounts()
+            account_cfg = get_config()
+        bound_account_email = str(session.get("arena_account_email") or "") if session else ""
+        if bound_account_email:
+            account = get_arena_account(account_cfg, email=bound_account_email)
+            if not account or not is_probably_valid_arena_auth_token(account.get("auth_token", "")):
+                # The upstream conversation belongs to the old account. Replay the history
+                # into a new evaluation if that account no longer has a usable session.
+                per_key_sessions.pop(conversation_id, None)
+                session = None
+                bound_account_email = ""
         if session and session.get("model") == model_public_name and session.get("model_id"):
             _saved_caps = session.get("model_capabilities") or {}
             if num_images and not (_saved_caps.get("inputCapabilities") or {}).get("image"):
@@ -2577,7 +2663,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 detail="Tool calling is disabled (tool_calling_mode='error'). Set tool_calling_mode to 'json' or 'xml' to enable.",
             )
         tool_names = extract_tool_names(tools)
-        tools_active = bool(tools) and tool_mode in ("json", "xml") and tool_choice != "none"
+        tools_active = bool(tool_names) and tool_mode in ("json", "xml") and tool_choice != "none"
+        debug_print(f"🛠️ Client tools: {len(tool_names)} (mode={tool_mode}, active={tools_active})")
 
         # Process last message content (may include images)
         try:
@@ -2664,7 +2751,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     debug_print("🔐 Strict model: using cached reCAPTCHA v3 token in payload.")
                 else:
                     debug_print(
-                        "🔐 Strict model: reCAPTCHA token will be minted in the Chrome fetch session."
+                        "🔐 Strict model: reCAPTCHA token will be minted in the Playwright fetch session."
                     )
         else:
             # reCAPTCHA v3 tokens can behave like single-use tokens; force a fresh token for streaming requests.
@@ -2770,11 +2857,38 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         failed_tokens = set()
         force_browser_transports_in_stream = False
 
+        def _request_auth_token(exclude_tokens=None, *, allow_ephemeral_fallback=True):
+            if bound_account_email:
+                account = get_arena_account(get_config(), email=bound_account_email)
+                token = account.get("auth_token", "") if account else ""
+                if (
+                    token
+                    and token not in (exclude_tokens or set())
+                    and is_probably_valid_arena_auth_token(token)
+                ):
+                    return token
+                raise HTTPException(
+                    status_code=503, detail="Conversation's Arena account has no usable session"
+                )
+            return get_next_auth_token(
+                exclude_tokens=exclude_tokens, allow_ephemeral_fallback=allow_ephemeral_fallback
+            )
+
+        def _selected_account_email():
+            cfg = get_config()
+            account = (
+                get_arena_account(cfg, token=current_token) if cfg.get("arena_accounts") else None
+            )
+            return account["email"] if account else ""
+
         # Get initial auth token using round-robin (excluding any failed ones)
         current_token = ""
         try:
-            current_token = get_next_auth_token(exclude_tokens=failed_tokens)
+            current_token = _request_auth_token(exclude_tokens=failed_tokens)
         except HTTPException:
+            if bound_account_email:
+                per_key_sessions.pop(conversation_id, None)
+                raise
             debug_print("⚠️ No auth token configured; enabling browser/proxy transports.")
             current_token = ""
             force_browser_transports_in_stream = True
@@ -2783,6 +2897,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
         # available, switch to the first plausible token without mutating user config.
         if (
             strict_chrome_fetch_model
+            and not bound_account_email
             and current_token
             and not is_probably_valid_arena_auth_token(current_token)
         ):
@@ -2811,7 +2926,9 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
         # If we still don't have a usable token (e.g. only expired base64 sessions remain), try to refresh one
         # in-memory only (do not rewrite the user's config.json auth tokens).
-        if (not current_token) or (not is_probably_valid_arena_auth_token(current_token)):
+        if not bound_account_email and (
+            not current_token or not is_probably_valid_arena_auth_token(current_token)
+        ):
             try:
                 refreshed = await maybe_refresh_expired_auth_tokens(exclude_tokens=failed_tokens)
             except Exception:
@@ -2837,11 +2954,13 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                 debug_print("🔄 Refreshed arena-auth-prod-v1 session after 401. Retrying...")
                 return True
             try:
-                current_token = get_next_auth_token(exclude_tokens=failed_tokens)
+                current_token = _request_auth_token(exclude_tokens=failed_tokens)
                 headers = get_request_headers_with_token(current_token, recaptcha_token)
                 debug_print(f"🔄 Retrying with next token: {current_token[:20]}...")
                 return True
             except HTTPException as e:
+                if bound_account_email:
+                    per_key_sessions.pop(conversation_id, None)
                 debug_print(f"❌ No more tokens available: {e.detail}")
                 return False
 
@@ -2871,7 +2990,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                         if attempt < max_retries - 1:
                             try:
-                                current_token = get_next_auth_token(exclude_tokens=failed_tokens)
+                                current_token = _request_auth_token(exclude_tokens=failed_tokens)
                                 headers = get_request_headers_with_token(
                                     current_token, recaptcha_token
                                 )
@@ -2978,7 +3097,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             rotation_exclude = set(failed_tokens)
                             if current_token:
                                 rotation_exclude.add(current_token)
-                            current_token = get_next_auth_token(
+                            current_token = _request_auth_token(
                                 exclude_tokens=rotation_exclude, allow_ephemeral_fallback=False
                             )
                             headers = get_request_headers_with_token(current_token, recaptcha_token)
@@ -3037,7 +3156,8 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     or (model_public_name in STRICT_BROWSER_FETCH_MODELS)
                     or (proxy_active_at_start and not has_valid_auth_token)
                 )
-                prefer_chrome_transport = False
+                use_firefox = get_playwright_browser_name(get_config()) == "firefox"
+                prefer_chrome_transport = use_firefox
                 if use_browser_transports and (model_public_name in STRICT_BROWSER_FETCH_MODELS):
                     debug_print(
                         f"🔐 Strict model detected ({model_public_name}), enabling browser fetch transport."
@@ -3250,14 +3370,22 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     max_recaptcha_attempts: int,
                                 ) -> BrowserFetchStreamResponse | None:
                                     is_chrome = kind == "chrome"
-                                    label = "Chrome" if is_chrome else "Camoufox"
+                                    label = (
+                                        ("Firefox" if use_firefox else "Chrome")
+                                        if is_chrome
+                                        else "Camoufox"
+                                    )
                                     debug_print(
                                         f"{'🌐' if is_chrome else '🦊'} Using {label} fetch transport for streaming..."
                                     )
                                     try:
                                         auth_for_browser = str(auth_token or "").strip()
                                         cand = str(EPHEMERAL_ARENA_AUTH_TOKEN or "").strip()
-                                        if cand:
+                                        if (
+                                            cand
+                                            and not bound_account_email
+                                            and not _selected_account_email()
+                                        ):
                                             try:
                                                 if (
                                                     is_probably_valid_arena_auth_token(cand)
@@ -3353,6 +3481,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 try:
                                     if (
                                         proxy_auth_token
+                                        and not _selected_account_email()
                                         and not str(proxy_auth_token).startswith("base64-")
                                         and is_arena_auth_token_expired(
                                             proxy_auth_token, skew_seconds=0
@@ -3837,7 +3966,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 and transport_used == "chrome"
                                             ):
                                                 debug_print(
-                                                    "Switching to Camoufox-first after repeated Chrome reCAPTCHA failures."
+                                                    "Switching to Camoufox-first after repeated Playwright reCAPTCHA failures."
                                                 )
                                                 use_browser_transports = True
                                                 prefer_chrome_transport = False
@@ -3848,7 +3977,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                                 and transport_used != "chrome"
                                             ):
                                                 debug_print(
-                                                    "🌐 Switching to Chrome fetch transport after repeated reCAPTCHA failures."
+                                                    "🌐 Switching to Playwright fetch transport after repeated reCAPTCHA failures."
                                                 )
                                                 use_browser_transports = True
                                                 prefer_chrome_transport = True
@@ -4017,7 +4146,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                         )
                                         failed_tokens.add(current_token)
                                         try:
-                                            current_token = get_next_auth_token(
+                                            current_token = _request_auth_token(
                                                 exclude_tokens=failed_tokens
                                             )
                                             headers = get_request_headers_with_token(
@@ -4140,6 +4269,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                     "model": model_public_name,
                                     "model_id": model_id,
                                     "model_capabilities": model_capabilities,
+                                    "arena_account_email": _selected_account_email(),
                                     "messages": [
                                         {"id": user_msg_id, "role": "user", "content": prompt},
                                         assistant_message,
@@ -4317,7 +4447,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
             if response is None:
                 if strict_chrome_fetch_model or force_browser_transports_in_stream:
                     debug_print(
-                        f"🌐 Using Chrome fetch transport for non-streaming strict model ({model_public_name})..."
+                        f"🌐 Using Playwright fetch transport for non-streaming strict model ({model_public_name})..."
                     )
                     # Chrome fetch transport has its own internal reCAPTCHA retries,
                     # but we add an outer loop here to handle token rotation (401) and rate limits (429).
@@ -4333,7 +4463,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                         if response is None:
                             debug_print(
-                                f"⚠️ Chrome fetch transport failed (attempt {chrome_attempt + 1}). Trying Camoufox..."
+                                f"⚠️ Playwright fetch transport failed (attempt {chrome_attempt + 1}). Trying Camoufox..."
                             )
                             response = await fetch_lmarena_stream_via_camoufox(
                                 http_method=http_method,
@@ -4347,7 +4477,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
 
                         if response.status_code == HTTPStatus.UNAUTHORIZED:
                             debug_print(
-                                f"🔒 Token {current_token[:20]}... expired in Chrome fetch (attempt {chrome_attempt + 1})"
+                                f"🔒 Token {current_token[:20]}... expired in Playwright fetch (attempt {chrome_attempt + 1})"
                             )
                             failed_tokens.add(current_token)
                             # (Pruning disabled)
@@ -4357,7 +4487,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                                 break
                         elif response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
                             debug_print(
-                                f"⏱️  Rate limit in Chrome fetch (attempt {chrome_attempt + 1})"
+                                f"⏱️  Rate limit in Playwright fetch (attempt {chrome_attempt + 1})"
                             )
                             if chrome_attempt < max_chrome_retries - 1:
                                 sleep_seconds = get_rate_limit_sleep_seconds(
@@ -4378,7 +4508,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                             in str(getattr(http_err.response, "text", "") or "").lower()
                         ):
                             debug_print(
-                                "🌐 Direct HTTP hit reCAPTCHA 403; falling back to Chrome fetch..."
+                                "🌐 Direct HTTP hit reCAPTCHA 403; falling back to Playwright fetch..."
                             )
                             if isinstance(payload, dict):
                                 payload["recaptchaV3Token"] = ""
@@ -4508,6 +4638,7 @@ async def api_chat_completions(request: Request, api_key: dict = Depends(rate_li
                     "model": model_public_name,
                     "model_id": model_id,
                     "model_capabilities": model_capabilities,
+                    "arena_account_email": _selected_account_email(),
                     "messages": [
                         {"id": user_msg_id, "role": "user", "content": prompt},
                         assistant_message,

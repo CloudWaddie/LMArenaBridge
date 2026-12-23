@@ -17,6 +17,41 @@ def _resp(body: str, status: int = 200) -> requests.Response:
 
 
 class TestToolCallingAndHistory(BaseBridgeTest):
+    async def test_followup_uses_current_host_tool_definitions(self) -> None:
+        from src.tool_calling import build_prompt_from_messages
+
+        messages = [
+            {"role": "user", "content": "Inspect the repository."},
+            {"role": "assistant", "content": "I have no shell."},
+            {"role": "user", "content": "Continue."},
+        ]
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "exec", "parameters": {"type": "object"}},
+            }
+        ]
+        prompt = build_prompt_from_messages(
+            messages, "Continue.", is_followup_session=True, tools=tools, tool_choice="required"
+        )
+        self.assertIn('"name": "exec"', prompt)
+        self.assertIn("external host agent", prompt)
+        self.assertIn("MUST invoke at least one tool", prompt)
+        self.assertTrue(prompt.endswith("Continue."))
+
+    async def test_openai_shaped_tool_calls_are_normalized(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        call = {
+            "type": "function",
+            "function": {"name": "exec", "arguments": '{"command":"pwd"}'},
+        }
+        for text in (json.dumps(call), f"```json\n{json.dumps({'tool_calls': [call]})}\n```"):
+            remaining, calls = parse_tool_calls_from_text(text, allowed_names={"exec"})
+            self.assertEqual(remaining, "")
+            self.assertEqual(calls[0]["function"], call["function"])
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names=set())[1], [])
+
     def _cfg(self, mode: str = "json") -> None:
         self.setup_config(
             {
@@ -271,6 +306,7 @@ class TestToolCallingAndHistory(BaseBridgeTest):
                 self.assertEqual(r2.json()["stop_reason"], "end_turn")
                 self.assertIn("24C", r2.json()["content"][0]["text"])
                 self.assertIn("24C sunny", seen_prompts[1])
+                self.assertIn("Available tools:", seen_prompts[1])
 
     async def test_streaming_tool_calls_emitted_as_delta_tool_calls(self) -> None:
         self._cfg("json")

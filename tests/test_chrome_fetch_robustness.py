@@ -1,8 +1,94 @@
+import os
+import sqlite3
+import tempfile
 import unittest
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 
 class TestChromeFetchRobustness(unittest.IsolatedAsyncioTestCase):
+    async def test_native_firefox_refreshes_managed_profile(self):
+        from src.browser_utils import playwright_persistent_context
+        from src.firefox_profile import SYNC_MARKER, firefox_profile_lock, sync_firefox_profile
+
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "regular"
+            profile = Path(root) / "bridge"
+            source.mkdir()
+            (source / "lock").write_text("regular Firefox lock")
+            config = {
+                "playwright_browser": "firefox",
+                "firefox_profile_dir": str(profile),
+                "firefox_profile_source_dir": str(source),
+                "firefox_profile_sync_interval_seconds": 1800,
+            }
+            playwright = AsyncMock()
+            with closing(sqlite3.connect(source / "cookies.sqlite")) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("CREATE TABLE cookies (value TEXT)")
+                db.execute("INSERT INTO cookies VALUES ('initial')")
+                db.commit()
+
+                async with playwright_persistent_context(
+                    playwright, config, "config.json", headless=True
+                ):
+                    self.assertFalse((profile / "lock").exists())
+                    with self.assertRaises(RuntimeError), firefox_profile_lock(profile):
+                        self.fail("Profile lock should be held while the browser is open")
+
+                with closing(sqlite3.connect(profile / "cookies.sqlite")) as copy:
+                    self.assertEqual(
+                        copy.execute("SELECT value FROM cookies").fetchone()[0], "initial"
+                    )
+
+                db.execute("UPDATE cookies SET value = 'updated'")
+                db.commit()
+                with firefox_profile_lock(profile):
+                    self.assertFalse(sync_firefox_profile(config, profile))
+
+                os.utime(profile / SYNC_MARKER, (1, 1))
+                async with playwright_persistent_context(
+                    playwright, config, "config.json", headless=True
+                ):
+                    pass
+
+                with closing(sqlite3.connect(profile / "cookies.sqlite")) as copy:
+                    self.assertEqual(
+                        copy.execute("SELECT value FROM cookies").fetchone()[0], "updated"
+                    )
+                self.assertTrue((source / "lock").exists())
+
+    async def test_native_firefox_uses_configured_profile(self):
+        from src.browser_utils import playwright_persistent_context
+
+        playwright = AsyncMock()
+        context = AsyncMock()
+        playwright.firefox.launch_persistent_context.return_value = context
+        config = {
+            "playwright_browser": "firefox",
+            "firefox_executable_path": "/usr/bin/firefox",
+            "firefox_profile_dir": "/home/test/.mozilla/firefox/profile",
+            "firefox_window_class": "lmarenabridge",
+        }
+
+        with patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-test"}, clear=True):
+            async with playwright_persistent_context(
+                playwright, config, "config.json", headless=True, user_agent="old-user-agent"
+            ) as result:
+                self.assertIs(result, context)
+
+        playwright.firefox.launch_persistent_context.assert_awaited_once_with(
+            user_data_dir="/home/test/.mozilla/firefox/profile",
+            channel="moz-firefox",
+            executable_path="/usr/bin/firefox",
+            args=["--no-remote"],
+            env={"WAYLAND_DISPLAY": "wayland-test", "MOZ_APP_REMOTINGNAME": "lmarenabridge"},
+            headless=True,
+        )
+        playwright.chromium.launch_persistent_context.assert_not_awaited()
+        context.close.assert_awaited_once()
+
     async def test_fetch_via_chrome_retries_cloudflare(self):
         from src import main
 

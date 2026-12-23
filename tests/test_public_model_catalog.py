@@ -30,6 +30,7 @@ class TestPublicModelCatalog(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(main.httpx, "AsyncClient", return_value=client),
             patch.object(main, "AsyncCamoufox", side_effect=RuntimeError("browser unavailable")),
+            patch.object(main, "get_config", return_value={}),
             patch.object(main, "save_models") as save_models,
         ):
             await main.get_initial_data()

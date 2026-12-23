@@ -86,7 +86,18 @@ You have two ways to authenticate with `arena.ai`:
 
 ### 1. Email & Password Auto-Refresh *(Recommended)*
 
-Configure `arena_email` and `arena_password` in `/dashboard`, `config.json`, or via `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD`. Whenever cookies expire or upstream returns `401`, the bridge automatically signs in via `POST https://arena.ai/nextjs-api/sign-in/email` and persists all returned `Set-Cookie` headers (`arena-auth-prod-v1.0`, `.1`, `__cf_bm`, `_vcrr_*`).
+Add accounts in the **Arena accounts** section of `/dashboard`, or configure `arena_accounts` in `config.json`:
+
+```json
+{
+  "arena_accounts": [
+    { "email": "first@example.com", "password": "<password>" },
+    { "email": "second@example.com", "password": "<password>" }
+  ]
+}
+```
+
+The bridge signs in to each saved account, keeps its session and refresh credentials together, and rotates available accounts for new conversations. Follow-up requests retain the account that owns their upstream conversation. Single-account `arena_email` / `arena_password` settings and `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD` remain supported. Manual tokens can still be added to the same pool.
 
 > [!TIP]
 > For security, `/dashboard` only accepts Arena password submissions over **HTTPS** or **localhost**.
@@ -122,11 +133,22 @@ Configure this in `/dashboard` (**Battle-free Sessions**) or via `bid_dodge_turn
 | Setting (`config.json`) | Env Var | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `password` | — | `"admin"` | Dashboard login password |
-| `arena_email` / `arena_password` | `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD` | `""` | Arena account for automatic HTTP sign-in & cookie refresh |
+| `arena_accounts` | — | `[]` | Saved email/password accounts with independently renewed sessions |
+| `arena_email` / `arena_password` | `LM_ARENA_EMAIL` / `LM_ARENA_PASSWORD` | `""` | Legacy single account for automatic sign-in and cookie refresh |
 | `auth_tokens` | — | `[]` | Combined `arena-auth-prod-v1` cookie tokens (auto-chunked on send) |
 | `proxy_url` | `LM_PROXY_URL` | `""` | Optional HTTP/HTTPS/SOCKS5 proxy (`scheme://user:pass@host:port` or `host:port:user:pass`) |
 | `bid_dodge_turns` | — | `80` | Battle-free follow-up turn target (`0`–`150`, 5 s search cap) |
 | `api_keys` | — | `[]` | Client API keys with per-key RPM rate limits |
+| `playwright_browser` | — | `"chromium"` | Browser engine for Playwright fetches, token refresh, and account recovery (`chromium` or `firefox`) |
+| `firefox_profile_dir` | — | `firefox_grecaptcha/` | Persistent profile for Playwright Firefox fetch and token refresh |
+| `firefox_executable_path` | — | `""` | Path to installed Firefox for native Firefox automation through WebDriver BiDi |
+| `firefox_window_class` | — | `""` | Dedicated Firefox application ID for window-manager rules |
+| `firefox_profile_source_dir` | — | `""` | Regular Firefox profile to copy into the bridge's dedicated profile directory |
+| `firefox_profile_sync_interval_seconds` | — | `1800` | Minimum time between profile refreshes (`0` disables automatic refresh after the initial copy) |
+
+Set `playwright_browser` to `"firefox"` in `config.json`. Use `firefox_executable_path` to launch your installed Firefox through WebDriver BiDi and `firefox_profile_dir` to use an existing profile. Close Firefox before the bridge launches that profile, since Firefox requires exclusive access. Without `firefox_executable_path`, install the Playwright-compatible Firefox build with `python -m playwright install firefox`.
+
+To keep your regular Firefox open, set `firefox_profile_source_dir` to its profile directory and `firefox_profile_dir` to a separate, private directory. The bridge creates a one-way profile snapshot and refreshes it before the next browser launch when the sync interval has elapsed. The snapshot includes the current cookies and persistent storage, excluding browser locks, disposable caches and saved open tabs. Run `python -m src.firefox_profile` to refresh the copy immediately when the bridge's browser is idle. Profile copies contain sensitive browser data.
 
 See [`CLAUDE.md`](CLAUDE.md) for architecture details, transport fallback order, and test commands.
 
@@ -146,6 +168,6 @@ While logged in to `/dashboard`, open **`GET /debug`** (or click **Copy /debug o
 The OpenAI-compatible `/api/v1/chat/completions` and Anthropic-style `/api/v1/messages` endpoints are intended for interactive chat, not as drop-in backends for coding agents that rely on native tool calling:
 
 - **History & system prompts:** System instructions are prepended as plain text. Follow-ups reuse the active Arena conversation rather than replaying arbitrary client-edited history.
-- **Tools:** Native tool definitions, `tool_choice`, and tool-call streaming are not natively supported by Arena's evaluation endpoint.
+- **Tools:** Arena's evaluation endpoint accepts text prompts. The bridge emulates tool calls by adding the client's available tool schemas to the prompt and converting the model's structured text into OpenAI or Anthropic tool-call responses. Tool execution takes place in the client, and successful calls depend on the upstream model following the instructions. The bridge logs `Client tools: N (mode=json, active=True)` when tools are supplied and enabled.
 - **Sampling controls:** Parameters such as `max_tokens` and `reasoning_effort` are not forwarded to Arena.
 - **Rate limits:** LM Arena rate-limits new conversation creation aggressively (real `Retry-After` windows up to ~20 minutes when hammered) — keep request bursts small.

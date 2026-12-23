@@ -21,6 +21,9 @@ import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .browser_utils import firefox_window_options, playwright_persistent_context
+from .config import get_playwright_browser_name
+
 
 def _m():
     """Late import of main module so tests can patch main.X and it is reflected here."""
@@ -463,11 +466,11 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
     except Exception:
         return None
 
-    chrome_path = find_chrome_executable()
-    if not chrome_path:
+    use_firefox = get_playwright_browser_name(config) == "firefox"
+    chrome_path = None if use_firefox else find_chrome_executable()
+    if not use_firefox and not chrome_path:
         return None
-
-    profile_dir = Path(_m().CONFIG_FILE).with_name("chrome_grecaptcha")
+    browser_label = "Firefox" if use_firefox else "Chrome"
 
     cf_clearance = str(config.get("cf_clearance") or "").strip()
     cf_bm = str(config.get("cf_bm") or "").strip()
@@ -488,19 +491,18 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
         cookies.append(
             {"name": "provisional_user_id", "value": provisional_user_id, "domain": ".arena.ai"}
         )
-    async with async_playwright() as p:
-        context = await p.chromium.launch_persistent_context(
-            user_data_dir=str(profile_dir),
-            executable_path=chrome_path,
+    async with (
+        async_playwright() as p,
+        playwright_persistent_context(
+            p,
+            config,
+            _m().CONFIG_FILE,
             headless=False,  # Headful for better reCAPTCHA score/warmup
             user_agent=user_agent or None,
             **(await _m().browser_proxy_kwargs(config)),
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-first-run",
-                "--no-default-browser-check",
-            ],
-        )
+            **({"executable_path": chrome_path} if chrome_path else {}),
+        ) as context,
+    ):
         try:
             # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.
             with contextlib.suppress(Exception):
@@ -550,7 +552,7 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                 page,
                 config,
                 mode_key="chrome_fetch_window_mode",
-                marker="LMArenaBridge Chrome Fetch",
+                marker=f"LMArenaBridge {browser_label} Fetch",
                 headless=False,
             )
             await page.goto(
@@ -623,10 +625,8 @@ async def get_recaptcha_v3_token_with_chrome(config: dict) -> str | None:
                 return token
             return None
         except Exception as e:
-            _m().debug_print(f"⚠️ Chrome reCAPTCHA retrieval failed: {e}")
+            _m().debug_print(f"⚠️ {browser_label} reCAPTCHA retrieval failed: {e}")
             return None
-        finally:
-            await context.close()
 
 
 async def get_recaptcha_v3_token() -> str | None:
@@ -652,7 +652,10 @@ async def get_recaptcha_v3_token() -> str | None:
         # Use main world (main_world_eval=True) to access wrappedJSObject properly.
         # This bypasses Firefox's Xray wrapper for cross-origin reCAPTCHA objects.
         async with _m().AsyncCamoufox(
-            headless=True, main_world_eval=True, **(await _m().browser_proxy_kwargs(config))
+            headless=True,
+            main_world_eval=True,
+            **(await _m().browser_proxy_kwargs(config)),
+            **firefox_window_options(config),
         ) as browser:
             context = await browser.new_context()
             if cf_clearance:

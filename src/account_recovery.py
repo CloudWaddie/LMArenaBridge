@@ -21,11 +21,14 @@ from .auth import (
     _decode_arena_auth_session_token,
     _persist_refreshed_auth_token,
     _upsert_browser_session_into_config,
+    arena_account_session_config,
     browser_proxy_kwargs,
     get_arena_email_credentials,
     is_arena_auth_token_expired,
     sign_in_arena_email_via_http,
 )
+from .browser_utils import firefox_launch_options
+from .config import get_playwright_browser_name
 from .recaptcha import find_chrome_executable
 
 _ACCOUNT_RECOVERY_LOCK: asyncio.Lock = asyncio.Lock()
@@ -81,18 +84,26 @@ def _extract_arena_auth_from_cookies(cookies: list[dict[str, Any]]) -> str:
 
 @asynccontextmanager
 async def _arena_email_page(address: str, headless: bool, cfg: dict[str, Any] | None = None):
-    """Launch Chrome, open Arena's email dialog, submit `address`, and yield `(page, context)`."""
+    """Launch the configured browser and open Arena's email dialog."""
+    use_firefox = get_playwright_browser_name(cfg) == "firefox"
     launch_kwargs: dict[str, Any] = {
         "headless": bool(headless),
-        "args": ["--disable-blink-features=AutomationControlled", "--window-position=-2400,-2400"],
     }
     launch_kwargs.update(await browser_proxy_kwargs(cfg))
-    chrome_exe = find_chrome_executable()
-    if chrome_exe:
-        launch_kwargs["executable_path"] = chrome_exe
+    if use_firefox:
+        launch_kwargs.update(firefox_launch_options(cfg))
+    else:
+        launch_kwargs["args"] = [
+            "--disable-blink-features=AutomationControlled",
+            "--window-position=-2400,-2400",
+        ]
+        chrome_exe = find_chrome_executable()
+        if chrome_exe:
+            launch_kwargs["executable_path"] = chrome_exe
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(**launch_kwargs)
+        browser_type = p.firefox if use_firefox else p.chromium
+        browser = await browser_type.launch(**launch_kwargs)
         try:
             context = await browser.new_context()
             page = await context.new_page()
@@ -183,7 +194,7 @@ async def login_arena_email_account(
     config: dict[str, Any] | None = None,
     headless: bool = False,
 ) -> str | None:
-    """Log into an existing Arena email/password account via Playwright Chrome."""
+    """Log into an existing Arena email/password account via Playwright."""
     address, password = str(address or "").strip(), str(password or "").strip()
     if not address or not password:
         return None
@@ -269,7 +280,8 @@ async def recover_arena_auth_session(
         def env_or_cfg(env, key, default=""):
             return str(os.environ.get(env) or cfg.get(key) or default).strip()
 
-        email_addr, email_pw = get_arena_email_credentials(cfg)
+        cfg = arena_account_session_config(cfg, token=old_token)
+        email_addr, email_pw = get_arena_email_credentials(cfg, token=old_token)
         token: str | None = None
         new_managed_account: dict | None = None
 
@@ -288,7 +300,7 @@ async def recover_arena_auth_session(
                 except Exception as exc:
                     _main.debug_print(f"⚠️ Arena email re-login failed: {type(exc).__name__}: {exc}")
 
-        if not token:
+        if not token and not cfg.get("arena_accounts"):
             imap_host = env_or_cfg("LM_IMAP_HOST", "imap_host")
             imap_user = env_or_cfg("LM_IMAP_USER", "imap_user")
             imap_pass = env_or_cfg("LM_IMAP_PASSWORD", "imap_password")
@@ -327,10 +339,15 @@ async def recover_arena_auth_session(
                     )
 
         if token and is_signed_in_arena_auth_token(token):
+            if not _persist_refreshed_auth_token(
+                cfg,
+                old_token,
+                token,
+                managed_account=new_managed_account,
+                account_email=email_addr or None,
+            ):
+                return None
             _main.EPHEMERAL_ARENA_AUTH_TOKEN = token
-            _persist_refreshed_auth_token(
-                cfg, old_token, token, managed_account=new_managed_account
-            )
             _main.debug_print("✅ Recovered signed-in arena-auth-prod-v1 session.")
             return token
         return None

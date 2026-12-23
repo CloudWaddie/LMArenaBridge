@@ -90,6 +90,31 @@ class TestCamoufoxBufferedAndProxyQueue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp._text, 'a0:"ok"')
 
+    async def test_managed_account_skips_legacy_proxy_without_account_selection(self) -> None:
+        from src import main
+
+        config = {
+            "arena_accounts": [
+                {"email": "first@example.com", "password": "pw", "auth_token": "managed-token"},
+            ]
+        }
+        main.proxy_pending_tasks.clear()
+        main.proxy_task_queue.clear()
+        with (
+            patch.object(main, "get_config", return_value=config),
+            patch.object(
+                main, "fetch_lmarena_stream_via_userscript_proxy", AsyncMock(return_value=None)
+            ),
+        ):
+            result = await main.fetch_via_proxy_queue(
+                "https://arena.ai/nextjs-api/stream/create-evaluation",
+                {"hello": "world"},
+                auth_token="managed-token",
+            )
+        self.assertIsNone(result)
+        self.assertEqual(main.proxy_task_queue, [])
+        self.assertEqual(main.proxy_pending_tasks, {})
+
     async def test_fetch_via_proxy_queue_cleans_up_on_timeout(self) -> None:
         from src import main
 

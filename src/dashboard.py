@@ -448,6 +448,8 @@ input, textarea {
   font-size: 13px;
 }
 input::placeholder, textarea::placeholder { color: var(--faint); }
+.checkbox { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; cursor: pointer; }
+.checkbox input[type="checkbox"] { width: auto; margin: 0; }
 input:focus, textarea:focus {
   outline: none;
   border-color: #6c6c73;
@@ -969,11 +971,15 @@ def render_dashboard_html(
                 <input type="password" id="arena_password" name="arena_password" autocomplete="current-password">
               </div>
             </div>
-            <label class="checkbox"><input type="hidden" name="auto_relogin" value="0"><input type="checkbox" name="auto_relogin" value="1" {auto_relogin_checked}> Auto re-login when the session expires</label>
             <div class="actions">
               <button type="submit" name="action" value="save_and_login" class="btn btn-primary">Add and sign in</button>
               <button type="submit" name="action" value="save" class="btn">Add account</button>
             </div>
+          </form>
+          <form action="/save-arena-account" method="post" style="margin-top:20px">
+            <input type="hidden" name="csrf_token" value="{csrf_esc}">
+            <label class="checkbox"><input type="hidden" name="auto_relogin" value="0"><input type="checkbox" name="auto_relogin" value="1" {auto_relogin_checked}> Auto re-login when the session expires</label>
+            <button type="submit" name="action" value="save_preference" class="btn">Save sign-in preference</button>
           </form>
         </div>
       </section>

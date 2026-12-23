@@ -3051,6 +3051,10 @@ async def save_arena_account(
         config = get_config()
         if auto_relogin:
             config["auto_relogin"] = "1" in auto_relogin
+        if action == "save_preference":
+            if not save_config(config):
+                raise HTTPException(500, "Could not save sign-in preference.")
+            return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
         accounts = get_arena_accounts(config)
         email = arena_email.strip()
         account = next((a for a in accounts if a["email"].lower() == email.lower()), None)

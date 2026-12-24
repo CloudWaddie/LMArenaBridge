@@ -17,6 +17,8 @@ class TestChromeFetchRobustness(unittest.IsolatedAsyncioTestCase):
             profile = Path(root) / "bridge"
             source.mkdir()
             (source / "lock").write_text("regular Firefox lock")
+            (source / "key4.db").write_text("private")
+            (source / "logins.json").write_text("private")
             config = {
                 "playwright_browser": "firefox",
                 "firefox_profile_dir": str(profile),
@@ -26,23 +28,26 @@ class TestChromeFetchRobustness(unittest.IsolatedAsyncioTestCase):
             playwright = AsyncMock()
             with closing(sqlite3.connect(source / "cookies.sqlite")) as db:
                 db.execute("PRAGMA journal_mode=WAL")
-                db.execute("CREATE TABLE cookies (value TEXT)")
-                db.execute("INSERT INTO cookies VALUES ('initial')")
+                db.execute("CREATE TABLE moz_cookies (host TEXT, value TEXT)")
+                db.execute("INSERT INTO moz_cookies VALUES ('.arena.ai', 'initial')")
+                db.execute("INSERT INTO moz_cookies VALUES ('notarena.ai', 'unrelated')")
                 db.commit()
 
                 async with playwright_persistent_context(
                     playwright, config, "config.json", headless=True
                 ):
                     self.assertFalse((profile / "lock").exists())
+                    self.assertFalse((profile / "key4.db").exists())
+                    self.assertFalse((profile / "logins.json").exists())
                     with self.assertRaises(RuntimeError), firefox_profile_lock(profile):
                         self.fail("Profile lock should be held while the browser is open")
 
                 with closing(sqlite3.connect(profile / "cookies.sqlite")) as copy:
                     self.assertEqual(
-                        copy.execute("SELECT value FROM cookies").fetchone()[0], "initial"
+                        copy.execute("SELECT value FROM moz_cookies").fetchall(), [("initial",)]
                     )
 
-                db.execute("UPDATE cookies SET value = 'updated'")
+                db.execute("UPDATE moz_cookies SET value = 'updated' WHERE host = '.arena.ai'")
                 db.commit()
                 with firefox_profile_lock(profile):
                     self.assertFalse(sync_firefox_profile(config, profile))
@@ -55,7 +60,7 @@ class TestChromeFetchRobustness(unittest.IsolatedAsyncioTestCase):
 
                 with closing(sqlite3.connect(profile / "cookies.sqlite")) as copy:
                     self.assertEqual(
-                        copy.execute("SELECT value FROM cookies").fetchone()[0], "updated"
+                        copy.execute("SELECT value FROM moz_cookies").fetchall(), [("updated",)]
                     )
                 self.assertTrue((source / "lock").exists())
 

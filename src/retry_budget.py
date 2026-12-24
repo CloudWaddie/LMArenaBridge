@@ -8,6 +8,7 @@ place and can be tested without an HTTP request.
 from __future__ import annotations
 
 MAX_429_RETRIES = 3
+MAX_401_RETRIES = 3
 MAX_403_RETRIES = 5
 MAX_RECAPTCHA_403_FAILURES = 5
 MAX_NO_DELTA_FAILURES = 10
@@ -16,10 +17,11 @@ MAX_NO_DELTA_FAILURES = 10
 class StreamRetryBudget:
     """Tracks repeated upstream failures for one streaming request."""
 
-    __slots__ = ("retry_429", "retry_403", "recaptcha_403", "no_delta")
+    __slots__ = ("retry_429", "retry_401", "retry_403", "recaptcha_403", "no_delta")
 
     def __init__(self) -> None:
         self.retry_429 = 0
+        self.retry_401 = 0
         self.retry_403 = 0
         self.recaptcha_403 = 0
         self.no_delta = 0
@@ -28,6 +30,17 @@ class StreamRetryBudget:
         """Record a 429. Returns True when retries are exhausted."""
         self.retry_429 += 1
         return self.retry_429 > MAX_429_RETRIES
+
+    def note_401(self) -> bool:
+        """Record a 401 that rotated to another token. True when exhausted.
+
+        Token rotation can succeed forever when every pooled token is an
+        expired session: each 401 marks one failed and hands out the next.
+        Without this budget a request cycles 401s until the overall stream
+        deadline, holding the client open with keep-alives.
+        """
+        self.retry_401 += 1
+        return self.retry_401 > MAX_401_RETRIES
 
     def note_403(self) -> bool:
         """Record a 403. Returns True when retries are exhausted."""

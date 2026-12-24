@@ -90,7 +90,7 @@ class TestSafePageEvaluate(unittest.IsolatedAsyncioTestCase):
                         return _InjectPage()
 
                 class _Browser:
-                    async def new_context(self):
+                    async def new_context(self, **kwargs):
                         return _Context()
 
                 return _Browser()

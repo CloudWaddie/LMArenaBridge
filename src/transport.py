@@ -11,10 +11,12 @@ on main.X remain effective.
 
 import asyncio
 import contextlib
+import hmac
 import json
 import os
 import re
 import uuid
+import weakref
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -23,7 +25,7 @@ from fastapi import HTTPException, Request
 
 from . import constants as _constants
 from .auth import arena_account_session_config, arena_token_email, get_arena_account
-from .browser_utils import firefox_window_options, playwright_persistent_context
+from .browser_utils import bounded_camoufox, close_camoufox_cm, firefox_page, firefox_window_options
 from .config import get_playwright_browser_name
 
 HTTPStatus = _constants.HTTPStatus
@@ -202,7 +204,7 @@ def _build_desired_arena_cookies(
         cookie_definitions.append((str(cookie_map.get("_GRECAPTCHA") or "").strip(), "_GRECAPTCHA"))
 
     desired_cookies = [
-        {"name": name, "value": value, "domain": domain}
+        {"name": name, "value": value, "domain": domain, "path": "/"}
         for value, name in cookie_definitions
         if value
         for domain in (".lmarena.ai", ".arena.ai")
@@ -218,6 +220,66 @@ def _build_desired_arena_cookies(
         else:
             desired_cookies.extend(_arena_auth_cookie_specs(auth_token))
     return desired_cookies
+
+
+# Long-lived pooled pages cannot expose the same binding twice ("Function
+# reportChunk has been already registered"), so the binding is installed once
+# per page and dispatches to the handler of the current request. Pooled access
+# is serialized, so at most one handler per page is live at a time.
+_REPORT_CHUNK_HANDLERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+async def _bind_report_chunk(page, handler) -> None:
+    try:
+        _REPORT_CHUNK_HANDLERS[page] = handler
+    except TypeError:  # page is not weak-referenceable
+        await page.expose_binding("reportChunk", handler)
+        return
+
+    async def _dispatch(source, line):
+        current = _REPORT_CHUNK_HANDLERS.get(page)
+        if current is not None:
+            await current(source, line)
+
+    with contextlib.suppress(Exception):
+        await page.expose_binding("reportChunk", _dispatch)
+
+
+# A chrome fetch keeps streaming from the page after the fetch function
+# returns. The pool lease stays reserved until the response is consumed or
+# closed, so nothing can recycle Chrome mid-stream.
+POOL_LEASE_MAX_SECONDS = 900.0
+
+
+class _FirefoxLease(contextlib.AsyncExitStack):
+    """Close Firefox once, even if the stream ends while its reader is closing."""
+
+    _closing: asyncio.Task | None = None
+
+    async def release(self) -> None:
+        if self._closing is None:
+            self._closing = asyncio.create_task(self.aclose())
+        await asyncio.shield(self._closing)
+
+
+async def _attach_pool_lease(response, lease) -> None:
+    done_event = getattr(response, "_done_event", None)
+    if done_event is None:
+        # Buffered response: the in-page work has already finished.
+        await lease.release()
+        return
+
+    async def _release_when_done() -> None:
+        try:
+            await asyncio.wait_for(done_event.wait(), timeout=POOL_LEASE_MAX_SECONDS)
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                await lease.release()
+
+    response._pool_lease = lease
+    response._pool_release_task = asyncio.create_task(_release_when_done())
 
 
 def _browser_matches_managed_account(config: dict, requested_token: str, actual_token: str) -> bool:
@@ -247,6 +309,30 @@ def _browser_auth_token(cookies: list[dict]) -> str:
     )
 
 
+def _persist_browser_identity(cookies: list[dict], user_agent=None, *, requested_token=""):
+    observed = _browser_auth_token(cookies)
+
+    def update(config):
+        if not isinstance(config.get("arena_accounts"), list):
+            return _m()._upsert_browser_session_into_config(config, cookies, user_agent=user_agent)
+        identity = [
+            c for c in cookies if not str(c.get("name", "")).startswith("arena-auth-prod-v1")
+        ]
+        if not observed and not requested_token:
+            return _m()._upsert_browser_session_into_config(config, identity, user_agent=user_agent)
+        owner = get_arena_account(config, token=observed) if observed else None
+        if not owner or (requested_token and owner["auth_token"] != requested_token):
+            return False
+        for account in config["arena_accounts"]:
+            if account["email"].lower() == owner["email"].lower():
+                return _m()._upsert_browser_session_into_config(
+                    account, identity, user_agent=user_agent
+                )
+        return False
+
+    _m()._update_config(update, preserve_auth_tokens=False)
+
+
 async def _run_in_page_streaming_fetch(
     *,
     page,
@@ -271,7 +357,7 @@ async def _run_in_page_streaming_fetch(
         if line and line.strip():
             await lines_queue.put(line)
 
-    await page.expose_binding("reportChunk", _report_chunk)
+    await _bind_report_chunk(page, _report_chunk)
 
     result: dict = {"status": 0, "headers": {}, "text": ""}
     for attempt in range(max_recaptcha_attempts):
@@ -288,6 +374,18 @@ async def _run_in_page_streaming_fetch(
                     payload["recaptchaV3Token"] = tok
             except Exception as e:
                 _m().debug_print(f"  ⚠️ Error minting token in {label}: {e}")
+        if (
+            isinstance(payload, dict)
+            and "recaptchaV3Token" in payload
+            and not payload.get("recaptchaV3Token")
+            and not payload.get("recaptchaV2Token")
+        ):
+            # No token and no in-page mint result: an upstream fetch is guaranteed
+            # to be rejected, so fail honestly instead of hitting Arena.
+            _m().debug_print(
+                f"  ⚠️ No reCAPTCHA token available in {label}; skipping upstream fetch."
+            )
+            return None
 
         extra_headers = {}
         try:
@@ -483,7 +581,18 @@ class BrowserFetchStreamResponse:
         return False
 
     async def aclose(self) -> None:
-        return None
+        await self._release_pool_lease()
+
+    async def _release_pool_lease(self) -> None:
+        task = getattr(self, "_pool_release_task", None)
+        self._pool_release_task = None
+        lease = getattr(self, "_pool_lease", None)
+        self._pool_lease = None
+        if task is not None:
+            task.cancel()
+        if lease is not None:
+            with contextlib.suppress(Exception):
+                await lease.release()
 
     @property
     def text(self) -> str:
@@ -497,23 +606,26 @@ class BrowserFetchStreamResponse:
         return self._text
 
     async def aiter_lines(self):
-        if self._lines_queue is not None:
-            # Streaming mode
-            while True:
-                if self._done_event and self._done_event.is_set() and self._lines_queue.empty():
-                    break
-                try:
-                    # Brief timeout to check done_event occasionally
-                    line = await asyncio.wait_for(self._lines_queue.get(), timeout=1.0)
-                    if line is None:  # Sentinel for EOF
+        try:
+            if self._lines_queue is not None:
+                # Streaming mode
+                while True:
+                    if self._done_event and self._done_event.is_set() and self._lines_queue.empty():
                         break
+                    try:
+                        # Brief timeout to check done_event occasionally
+                        line = await asyncio.wait_for(self._lines_queue.get(), timeout=1.0)
+                        if line is None:  # Sentinel for EOF
+                            break
+                        yield line
+                    except asyncio.TimeoutError:
+                        continue
+            else:
+                # Buffered mode
+                for line in self._text.splitlines():
                     yield line
-                except asyncio.TimeoutError:
-                    continue
-        else:
-            # Buffered mode
-            for line in self._text.splitlines():
-                yield line
+        finally:
+            await self._release_pool_lease()
 
     async def aread(self) -> bytes:
         if self._lines_queue is not None:
@@ -556,6 +668,68 @@ def _get_userscript_proxy_queue() -> asyncio.Queue:
     return _m()._USERSCRIPT_PROXY_QUEUE
 
 
+# The proxy worker owns the persistent arena browser; mint requests run on a
+# separate tab of that same context so they share its session/profile.
+_PROXY_BROWSER_CONTEXT = None
+_PROXY_MINT_LOCK: asyncio.Lock | None = None
+
+
+def _get_proxy_mint_lock() -> asyncio.Lock:
+    global _PROXY_MINT_LOCK
+    if _PROXY_MINT_LOCK is None:
+        _PROXY_MINT_LOCK = asyncio.Lock()
+    return _PROXY_MINT_LOCK
+
+
+async def _mint_in_proxy_context() -> str:
+    context = _PROXY_BROWSER_CONTEXT
+    if context is None:
+        return ""
+    async with _get_proxy_mint_lock():
+        cfg = _m().get_config()
+        sitekey, action = _m().get_recaptcha_settings(cfg)
+        page = await context.new_page()
+        try:
+            await page.goto(
+                "https://arena.ai/?mode=direct",
+                wait_until="domcontentloaded",
+                timeout=20000,
+            )
+            return await _m()._mint_recaptcha_v3_token_in_page(
+                page,
+                sitekey=sitekey,
+                action=action,
+                outer_timeout_seconds=15.0,
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                await page.close()
+
+
+async def mint_recaptcha_via_proxy_browser(timeout_seconds: float = 30.0) -> str | None:
+    """Mint a reCAPTCHA v3 token inside the long-lived proxy browser.
+
+    Arena validates the token against the browser session that produced it, so a
+    token from a separate anonymous browser is rejected with
+    ``403 recaptcha validation failed``. This mints on a dedicated tab of the
+    proxy browser's context (same cookies/profile as the requests).
+    """
+    if _PROXY_BROWSER_CONTEXT is None:
+        return None
+    try:
+        token = await asyncio.wait_for(_mint_in_proxy_context(), timeout=float(timeout_seconds))
+    except asyncio.TimeoutError:
+        _m().debug_print("🦊 Camoufox proxy: mint timed out.")
+        return None
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        _m().debug_print(f"🦊 Camoufox proxy: mint failed: {type(e).__name__}: {e}")
+        return None
+    token = str(token or "").strip()
+    return token or None
+
+
 def _userscript_proxy_is_active(config: dict | None = None) -> bool:
     cfg = config or _m().get_config()
     poll_timeout = 25
@@ -582,11 +756,15 @@ def _userscript_proxy_is_active(config: dict | None = None) -> bool:
     return delta <= float(active_window)
 
 
-def _userscript_proxy_check_secret(request: Request) -> None:
+def _userscript_proxy_check_secret(request: Request, *, required: bool = False) -> None:
     cfg = _m().get_config()
     secret = str(cfg.get("userscript_proxy_secret") or "").strip()
-    if secret and request.headers.get("X-LMBridge-Secret") != secret:
-        raise HTTPException(status_code=401, detail="Invalid userscript proxy secret")
+    if required and not secret:
+        raise HTTPException(status_code=503, detail="Userscript proxy secret not configured")
+    if secret:
+        provided = str(request.headers.get("X-LMBridge-Secret") or "")
+        if not hmac.compare_digest(provided.encode("utf-8"), secret.encode("utf-8")):
+            raise HTTPException(status_code=401, detail="Invalid userscript proxy secret")
 
 
 def _cleanup_userscript_proxy_jobs(config: dict | None = None) -> None:
@@ -1041,7 +1219,7 @@ async def fetch_lmarena_stream_via_chrome(
     This tends to align cookies/UA/TLS with what LMArena expects and can reduce reCAPTCHA flakiness.
     """
     try:
-        from playwright.async_api import async_playwright  # type: ignore
+        from playwright.async_api import async_playwright  # type: ignore  # noqa: F401
     except Exception:
         return None
 
@@ -1076,231 +1254,227 @@ async def fetch_lmarena_stream_via_chrome(
 
     max_recaptcha_attempts = max(1, min(int(max_recaptcha_attempts), 10))
 
-    async with (
-        async_playwright() as p,
-        playwright_persistent_context(
-            p,
-            config,
-            _m().CONFIG_FILE,
-            headless=bool(headless),
-            user_agent=user_agent or None,
-            **(await _m().browser_proxy_kwargs(config)),
-            **({"executable_path": chrome_path} if chrome_path else {}),
-        ) as context,
-    ):
-        try:
-            # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.
-            with contextlib.suppress(Exception):
-                await context.add_init_script(
-                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-                )
+    lease = None
+    try:
+        if use_firefox:
+            lease = _FirefoxLease()
+            page, context = await lease.enter_async_context(
+                firefox_page(config, headless=bool(headless), user_agent=user_agent)
+            )
+        else:
+            lease = await _m().chrome_pool.acquire("fetch")
+            page, context = lease.page, lease.context
+        # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.
+        with contextlib.suppress(Exception):
+            await context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
 
-            if desired_cookies:
+        if desired_cookies:
+            try:
+                existing_names: set[str] = set()
                 try:
-                    existing_names: set[str] = set()
-                    try:
-                        existing = await _get_arena_context_cookies(context)
-                        for c in existing or []:
-                            name = c.get("name")
-                            if name:
-                                existing_names.add(str(name))
-                    except Exception:
-                        existing_names = set()
+                    existing = await _get_arena_context_cookies(context)
+                    for c in existing or []:
+                        name = c.get("name")
+                        if name:
+                            existing_names.add(str(name))
+                except Exception:
+                    existing_names = set()
 
-                    cookies_to_add: list[dict] = []
-                    has_auth_update = False
-                    for c in desired_cookies:
-                        name = str(c.get("name") or "")
-                        if not name:
-                            continue
-                        # Always ensure the auth cookie (single or numbered chunks) matches the selected upstream token.
-                        if _is_arena_auth_cookie_name(name):
-                            cookies_to_add.append(c)
-                            has_auth_update = True
-                            continue
-
-                        # Do NOT overwrite/inject Cloudflare or reCAPTCHA cookies in the persistent profile.
-                        # The profile manages these itself; injecting stale ones from config causes 403s.
-                        if name in ("cf_clearance", "__cf_bm", "_GRECAPTCHA"):
-                            continue
-
-                        # Avoid overwriting existing Cloudflare/session cookies in the persistent profile.
-                        if name in existing_names:
-                            continue
+                cookies_to_add: list[dict] = []
+                has_auth_update = False
+                for c in desired_cookies:
+                    name = str(c.get("name") or "")
+                    if not name:
+                        continue
+                    # Always ensure the auth cookie (single or numbered chunks) matches the selected upstream token.
+                    if _is_arena_auth_cookie_name(name):
                         cookies_to_add.append(c)
+                        has_auth_update = True
+                        continue
 
-                    if has_auth_update:
-                        await _clear_arena_auth_cookies(context)
-                    if cookies_to_add:
-                        await context.add_cookies(cookies_to_add)
-                except Exception:
-                    pass
+                    # Do NOT overwrite/inject Cloudflare or reCAPTCHA cookies in the persistent profile.
+                    # The profile manages these itself; injecting stale ones from config causes 403s.
+                    if name in ("cf_clearance", "__cf_bm", "_GRECAPTCHA"):
+                        continue
 
-            page = await context.new_page()
-            await _m()._maybe_apply_camoufox_window_mode(
-                page,
-                config,
-                mode_key="chrome_fetch_window_mode",
-                marker=f"LMArenaBridge {browser_label} Fetch",
-                headless=bool(headless),
-            )
-            await page.goto(
-                "https://arena.ai/?mode=direct", wait_until="domcontentloaded", timeout=120000
-            )
+                    # Avoid overwriting existing Cloudflare/session cookies in the persistent profile.
+                    if name in existing_names:
+                        continue
+                    cookies_to_add.append(c)
 
-            # Best-effort: if we land on a Cloudflare challenge page, try clicking Turnstile before minting tokens.
-            try:
-                for i in range(10):  # Up to 30 seconds
-                    title = await page.title()
-                    if "Just a moment" not in title:
-                        break
-                    _m().debug_print(
-                        f"  ⏳ Waiting for Cloudflare challenge in {browser_label}... (attempt {i + 1}/10)"
-                    )
-                    await _m().click_turnstile(page)
-                    await asyncio.sleep(3)
-                with contextlib.suppress(Exception):
-                    await page.wait_for_load_state("domcontentloaded", timeout=15000)
+                if has_auth_update:
+                    await _clear_arena_auth_cookies(context)
+                if cookies_to_add:
+                    await context.add_cookies(cookies_to_add)
             except Exception:
                 pass
 
-            # Light warm-up (often improves reCAPTCHA v3 score vs firing immediately).
-            try:
-                await page.mouse.move(100, 100)
-                await asyncio.sleep(0.5)
-                await page.mouse.wheel(0, 200)
-                await asyncio.sleep(1)
-                await page.mouse.move(200, 300)
-                await asyncio.sleep(0.5)
-                await page.mouse.wheel(0, 300)
-                await asyncio.sleep(2)  # Reduced "Human" pause for faster response
-            except Exception:
-                pass
+        await _m()._maybe_apply_camoufox_window_mode(
+            page,
+            config,
+            mode_key="chrome_fetch_window_mode",
+            marker=f"LMArenaBridge {browser_label} Fetch",
+            headless=bool(headless),
+        )
+        await page.goto(
+            "https://arena.ai/?mode=direct", wait_until="domcontentloaded", timeout=120000
+        )
 
-            # Persist updated cookies/UA from this browser context (helps keep auth + cf cookies fresh).
-            try:
-                fresh_cookies = await _get_arena_context_cookies(
-                    context, page_url=str(getattr(page, "url", "") or "")
+        # Best-effort: if we land on a Cloudflare challenge page, try clicking Turnstile before minting tokens.
+        try:
+            for i in range(10):  # Up to 30 seconds
+                title = await page.title()
+                if "Just a moment" not in title:
+                    break
+                _m().debug_print(
+                    f"  ⏳ Waiting for Cloudflare challenge in {browser_label}... (attempt {i + 1}/10)"
                 )
-                if not _browser_matches_managed_account(
-                    config, auth_token, _browser_auth_token(fresh_cookies)
-                ):
-                    _m().debug_print("Browser session does not match the selected Arena account.")
-                    return None
-                _m()._capture_ephemeral_arena_auth_token_from_cookies(fresh_cookies)
-                try:
-                    ua_now = await page.evaluate("() => navigator.userAgent")
-                except Exception:
-                    ua_now = user_agent
-                _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now)
-                # Apply to the current on-disk config: `config` was loaded before browser I/O and
-                # may predate dashboard edits (credentials, proxy) made while we awaited.
-                disk_cfg = _m().get_config()
-                if _m()._upsert_browser_session_into_config(
-                    disk_cfg, fresh_cookies, user_agent=ua_now
-                ):
-                    _m().save_config(disk_cfg)
-            except Exception:
-                pass
+                await _m().click_turnstile(page)
+                await asyncio.sleep(3)
+            with contextlib.suppress(Exception):
+                await page.wait_for_load_state("domcontentloaded", timeout=15000)
+        except Exception:
+            pass
 
-            async def _mint_recaptcha_v3_token() -> str | None:
+        # Light warm-up (often improves reCAPTCHA v3 score vs firing immediately).
+        try:
+            await page.mouse.move(100, 100)
+            await asyncio.sleep(0.5)
+            await page.mouse.wheel(0, 200)
+            await asyncio.sleep(1)
+            await page.mouse.move(200, 300)
+            await asyncio.sleep(0.5)
+            await page.mouse.wheel(0, 300)
+            await asyncio.sleep(2)  # Reduced "Human" pause for faster response
+        except Exception:
+            pass
+
+        # Persist updated cookies/UA from this browser context (helps keep auth + cf cookies fresh).
+        try:
+            fresh_cookies = await _get_arena_context_cookies(
+                context, page_url=str(getattr(page, "url", "") or "")
+            )
+            if not _browser_matches_managed_account(
+                config, auth_token, _browser_auth_token(fresh_cookies)
+            ):
+                _m().debug_print("Browser session does not match the selected Arena account.")
+                return None
+            _m()._capture_ephemeral_arena_auth_token_from_cookies(fresh_cookies)
+            try:
+                ua_now = await page.evaluate("() => navigator.userAgent")
+            except Exception:
+                ua_now = user_agent
+            _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now)
+            _persist_browser_identity(fresh_cookies, ua_now, requested_token=auth_token)
+        except Exception:
+            pass
+
+        async def _mint_recaptcha_v3_token() -> str | None:
+            await page.wait_for_function(
+                "window.grecaptcha && ("
+                "(window.grecaptcha.enterprise && typeof window.grecaptcha.enterprise.execute === 'function') || "
+                "typeof window.grecaptcha.execute === 'function'"
+                ")",
+                timeout=60000,
+            )
+            token = await page.evaluate(
+                """({sitekey, action}) => new Promise((resolve, reject) => {
+                  const g = (window.grecaptcha?.enterprise && typeof window.grecaptcha.enterprise.execute === 'function')
+                    ? window.grecaptcha.enterprise
+                    : window.grecaptcha;
+                  if (!g || typeof g.execute !== 'function') return reject('NO_GRECAPTCHA');
+                  try {
+                    g.execute(sitekey, { action }).then(resolve).catch((err) => reject(String(err)));
+                  } catch (e) { reject(String(e)); }
+                })""",
+                {"sitekey": recaptcha_sitekey, "action": recaptcha_action},
+            )
+            if isinstance(token, str) and token:
+                return token
+            return None
+
+        async def _mint_recaptcha_v2_token() -> str | None:
+            """
+            Best-effort: try to obtain a reCAPTCHA Enterprise v2 token (checkbox/invisible).
+            LMArena falls back to v2 when v3 scoring is rejected.
+            """
+            try:
                 await page.wait_for_function(
-                    "window.grecaptcha && ("
-                    "(window.grecaptcha.enterprise && typeof window.grecaptcha.enterprise.execute === 'function') || "
-                    "typeof window.grecaptcha.execute === 'function'"
-                    ")",
+                    "window.grecaptcha && window.grecaptcha.enterprise && typeof window.grecaptcha.enterprise.render === 'function'",
                     timeout=60000,
                 )
-                token = await page.evaluate(
-                    """({sitekey, action}) => new Promise((resolve, reject) => {
-                      const g = (window.grecaptcha?.enterprise && typeof window.grecaptcha.enterprise.execute === 'function')
-                        ? window.grecaptcha.enterprise
-                        : window.grecaptcha;
-                      if (!g || typeof g.execute !== 'function') return reject('NO_GRECAPTCHA');
-                      try {
-                        g.execute(sitekey, { action }).then(resolve).catch((err) => reject(String(err)));
-                      } catch (e) { reject(String(e)); }
-                    })""",
-                    {"sitekey": recaptcha_sitekey, "action": recaptcha_action},
-                )
-                if isinstance(token, str) and token:
-                    return token
+            except Exception:
                 return None
 
-            async def _mint_recaptcha_v2_token() -> str | None:
-                """
-                Best-effort: try to obtain a reCAPTCHA Enterprise v2 token (checkbox/invisible).
-                LMArena falls back to v2 when v3 scoring is rejected.
-                """
-                try:
-                    await page.wait_for_function(
-                        "window.grecaptcha && window.grecaptcha.enterprise && typeof window.grecaptcha.enterprise.render === 'function'",
-                        timeout=60000,
-                    )
-                except Exception:
-                    return None
-
-                token = await page.evaluate(
-                    """({sitekey, timeoutMs}) => new Promise((resolve, reject) => {
-                      const g = window.grecaptcha?.enterprise;
-                      if (!g || typeof g.render !== 'function') return reject('NO_GRECAPTCHA_V2');
-                      let settled = false;
-                      const done = (fn, arg) => {
-                        if (settled) return;
-                        settled = true;
-                        fn(arg);
-                      };
-                      try {
-                        const el = document.createElement('div');
-                        el.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;';
-                        document.body.appendChild(el);
-                        const timer = setTimeout(() => done(reject, 'V2_TIMEOUT'), timeoutMs || 60000);
-                        const wid = g.render(el, {
-                          sitekey,
-                          size: 'invisible',
-                          callback: (tok) => { clearTimeout(timer); done(resolve, tok); },
-                          'error-callback': () => { clearTimeout(timer); done(reject, 'V2_ERROR'); },
-                        });
-                        try {
-                          if (typeof g.execute === 'function') g.execute(wid);
-                        } catch (e) {}
-                      } catch (e) {
-                        done(reject, String(e));
-                      }
-                    })""",
-                    {"sitekey": _m().RECAPTCHA_V2_SITEKEY, "timeoutMs": 60000},
-                )
-                if isinstance(token, str) and token:
-                    return token
-                return None
-
-            async def _chrome_recaptcha_retry(attempt: int) -> None:
-                with contextlib.suppress(Exception):
-                    await _m().click_turnstile(page)
-                try:
-                    await page.mouse.move(120 + (attempt * 10), 120 + (attempt * 10))
-                    await page.mouse.wheel(0, 250)
-                except Exception:
-                    pass
-                await asyncio.sleep(min(2.0 * (2**attempt), 15.0))
-
-            return await _run_in_page_streaming_fetch(
-                page=page,
-                http_method=http_method,
-                url=url,
-                fetch_url=fetch_url,
-                payload=payload,
-                timeout_seconds=timeout_seconds,
-                max_recaptcha_attempts=max_recaptcha_attempts,
-                is_recaptcha_failed=_is_recaptcha_validation_failed,
-                mint_v3=_mint_recaptcha_v3_token,
-                mint_v2=_mint_recaptcha_v2_token,
-                label=browser_label,
-                on_recaptcha_retry=_chrome_recaptcha_retry,
+            token = await page.evaluate(
+                """({sitekey, timeoutMs}) => new Promise((resolve, reject) => {
+                  const g = window.grecaptcha?.enterprise;
+                  if (!g || typeof g.render !== 'function') return reject('NO_GRECAPTCHA_V2');
+                  let settled = false;
+                  const done = (fn, arg) => {
+                    if (settled) return;
+                    settled = true;
+                    fn(arg);
+                  };
+                  try {
+                    const el = document.createElement('div');
+                    el.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;';
+                    document.body.appendChild(el);
+                    const timer = setTimeout(() => done(reject, 'V2_TIMEOUT'), timeoutMs || 60000);
+                    const wid = g.render(el, {
+                      sitekey,
+                      size: 'invisible',
+                      callback: (tok) => { clearTimeout(timer); done(resolve, tok); },
+                      'error-callback': () => { clearTimeout(timer); done(reject, 'V2_ERROR'); },
+                    });
+                    try {
+                      if (typeof g.execute === 'function') g.execute(wid);
+                    } catch (e) {}
+                  } catch (e) {
+                    done(reject, String(e));
+                  }
+                })""",
+                {"sitekey": _m().RECAPTCHA_V2_SITEKEY, "timeoutMs": 60000},
             )
-        except Exception as e:
-            _m().debug_print(f"??? {browser_label} fetch transport failed: {e}")
+            if isinstance(token, str) and token:
+                return token
             return None
+
+        async def _chrome_recaptcha_retry(attempt: int) -> None:
+            with contextlib.suppress(Exception):
+                await _m().click_turnstile(page)
+            try:
+                await page.mouse.move(120 + (attempt * 10), 120 + (attempt * 10))
+                await page.mouse.wheel(0, 250)
+            except Exception:
+                pass
+            await asyncio.sleep(min(2.0 * (2**attempt), 15.0))
+
+        response = await _run_in_page_streaming_fetch(
+            page=page,
+            http_method=http_method,
+            url=url,
+            fetch_url=fetch_url,
+            payload=payload,
+            timeout_seconds=timeout_seconds,
+            max_recaptcha_attempts=max_recaptcha_attempts,
+            is_recaptcha_failed=_is_recaptcha_validation_failed,
+            mint_v3=_mint_recaptcha_v3_token,
+            mint_v2=_mint_recaptcha_v2_token,
+            label=browser_label,
+            on_recaptcha_retry=_chrome_recaptcha_retry,
+        )
+        await _attach_pool_lease(response, lease)
+        lease = None  # the response releases it when the stream is consumed/closed
+        return response
+    except Exception as e:
+        _m().debug_print(f"??? {browser_label} fetch transport failed: {e}")
+        return None
+    finally:
+        if lease is not None:
+            await lease.release()
 
 
 async def fetch_lmarena_stream_via_camoufox(
@@ -1351,11 +1525,15 @@ async def fetch_lmarena_stream_via_camoufox(
         except Exception:
             headless = True
 
-        async with _m().AsyncCamoufox(
-            headless=headless,
-            main_world_eval=True,
-            **(await _m().browser_proxy_kwargs(config)),
-            **firefox_window_options(config),
+        # Bound simultaneous Camoufox instances across all transports; each one
+        # is a full Firefox process tree, and unbounded launches melt the host.
+        async with bounded_camoufox(
+            _m().AsyncCamoufox(
+                headless=headless,
+                main_world_eval=True,
+                **(await _m().browser_proxy_kwargs(config)),
+                **firefox_window_options(config),
+            )
         ) as browser:
             context = await browser.new_context(user_agent=user_agent or None)
             # Small stealth tweak: reduces bot-detection surface for reCAPTCHA v3 scoring.
@@ -1517,13 +1695,7 @@ async def fetch_lmarena_stream_via_camoufox(
                 except Exception:
                     ua_now = user_agent
                 _m()._upsert_browser_session_into_config(config, fresh_cookies, user_agent=ua_now)
-                # Apply to the current on-disk config: `config` was loaded before browser I/O and
-                # may predate dashboard edits (credentials, proxy) made while we awaited.
-                disk_cfg = _m().get_config()
-                if _m()._upsert_browser_session_into_config(
-                    disk_cfg, fresh_cookies, user_agent=ua_now
-                ):
-                    _m().save_config(disk_cfg)
+                _persist_browser_identity(fresh_cookies, ua_now, requested_token=auth_token)
             except Exception:
                 pass
 
@@ -1920,6 +2092,16 @@ async def push_proxy_chunk(jid, d) -> None:
             _m().debug_print(f"🦊 Camoufox proxy job {job_id[:8]} done")
 
 
+_WORKER_BACKOFF_RESET_SECONDS = 600.0
+_WORKER_BACKOFF_MAX_SECONDS = 300.0
+
+
+def _worker_backoff_seconds(consecutive_failures: int) -> float:
+    """Bounded exponential delay between Camoufox worker relaunch attempts."""
+    failures = max(0, int(consecutive_failures))
+    return min(5.0 * (2**failures), _WORKER_BACKOFF_MAX_SECONDS)
+
+
 async def camoufox_proxy_worker():
     """
     Internal Userscript-Proxy client backed by Camoufox.
@@ -1929,10 +2111,13 @@ async def camoufox_proxy_worker():
     _touch_userscript_poll()
     _m().debug_print("🦊 Camoufox proxy worker started (Singleton Mode).")
 
+    global _PROXY_BROWSER_CONTEXT
+
     browser_cm = None
     browser = None
     context = None
     page = None
+    browser_launched_at: float = 0.0
 
     proxy_recaptcha_sitekey = _m().RECAPTCHA_SITEKEY
     proxy_recaptcha_action = _m().RECAPTCHA_ACTION
@@ -1940,6 +2125,8 @@ async def camoufox_proxy_worker():
     launched_proxy_url = ""
 
     queue = _get_userscript_proxy_queue()
+    consecutive_worker_failures = 0
+    last_worker_failure_at = 0.0
 
     while True:
         try:
@@ -1966,15 +2153,39 @@ async def camoufox_proxy_worker():
                 except Exception:
                     needs_launch = True
 
+                if not needs_launch and browser_launched_at > 0:
+                    # Long-lived singleton browser: recycle it after a bounded
+                    # lifetime so a wedged page/context cannot leak for hours.
+                    # Checked between jobs (top of the loop), never mid-request.
+                    try:
+                        max_lifetime = float(
+                            _m().get_config().get("camoufox_proxy_max_lifetime_seconds", 3600)
+                        )
+                    except Exception:
+                        max_lifetime = 3600.0
+                    if max_lifetime != max_lifetime or max_lifetime < 0:
+                        max_lifetime = 3600.0
+                    max_lifetime = min(max_lifetime, 86400.0)
+                    age = _m().time.monotonic() - browser_launched_at
+                    if max_lifetime > 0 and age >= max_lifetime:
+                        _m().debug_print(
+                            "♻️ Camoufox proxy: browser lifetime "
+                            f"({age:.0f}s) exceeded {max_lifetime:.0f}s. Relaunching..."
+                        )
+                        needs_launch = True
+
             if needs_launch:
-                # Cleanup existing if any
+                # Cleanup existing if any. Shielded: a plain __aexit__ can be interrupted
+                # by cancellation and leave the browser process (and its fds) running.
+                _PROXY_BROWSER_CONTEXT = None
                 if browser_cm:
                     with contextlib.suppress(Exception):
-                        await browser_cm.__aexit__(None, None, None)
+                        await close_camoufox_cm(browser_cm)
                 browser_cm = None
                 browser = None
                 context = None
                 page = None
+                browser_launched_at = 0.0
 
                 cfg = _m().get_config()
                 launched_proxy_url = _m().get_proxy_url(cfg)
@@ -2045,6 +2256,8 @@ async def camoufox_proxy_worker():
                         )
                     else:
                         raise
+
+                browser_launched_at = _m().time.monotonic()
 
                 if persistent_context_enabled:
                     context = browser
@@ -2219,12 +2432,13 @@ async def camoufox_proxy_worker():
                         context, page_url=str(getattr(page, "url", "") or "")
                     )
                     _m()._capture_ephemeral_arena_auth_token_from_cookies(fresh_cookies)
-                    _cfg = _m().get_config()
-                    if _m()._upsert_browser_session_into_config(_cfg, fresh_cookies):
-                        _m().save_config(_cfg)
-                        _m().debug_print("🦊 Camoufox proxy: initial cookies saved to config.")
+                    _persist_browser_identity(fresh_cookies)
                 except Exception:
                     pass
+
+                # Publish the browser context so session-bound reCAPTCHA mints
+                # can run on their own tab of this same browser session.
+                _PROXY_BROWSER_CONTEXT = context
 
             # --- 2. PROCESS JOBS ---
             try:
@@ -2377,6 +2591,11 @@ async def camoufox_proxy_worker():
                       } catch (e) {
                         dbg('v3_error', { error: String(e) });
                       }
+                    }
+                    if (!tokenForHeaders || String(tokenForHeaders).length < 20) {
+                      // Sending an empty token guarantees a 403 from Arena; fail in-page instead.
+                      emit({ error: 'reCAPTCHA token unavailable in page; refusing upstream fetch', done: true });
+                      return;
                     }
                     try { bodyText = JSON.stringify(parsed); } catch (e) { bodyText = String(payload?.body || ''); }
                   }
@@ -2625,20 +2844,41 @@ async def camoufox_proxy_worker():
 
         except asyncio.CancelledError:
             _m().debug_print("🦊 Camoufox proxy worker cancelled.")
+            _PROXY_BROWSER_CONTEXT = None
             if browser_cm:
                 with contextlib.suppress(Exception):
-                    await browser_cm.__aexit__(None, None, None)
+                    await close_camoufox_cm(browser_cm)
+            browser_launched_at = 0.0
             return
         except Exception as e:
             if type(e).__name__ == "CamoufoxNotInstalled":
                 _mark_userscript_proxy_inactive()
                 _m().debug_print(f"⚠️ Camoufox proxy worker disabled ({type(e).__name__}): {e}")
                 return
-            _m().debug_print(f"⚠️ Camoufox proxy worker exception: {e}")
-            await asyncio.sleep(5.0)
-            # Mark for relaunch
+            now_mono = _m().time.monotonic()
+            # A worker that stayed healthy for a while starts a fresh backoff cycle,
+            # so one-off failures keep the familiar short delay.
+            if now_mono - last_worker_failure_at > _WORKER_BACKOFF_RESET_SECONDS:
+                consecutive_worker_failures = 0
+            last_worker_failure_at = now_mono
+            retry_delay = _worker_backoff_seconds(consecutive_worker_failures)
+            consecutive_worker_failures += 1
+            _m().debug_print(
+                f"⚠️ Camoufox proxy worker exception: {e}. "
+                f"Retrying in {retry_delay:.0f}s (consecutive failures: {consecutive_worker_failures})."
+            )
+            await asyncio.sleep(retry_delay)
+            # Mark for relaunch. Close the old browser first: dropping the reference
+            # alone leaves the Camoufox process (and its fds) running forever.
+            _PROXY_BROWSER_CONTEXT = None
+            if browser_cm:
+                with contextlib.suppress(Exception):
+                    await close_camoufox_cm(browser_cm)
+            browser_cm = None
             browser = None
+            context = None
             page = None
+            browser_launched_at = 0.0
 
 
 async def _camoufox_proxy_auth_cookie_value(page, context) -> str:
@@ -2653,9 +2893,7 @@ async def _camoufox_proxy_auth_cookie_value(page, context) -> str:
     try:
         _m()._capture_ephemeral_arena_auth_token_from_cookies(cookies or [])
         # Also persist cookies to config.json when capturing
-        _cfg = _m().get_config()
-        if _m()._upsert_browser_session_into_config(_cfg, cookies):
-            _m().save_config(_cfg)
+        _persist_browser_identity(cookies)
     except Exception:
         pass
     candidates: list[str] = []

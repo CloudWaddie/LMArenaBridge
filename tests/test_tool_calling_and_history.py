@@ -52,6 +52,44 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             self.assertEqual(calls[0]["function"], call["function"])
             self.assertEqual(parse_tool_calls_from_text(text, allowed_names=set())[1], [])
 
+    async def test_malformed_batch_with_one_extra_closing_brace_is_recovered(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        text = (
+            '```json\n{"tool_calls":[{"name":"lookup","arguments":{"id":1}},'
+            '{"name":"lookup","arguments":{"id":2}}}]}\n```'
+        )
+        remaining, calls = parse_tool_calls_from_text(text, allowed_names={"lookup"})
+        self.assertEqual(remaining, "")
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in calls], [{"id": 1}, {"id": 2}]
+        )
+
+    async def test_bare_tool_lines_are_validated_and_adjacent_duplicates_collapsed(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        first = '{"name":"shell","arguments":{"command":"pwd && ls -la","workdir":"/tmp"}}'
+        second = '{"name":"shell","arguments":{"command":"pwd","workdir":"/tmp"}}'
+        remaining, calls = parse_tool_calls_from_text(
+            f"{first}\n{first}\n{second}", allowed_names={"shell"}
+        )
+        self.assertEqual(remaining, "")
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in calls],
+            [
+                {"command": "pwd && ls -la", "workdir": "/tmp"},
+                {"command": "pwd", "workdir": "/tmp"},
+            ],
+        )
+
+    async def test_bare_tool_lines_reject_mixed_or_undeclared_content(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        call = '{"name":"lookup","arguments":{}}'
+        for suffix in ('{"name":"other","arguments":{}}', "not a call"):
+            text = f"{call}\n{suffix}"
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
     async def test_separate_json_blocks_are_parsed_in_order(self) -> None:
         from src.tool_calling import parse_tool_calls_from_text
 

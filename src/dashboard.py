@@ -298,6 +298,7 @@ def build_debug_report(main_module: Any) -> str:
         f"config_file_exists: {os.path.exists(main_module.CONFIG_FILE)}",
         "",
         "[auth]",
+        "auth_token_checks: local only; valid does not confirm Arena accepts the session",
         f"auth_tokens_total: {len(tokens)}",
         f"auth_tokens_valid: {counts['valid']}",
         f"auth_tokens_expired: {counts['expired']}",
@@ -339,6 +340,7 @@ def build_debug_report(main_module: Any) -> str:
             f"recaptcha_action: {str(config.get('recaptcha_action') or getattr(main_module, 'RECAPTCHA_ACTION', 'unknown'))}",
             f"supabase_anon_key_discovered: {bool(getattr(main_module, 'SUPABASE_ANON_KEY', None))}",
             f"userscript_proxy_active: {userscript_active}",
+            f"userscript_proxy_secret_set: {bool(str(config.get('userscript_proxy_secret') or '').strip())}",
             f"playwright_browser: {get_playwright_browser_name(config)}",
             f"native_firefox_configured: {bool(config.get('firefox_executable_path'))}",
             f"chrome_executable_found: {chrome_found}",
@@ -446,6 +448,8 @@ input, textarea {
   font-size: 13px;
 }
 input::placeholder, textarea::placeholder { color: var(--faint); }
+.checkbox { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; cursor: pointer; }
+.checkbox input[type="checkbox"] { width: auto; margin: 0; }
 input:focus, textarea:focus {
   outline: none;
   border-color: #6c6c73;
@@ -697,6 +701,7 @@ def render_dashboard_html(
 
     arena_email, arena_pw = get_arena_email_credentials(config)
     email_configured = bool(arena_email and arena_pw)
+    auto_relogin_checked = "checked" if config.get("auto_relogin", True) else ""
     accounts = get_arena_accounts(config)
     cf_clearance = str(config.get("cf_clearance") or "").strip()
     deployment_id = str(config.get("arena_web_deployment") or "").strip()
@@ -970,6 +975,11 @@ def render_dashboard_html(
               <button type="submit" name="action" value="save_and_login" class="btn btn-primary">Add and sign in</button>
               <button type="submit" name="action" value="save" class="btn">Add account</button>
             </div>
+          </form>
+          <form action="/save-arena-account" method="post" style="margin-top:20px">
+            <input type="hidden" name="csrf_token" value="{csrf_esc}">
+            <label class="checkbox"><input type="hidden" name="auto_relogin" value="0"><input type="checkbox" name="auto_relogin" value="1" {auto_relogin_checked}> Auto re-login when the session expires</label>
+            <button type="submit" name="action" value="save_preference" class="btn">Save sign-in preference</button>
           </form>
         </div>
       </section>

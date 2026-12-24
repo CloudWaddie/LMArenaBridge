@@ -128,6 +128,7 @@ class ArenaStreamCollector:
         self.citations: list[dict] = []
         self.finish_reason: str | None = None
         self.unhandled_preview: list[str] = []
+        self.raw_tail: list[str] = []
         self.errors: list[Any] = []
         self.lines_seen = 0
         self.text_chunks = 0
@@ -146,6 +147,10 @@ class ArenaStreamCollector:
         line = normalize_line(raw_line)
         if not line:
             return []
+        # Bounded raw tail for diagnosing empty/odd upstream completions.
+        self.raw_tail.append(line[:300])
+        if len(self.raw_tail) > 40:
+            del self.raw_tail[:-40]
 
         if line.startswith("ag:"):
             try:
@@ -233,6 +238,16 @@ class ArenaStreamCollector:
         events.append(StreamEvent(StreamEvent.FINISH, finish_reason))
         return events
 
+    def finalize(self) -> list[StreamEvent]:
+        """Flush at EOF when no ``ad:`` finish line ever arrived.
+
+        Without this, a stream that ends (or is abandoned by the watchdog)
+        before the metadata line loses all buffered content/tool calls:
+        the client sees keep-alives + [DONE] and the turn ends idle.
+        Idempotent: returns [] once finish_reason is set.
+        """
+        return self.finish()
+
     def _openai_chunk(self, line: str) -> list[StreamEvent]:
         """Some proxies and newer endpoints send plain OpenAI-style JSON chunks."""
         try:
@@ -242,11 +257,11 @@ class ArenaStreamCollector:
         if not isinstance(chunk_obj, dict):
             return []
         choices = chunk_obj.get("choices")
-        if not isinstance(choices, list) or not choices:
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             return []
 
         events: list[StreamEvent] = []
-        delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+        delta = choices[0].get("delta")
         # `delta` is sometimes omitted or null; any other shape is not something we parse.
         if not isinstance(delta, dict):
             delta = {}

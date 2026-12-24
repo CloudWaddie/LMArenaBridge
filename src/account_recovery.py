@@ -27,7 +27,7 @@ from .auth import (
     is_arena_auth_token_expired,
     sign_in_arena_email_via_http,
 )
-from .browser_utils import firefox_launch_options
+from .browser_utils import chrome_window_launch_args, firefox_launch_options
 from .config import get_playwright_browser_name
 from .recaptcha import find_chrome_executable
 
@@ -95,7 +95,9 @@ async def _arena_email_page(address: str, headless: bool, cfg: dict[str, Any] | 
     else:
         launch_kwargs["args"] = [
             "--disable-blink-features=AutomationControlled",
-            "--window-position=-2400,-2400",
+            *chrome_window_launch_args(
+                cfg or {}, mode_key="chrome_fetch_window_mode", headless=bool(headless)
+            ),
         ]
         chrome_exe = find_chrome_executable()
         if chrome_exe:

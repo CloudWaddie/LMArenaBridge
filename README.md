@@ -73,7 +73,9 @@ curl http://localhost:5102/api/v1/chat/completions \
 
 Every API request must carry one of the configured keys, as either `Authorization: Bearer <api-key>` or `x-api-key: <api-key>` (the latter is what the Anthropic SDK sends to `/api/v1/messages`). Calls without a valid key are rejected with `401`.
 
-On first start the bridge generates a key if you have none and prints it to the console, so there is always something to authenticate with. The key is also listed in `/dashboard`. If you deliberately remove every key, the API is open again until the process restarts and reproduces a key — so keep at least one configured.
+On first start the bridge generates a key if you have none. Retrieve it from `/dashboard`. The dashboard refuses to delete the last configured key, since without one the API would accept anonymous traffic; edit `config.json` directly only if you accept that risk, and the next restart re-provisions a key anyway.
+
+The same first start provisions a `userscript_proxy_secret` in `config.json`. Every call to the userscript-proxy endpoints (`/api/v1/userscript/poll` and `/api/v1/userscript/push`) must carry it in an `X-LMBridge-Secret` header — paste the generated value into your userscript. Without a configured secret those endpoints return `503`.
 
 > [!CAUTION]
 > Change the default dashboard `password` (`admin`) in `config.json` before exposing the bridge beyond `localhost`. `config.json` stores live credentials and is gitignored — **never commit it**. It is written with `0600` permissions, and the server logs a warning at startup if the default password is still set while bound to a non-loopback address.
@@ -138,17 +140,22 @@ Configure this in `/dashboard` (**Battle-free Sessions**) or via `bid_dodge_turn
 | `auth_tokens` | — | `[]` | Combined `arena-auth-prod-v1` cookie tokens (auto-chunked on send) |
 | `proxy_url` | `LM_PROXY_URL` | `""` | Optional HTTP/HTTPS/SOCKS5 proxy (`scheme://user:pass@host:port` or `host:port:user:pass`) |
 | `bid_dodge_turns` | — | `80` | Battle-free follow-up turn target (`0`–`150`, 5 s search cap) |
+| `userscript_proxy_secret` | — | auto-generated on first start | Shared secret required by `/api/v1/userscript/poll` and `/push` (`X-LMBridge-Secret` header) |
 | `api_keys` | — | `[]` | Client API keys with per-key RPM rate limits |
 | `playwright_browser` | — | `"chromium"` | Browser engine for Playwright fetches, token refresh, and account recovery (`chromium` or `firefox`) |
 | `firefox_profile_dir` | — | `firefox_grecaptcha/` | Persistent profile for Playwright Firefox fetch and token refresh |
 | `firefox_executable_path` | — | `""` | Path to installed Firefox for native Firefox automation through WebDriver BiDi |
 | `firefox_window_class` | — | `""` | Dedicated Firefox application ID for window-manager rules |
-| `firefox_profile_source_dir` | — | `""` | Regular Firefox profile to copy into the bridge's dedicated profile directory |
+| `firefox_profile_source_dir` | — | `""` | Optional source for an Arena-only Firefox cookie snapshot |
 | `firefox_profile_sync_interval_seconds` | — | `1800` | Minimum time between profile refreshes (`0` disables automatic refresh after the initial copy) |
 
 Set `playwright_browser` to `"firefox"` in `config.json`. Use `firefox_executable_path` to launch your installed Firefox through WebDriver BiDi and `firefox_profile_dir` to use an existing profile. Close Firefox before the bridge launches that profile, since Firefox requires exclusive access. Without `firefox_executable_path`, install the Playwright-compatible Firefox build with `python -m playwright install firefox`.
 
-To keep your regular Firefox open, set `firefox_profile_source_dir` to its profile directory and `firefox_profile_dir` to a separate, private directory. The bridge creates a one-way profile snapshot and refreshes it before the next browser launch when the sync interval has elapsed. The snapshot includes the current cookies and persistent storage, excluding browser locks, disposable caches and saved open tabs. Run `python -m src.firefox_profile` to refresh the copy immediately when the bridge's browser is idle. Profile copies contain sensitive browser data.
+Use a dedicated, private `firefox_profile_dir`, never a personal profile. To opt into cookie sync, set `firefox_profile_source_dir` to a separate trusted Firefox profile. The bridge filters the cookie database in memory to `arena.ai` and `lmarena.ai` cookies before writing the managed snapshot. It does not copy extensions, passwords, browsing history or other storage. Keep this directory private: the cookies can grant access to your account. Run `python -m src.firefox_profile` to refresh the snapshot when the bridge's browser is idle.
+
+External helpers are opt-in. For video frame extraction, set `LMAB_FFMPEG_PATH` to the absolute path of a trusted, patched FFmpeg installation. For the optional local vault adapter on Unix, set `ARENA_VAULT_DIR` only to a private directory you control: its `bin/arena_browser_login.py` runs as the bridge user. Neither helper is downloaded by the bridge.
+
+Tool calls are suggestions from an untrusted upstream model. The bridge checks the tool name and call envelope but cannot verify intent. Clients must validate arguments, isolate tool execution, and require approval before sensitive actions, including when a prompt includes a document or tool result.
 
 See [`CLAUDE.md`](CLAUDE.md) for architecture details, transport fallback order, and test commands.
 
@@ -176,6 +183,8 @@ The bridge serves the same inference routes under `/v1` and `/api/v1`.
 | Both | `GET /models`, `GET /models/{model_id}` | Model listing and retrieval. Send `anthropic-version` for Anthropic's model format |
 
 Arena takes a text prompt. The bridge embeds system and developer instructions and tool schemas in that prompt, then translates structured model output into client tool calls. Tool execution stays with the client. Chat Completions and Messages can reuse Arena conversations. OpenAI Responses replays the supplied input history on each request.
+
+Treat every proposed tool call as untrusted. Only declare tools you intend to expose; validate arguments and require authorization on the client before executing anything. Malformed batches and examples embedded in prose are not repaired into calls. Do not send secrets or confidential file contents to Arena.
 
 The `X-LMArenaBridge-Usage: estimated` header identifies usage estimates. Arena does not expose its tokenizer or model sampling controls to the bridge, so token budgets, reasoning settings, and sampling parameters are advisory. The bridge supports one choice per request and text output formatting. Custom stop sequences, log probabilities, stored Responses, provider-hosted tools, embeddings, audio, and batch jobs are outside this compatibility layer.
 

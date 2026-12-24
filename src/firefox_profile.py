@@ -11,23 +11,6 @@ from pathlib import Path
 SYNC_MARKER = ".lmarenabridge-profile-sync"
 DEFAULT_SYNC_INTERVAL = 1800
 
-_IGNORED = {
-    "lock",
-    ".parentlock",
-    "parent.lock",
-    SYNC_MARKER,
-    "cache",
-    "cache2",
-    "startupCache",
-    "shader-cache",
-    "temporary",
-    "sessionstore.jsonlz4",
-    "sessionstore-backups",
-    "datareporting",
-    "minidumps",
-    "saved-telemetry-pings",
-    "crashes",
-}
 _SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
 
@@ -55,16 +38,6 @@ def firefox_profile_lock(profile_dir: Path):
         yield
 
 
-def _ignore_profile_files(directory: str, names: list[str]) -> list[str]:
-    return [
-        name
-        for name in names
-        if name in _IGNORED
-        or name.endswith(_SQLITE_SIDECARS)
-        or (Path(directory) / name).is_symlink()
-    ]
-
-
 def _file_signature(path: Path) -> tuple | None:
     try:
         stat = path.stat()
@@ -73,50 +46,55 @@ def _file_signature(path: Path) -> tuple | None:
         return None
 
 
-def _copy_profile_file(source: str, destination: str) -> None:
-    src, dst = Path(source), Path(destination)
-    if src.suffix not in (".sqlite", ".db"):
-        try:
-            shutil.copy2(src, dst)
-        except FileNotFoundError:
-            # Firefox can remove temporary files during the snapshot.
-            dst.unlink(missing_ok=True)
-        return
-
-    # Firefox may hold an exclusive SQLite lock. Copy the database and its WAL or
-    # rollback journal together, retrying if any of them changed during the copy.
-    files = [src, Path(f"{src}-wal"), Path(f"{src}-journal")]
-    for _ in range(5):
-        before = [_file_signature(path) for path in files]
-        if before[0] is None:
-            for path in files:
-                (dst.parent / path.name).unlink(missing_ok=True)
-            return
-        try:
-            for path, signature in zip(files, before, strict=True):
-                target = dst.parent / path.name
-                if signature is None:
-                    target.unlink(missing_ok=True)
-                else:
-                    shutil.copy2(path, target)
-        except FileNotFoundError:
-            continue
-        if before == [_file_signature(path) for path in files]:
-            return
-        time.sleep(0.05)
-    raise RuntimeError(f"Firefox database kept changing during snapshot: {src.name}")
+def _snapshot_cookies(source: Path, destination: Path) -> None:
+    for suffix in ("", *_SQLITE_SIDECARS):
+        if Path(f"{source}{suffix}").is_symlink():
+            raise ValueError("Firefox cookie files cannot be symbolic links.")
+    with (
+        contextlib.closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src,
+        contextlib.closing(sqlite3.connect(":memory:")) as filtered,
+    ):
+        src.backup(filtered)
+        filtered.execute("PRAGMA trusted_schema=OFF")
+        tables = {
+            row[0]
+            for row in filtered.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table','trigger','view')"
+            )
+        }
+        if tables - {"moz_cookies", "sqlite_sequence"} or "moz_cookies" not in tables:
+            raise ValueError("Unexpected Firefox cookie schema.")
+        filtered.execute("PRAGMA secure_delete=ON")
+        filtered.execute(
+            "DELETE FROM moz_cookies WHERE host IS NULL OR lower(host) NOT IN "
+            "('arena.ai', '.arena.ai', 'lmarena.ai', '.lmarena.ai')"
+        )
+        filtered.commit()
+        filtered.execute("VACUUM")
+        with contextlib.closing(sqlite3.connect(destination)) as dst:
+            filtered.backup(dst)
+            if dst.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise RuntimeError("Firefox cookie snapshot failed its integrity check.")
 
 
 def is_synced_profile(profile_dir: Path, source_dir: Path) -> bool:
     """Check whether the directory was created by this helper for the source profile."""
     marker = profile_dir / SYNC_MARKER
-    return marker.is_file() and marker.read_text() == str(source_dir.resolve())
+    return (
+        not profile_dir.is_symlink()
+        and not marker.is_symlink()
+        and marker.is_file()
+        and marker.read_text() == str(source_dir.resolve())
+    )
 
 
 def sync_firefox_profile(config: dict, profile_dir: Path, *, force: bool = False) -> bool:
     """Create or refresh the managed copy. The caller must hold its profile lock."""
     source_dir = Path(config["firefox_profile_source_dir"]).expanduser().resolve()
-    profile_dir = profile_dir.expanduser().resolve()
+    profile_dir = profile_dir.expanduser()
+    if profile_dir.is_symlink():
+        raise ValueError("The managed Firefox profile cannot be a symbolic link.")
+    profile_dir = profile_dir.resolve()
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Firefox source profile does not exist: {source_dir}")
     if (
@@ -128,6 +106,7 @@ def sync_firefox_profile(config: dict, profile_dir: Path, *, force: bool = False
 
     interval = float(config.get("firefox_profile_sync_interval_seconds", DEFAULT_SYNC_INTERVAL))
     marker = profile_dir / SYNC_MARKER
+    previous_marker = _file_signature(marker)
     if profile_dir.exists():
         if not is_synced_profile(profile_dir, source_dir):
             raise ValueError("Refusing to replace a Firefox profile that is not a managed copy.")
@@ -140,22 +119,20 @@ def sync_firefox_profile(config: dict, profile_dir: Path, *, force: bool = False
     previous = temporary / "previous"
     replaced = False
     try:
-        shutil.copytree(
-            source_dir,
-            snapshot,
-            ignore=_ignore_profile_files,
-            copy_function=_copy_profile_file,
-        )
-        snapshot.chmod(0o700)
+        snapshot.mkdir(mode=0o700)
         cookies = snapshot / "cookies.sqlite"
-        if cookies.exists():
-            with contextlib.closing(sqlite3.connect(cookies)) as db:
-                if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                    raise RuntimeError("Firefox cookie snapshot failed its integrity check.")
-                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        _snapshot_cookies(source_dir / "cookies.sqlite", cookies)
         (snapshot / SYNC_MARKER).write_text(str(source_dir))
 
         if profile_dir.exists():
+            if (
+                not previous_marker
+                or _file_signature(marker) != previous_marker
+                or not is_synced_profile(profile_dir, source_dir)
+            ):
+                raise ValueError("The managed Firefox profile changed during synchronization.")
+            if (profile_dir / "cookies.sqlite").exists() and not cookies.exists():
+                raise RuntimeError("The Firefox snapshot is missing its cookie database.")
             profile_dir.rename(previous)
         try:
             snapshot.rename(profile_dir)
@@ -179,7 +156,7 @@ def main() -> None:
     config = get_config()
     if not config.get("firefox_profile_source_dir") or not config.get("firefox_profile_dir"):
         raise SystemExit("Configure firefox_profile_source_dir and firefox_profile_dir first.")
-    profile_dir = Path(config["firefox_profile_dir"]).expanduser().resolve()
+    profile_dir = Path(config["firefox_profile_dir"]).expanduser()
     with firefox_profile_lock(profile_dir):
         sync_firefox_profile(config, profile_dir, force=True)
     print("Firefox profile copy refreshed.")

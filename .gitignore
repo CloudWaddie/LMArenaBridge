@@ -8,3 +8,10 @@ chrome_grecaptcha/
 grecaptcha/
 camoufox_fetch/
 firefox_grecaptcha/
+.profile-sync-*/
+.*.bridge-lock
+
+# local credential backups - never commit
+config.json.bak*
+config.json.bak-*
+*.bak-*

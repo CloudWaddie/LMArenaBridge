@@ -54,6 +54,12 @@ class BaseBridgeTest(unittest.IsolatedAsyncioTestCase):
         from src import main
 
         self.main = main
+        # The Chrome pool keeps asyncio primitives and a browser context across
+        # requests; each test gets a fresh event loop, so start from a clean pool.
+        self.main.chrome_pool.reset()
+        # The rate limiter keeps a sliding window per account across requests;
+        # a leftover window from an earlier test would stall the next one.
+        self.main.arena_rate_limiter.reset()
         self._orig_debug = self.main.DEBUG
         self.main.DEBUG = False
 
@@ -82,6 +88,10 @@ class BaseBridgeTest(unittest.IsolatedAsyncioTestCase):
         self._temp_dir = tempfile.TemporaryDirectory()
         self._config_path = Path(self._temp_dir.name) / "config.json"
 
+        # Never let a test reach the real shared Arena vault (it can drive Chrome).
+        self._orig_arena_vault_dir = os.environ.get("ARENA_VAULT_DIR")
+        os.environ["ARENA_VAULT_DIR"] = str(Path(self._temp_dir.name) / "arena-vault")
+
         # Set a minimal valid config by default
         self.setup_config(
             {
@@ -94,6 +104,10 @@ class BaseBridgeTest(unittest.IsolatedAsyncioTestCase):
         self.main.CONFIG_FILE = str(self._config_path)
 
     async def asyncTearDown(self) -> None:
+        self.main.chrome_pool.reset()
+        # The rate limiter keeps a sliding window per account across requests;
+        # a leftover window from an earlier test would stall the next one.
+        self.main.arena_rate_limiter.reset()
         self.main.DEBUG = self._orig_debug
         self.main.CONFIG_FILE = self._orig_config_file
         if hasattr(self.main, "current_token_index"):
@@ -103,6 +117,10 @@ class BaseBridgeTest(unittest.IsolatedAsyncioTestCase):
             os.environ.pop("PYTEST_CURRENT_TEST", None)
         else:
             os.environ["PYTEST_CURRENT_TEST"] = self._orig_pytest_current_test
+        if self._orig_arena_vault_dir is None:
+            os.environ.pop("ARENA_VAULT_DIR", None)
+        else:
+            os.environ["ARENA_VAULT_DIR"] = self._orig_arena_vault_dir
         self._temp_dir.cleanup()
 
     def setup_config(self, config_data: dict) -> None:

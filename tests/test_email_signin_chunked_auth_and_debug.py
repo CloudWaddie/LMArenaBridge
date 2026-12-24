@@ -63,7 +63,11 @@ def _make_response_with_set_cookies(
 class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
     async def test_each_saved_account_gets_and_refreshes_its_own_token(self) -> None:
         from src.auth import refresh_configured_arena_accounts
-        from src.transport import _browser_auth_token, _browser_matches_managed_account
+        from src.transport import (
+            _browser_auth_token,
+            _browser_matches_managed_account,
+            _managed_account_browser_session_issue,
+        )
 
         emails = ("first@example.com", "second@example.com")
         tokens = {
@@ -103,6 +107,21 @@ class TestEmailSigninChunkedAuthAndDebug(BaseBridgeTest):
         self.assertTrue(_browser_matches_managed_account(cfg, tokens[emails[0]], tokens[emails[0]]))
         self.assertFalse(
             _browser_matches_managed_account(cfg, tokens[emails[0]], tokens[emails[1]])
+        )
+        self.assertEqual(
+            _managed_account_browser_session_issue(cfg, tokens[emails[0]], ""),
+            "browser returned no Arena auth cookie",
+        )
+        self.assertEqual(
+            _managed_account_browser_session_issue(
+                cfg, tokens[emails[0]], tokens[emails[1]]
+            ),
+            "browser auth cookie belongs to a different Arena account",
+        )
+        self.assertIsNone(
+            _managed_account_browser_session_issue(
+                cfg, tokens[emails[0]], tokens[emails[0]]
+            )
         )
         self.assertEqual(
             _browser_auth_token(

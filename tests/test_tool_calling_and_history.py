@@ -52,12 +52,110 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             self.assertEqual(calls[0]["function"], call["function"])
             self.assertEqual(parse_tool_calls_from_text(text, allowed_names=set())[1], [])
 
+    async def test_malformed_batch_with_one_extra_closing_brace_is_recovered(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        text = (
+            '```json\n{"tool_calls":[{"name":"lookup","arguments":{"id":1}},'
+            '{"name":"lookup","arguments":{"id":2}}}]}\n```'
+        )
+        remaining, calls = parse_tool_calls_from_text(text, allowed_names={"lookup"})
+        self.assertEqual(remaining, "")
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in calls], [{"id": 1}, {"id": 2}]
+        )
+
+    async def test_bare_tool_lines_are_validated_and_adjacent_duplicates_collapsed(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        first = '{"name":"shell","arguments":{"command":"pwd && ls -la","workdir":"/tmp"}}'
+        second = '{"name":"shell","arguments":{"command":"pwd","workdir":"/tmp"}}'
+        remaining, calls = parse_tool_calls_from_text(
+            f"{first}\n{first}\n{second}", allowed_names={"shell"}
+        )
+        self.assertEqual(remaining, "")
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in calls],
+            [
+                {"command": "pwd && ls -la", "workdir": "/tmp"},
+                {"command": "pwd", "workdir": "/tmp"},
+            ],
+        )
+
+    async def test_bare_tool_lines_reject_mixed_or_undeclared_content(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        call = '{"name":"lookup","arguments":{}}'
+        for suffix in ('{"name":"other","arguments":{}}', "not a call"):
+            text = f"{call}\n{suffix}"
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
+    async def test_separate_json_blocks_are_parsed_in_order(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        text = (
+            '```json\n{"name":"lookup","arguments":{"id":1}}\n```\n'
+            '```json\n{"name":"lookup","arguments":{"id":2}}\n```'
+        )
+        remaining, calls = parse_tool_calls_from_text(text, allowed_names={"lookup"})
+        self.assertEqual(remaining, "")
+        self.assertEqual(
+            [json.loads(c["function"]["arguments"]) for c in calls], [{"id": 1}, {"id": 2}]
+        )
+
+    async def test_invalid_tool_arguments_and_unlisted_tools_are_not_recovered(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        blocks = (
+            '{"tool_calls":[{"name":"lookup","arguments":{"id":}}}]}',
+            '{"tool_calls":[{"name":"unlisted","arguments":{"id":1}}}]}',
+        )
+        for block in blocks:
+            text = f"```json\n{block}\n```"
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
+    async def test_bare_tool_lines_stream_once_for_adjacent_duplicates(self) -> None:
+        from src.stream_parse import ArenaStreamCollector, StreamEvent
+
+        collector = ArenaStreamCollector(tools_active=True, tool_mode="json", tool_names={"shell"})
+        call = '{"name":"shell","arguments":{"command":"pwd && ls -la","workdir":"/tmp"}}'
+        next_call = '{"name":"shell","arguments":{"command":"pwd","workdir":"/tmp"}}'
+        for chunk in (call[:40], call[40:] + "\n", call + "\n", next_call):
+            self.assertEqual(collector.feed(f"a0:{json.dumps(chunk)}"), [])
+
+        events = collector.feed('ad:{"finishReason":"stop"}')
+        self.assertEqual(
+            [event.kind for event in events], [StreamEvent.TOOL_CALLS, StreamEvent.FINISH]
+        )
+        self.assertEqual(events[1].value, "tool_calls")
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in events[0].value],
+            [
+                {"command": "pwd && ls -la", "workdir": "/tmp"},
+                {"command": "pwd", "workdir": "/tmp"},
+            ],
+        )
+
+    async def test_bare_tool_lines_must_all_be_valid_and_allowed(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        call = '{"name":"lookup","arguments":{}}'
+        for second_line in (
+            '{"name":"other","arguments":{}}',
+            '{"name":"lookup","arguments":[]}',
+            '{"name":"lookup"}',
+            'These are examples.\n{"name":"lookup","arguments":{}}',
+        ):
+            text = f"{call}\n{second_line}"
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
     def _cfg(self, mode: str = "json") -> None:
         self.setup_config(
             {
                 "password": "admin",
                 "cf_clearance": "",
                 "auth_tokens": ["tok1"],
+                "bid_dodge_turns": 0,
                 "tool_calling_mode": mode,
                 "api_keys": [{"name": "k", "key": "test-key", "rpm": 999}],
             }
@@ -316,7 +414,10 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         self._cfg("json")
 
         payload_str = json.dumps(
-            '```json\n{"tool_calls": [{"name": "probe_tool", "arguments": {"x": "ok"}}]}\n```'
+            "Checking.```json\n"
+            '{"tool_calls":[{"name":"probe_tool","arguments":{"x":"ok"}},'
+            '{"name":"probe_tool","arguments":{"x":"last"},"title":"Probe"}}]}\n'
+            "```"
         )
 
         def fake_stream(self_client, method, url, *args, **kwargs):
@@ -370,7 +471,14 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         self.assertTrue(tool_deltas)
         self.assertEqual(events[0]["choices"][0]["delta"]["role"], "assistant")
         self.assertEqual(len({event["id"] for event in events}), 1)
-        self.assertEqual(tool_deltas[0][0]["function"]["name"], "probe_tool")
+        self.assertEqual(
+            [call["function"]["name"] for call in tool_deltas[0]], ["probe_tool", "probe_tool"]
+        )
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in tool_deltas[0]],
+            [{"x": "ok"}, {"x": "last"}],
+        )
+        self.assertEqual(events[1]["choices"][0]["delta"]["content"], "Checking.")
         self.assertEqual(events[-2]["choices"][0]["finish_reason"], "tool_calls")
         self.assertEqual(events[-1]["choices"], [])
         self.assertGreater(events[-1]["usage"]["total_tokens"], 0)

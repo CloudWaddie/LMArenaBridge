@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 
 RECAPTCHA_FAILURE_MARKER = "recaptcha validation failed"
+CLOUDFLARE_CHALLENGE_MARKERS = ("cf-chl", "cloudflare turnstile", "just a moment")
 
 
 def is_redirect(status_code: int) -> bool:
@@ -41,3 +42,9 @@ def detect_recaptcha_failure(body_text: str) -> bool:
     if isinstance(parsed, dict) and parsed.get("error") == RECAPTCHA_FAILURE_MARKER:
         return True
     return RECAPTCHA_FAILURE_MARKER in text.lower()
+
+
+def detect_cloudflare_challenge(body_text: str) -> bool:
+    """Whether a 403 body looks like a Cloudflare browser challenge page."""
+    text = str(body_text or "").lower()
+    return any(marker in text for marker in CLOUDFLARE_CHALLENGE_MARKERS)

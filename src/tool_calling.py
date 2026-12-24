@@ -422,7 +422,15 @@ def parse_tool_calls_from_text(
         for match in pattern.finditer(content):
             if content[pos : match.start()].strip():
                 return text, []
-            obj = json.loads(match.group(1), object_pairs_hook=_unique_fields)
+            raw = match.group(1)
+            try:
+                obj = json.loads(raw, object_pairs_hook=_unique_fields)
+            except json.JSONDecodeError as exc:
+                if mode != "json" or not re.fullmatch(r"}\s*]\s*}\s*", raw[exc.pos :]):
+                    raise
+                obj = json.loads(
+                    raw[: exc.pos] + raw[exc.pos + 1 :], object_pairs_hook=_unique_fields
+                )
             if mode == "json" and isinstance(obj, dict) and set(obj) == {"tool_calls"}:
                 if not isinstance(obj["tool_calls"], list) or not obj["tool_calls"]:
                     return text, []
@@ -431,15 +439,33 @@ def parse_tool_calls_from_text(
                 items.append(obj)
             pos = match.end()
         if not pos and mode == "json":
-            obj = json.loads(content, object_pairs_hook=_unique_fields)
-            if not isinstance(obj, dict):
-                return text, []
-            if set(obj) == {"tool_calls"}:
-                items = obj["tool_calls"]
-            elif obj.get("type") == "function" and "function" in obj:
-                items = [obj]
+            try:
+                obj = json.loads(content, object_pairs_hook=_unique_fields)
+            except json.JSONDecodeError:
+                items = []
+                previous = ""
+                for line in content.splitlines():
+                    line = line.strip()
+                    if not line or line == previous:
+                        continue
+                    item = json.loads(line, object_pairs_hook=_unique_fields)
+                    if not isinstance(item, dict) or not (
+                        call := _normalize_tool_call_item(item, allowed_names)
+                    ):
+                        return text, []
+                    items.append(item)
+                    previous = line
+                if not items:
+                    return text, []
             else:
-                return text, []
+                if not isinstance(obj, dict):
+                    return text, []
+                if set(obj) == {"tool_calls"}:
+                    items = obj["tool_calls"]
+                elif obj.get("type") == "function" and "function" in obj:
+                    items = [obj]
+                else:
+                    return text, []
         elif content[pos:].strip():
             return text, []
         if not isinstance(items, list) or not items:

@@ -298,6 +298,20 @@ def _browser_matches_managed_account(config: dict, requested_token: str, actual_
     )
 
 
+def _managed_account_browser_session_issue(
+    config: dict, requested_token: str, actual_token: str
+) -> str | None:
+    """Explain why a browser cookie cannot be used for the selected managed account."""
+    if not config.get("arena_accounts") or not requested_token:
+        return None
+    account = get_arena_account(config, token=requested_token)
+    if not account or _browser_matches_managed_account(config, requested_token, actual_token):
+        return None
+    if not actual_token:
+        return "browser returned no Arena auth cookie"
+    return "browser auth cookie belongs to a different Arena account"
+
+
 def _browser_auth_token(cookies: list[dict]) -> str:
     return _m()._combine_split_arena_auth_cookies(cookies) or next(
         (
@@ -1236,6 +1250,7 @@ async def fetch_lmarena_stream_via_chrome(
     # We only inject missing cookies to avoid overwriting a valid cf_clearance/__cf_bm with stale values
     # coming from a different browser fingerprint.
     desired_cookies = _build_desired_arena_cookies(config, auth_token)
+    managed_account_request = bool(get_arena_account(config, token=auth_token))
 
     user_agent = _m().normalize_user_agent_value(config.get("user_agent"))
 
@@ -1308,8 +1323,24 @@ async def fetch_lmarena_stream_via_chrome(
                     await _clear_arena_auth_cookies(context)
                 if cookies_to_add:
                     await context.add_cookies(cookies_to_add)
-            except Exception:
-                pass
+                if managed_account_request:
+                    installed_cookies = await _get_arena_context_cookies(context)
+                    session_issue = _managed_account_browser_session_issue(
+                        config, auth_token, _browser_auth_token(installed_cookies)
+                    )
+                    if session_issue:
+                        _m().debug_print(
+                            "Browser auth cookie setup failed before navigation: "
+                            f"{session_issue}."
+                        )
+                        return None
+            except Exception as exc:
+                if managed_account_request:
+                    _m().debug_print(
+                        "Could not install the selected Arena account cookie in the browser "
+                        f"context ({type(exc).__name__})."
+                    )
+                    return None
 
         await _m()._maybe_apply_camoufox_window_mode(
             page,
@@ -1356,10 +1387,13 @@ async def fetch_lmarena_stream_via_chrome(
             fresh_cookies = await _get_arena_context_cookies(
                 context, page_url=str(getattr(page, "url", "") or "")
             )
-            if not _browser_matches_managed_account(
+            session_issue = _managed_account_browser_session_issue(
                 config, auth_token, _browser_auth_token(fresh_cookies)
-            ):
-                _m().debug_print("Browser session does not match the selected Arena account.")
+            )
+            if session_issue:
+                _m().debug_print(
+                    f"Browser session cannot use selected Arena account: {session_issue}."
+                )
                 return None
             _m()._capture_ephemeral_arena_auth_token_from_cookies(fresh_cookies)
             try:
@@ -1502,6 +1536,7 @@ async def fetch_lmarena_stream_via_camoufox(
         )
     config = arena_account_session_config(config, token=auth_token)
     desired_cookies = _build_desired_arena_cookies(config, auth_token)
+    managed_account_request = bool(get_arena_account(config, token=auth_token))
     user_agent = _m().normalize_user_agent_value(config.get("user_agent"))
 
     fetch_url = _normalize_userscript_proxy_url(url)
@@ -1542,8 +1577,26 @@ async def fetch_lmarena_stream_via_camoufox(
                     "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                 )
             if desired_cookies:
-                with contextlib.suppress(Exception):
+                try:
                     await context.add_cookies(desired_cookies)
+                    if managed_account_request:
+                        installed_cookies = await _get_arena_context_cookies(context)
+                        session_issue = _managed_account_browser_session_issue(
+                            config, auth_token, _browser_auth_token(installed_cookies)
+                        )
+                        if session_issue:
+                            _m().debug_print(
+                                "Browser auth cookie setup failed before navigation: "
+                                f"{session_issue}."
+                            )
+                            return None
+                except Exception as exc:
+                    if managed_account_request:
+                        _m().debug_print(
+                            "Could not install the selected Arena account cookie in the browser "
+                            f"context ({type(exc).__name__})."
+                        )
+                        return None
 
             page = await context.new_page()
             await _m()._maybe_apply_camoufox_window_mode(
@@ -1684,10 +1737,13 @@ async def fetch_lmarena_stream_via_camoufox(
                 fresh_cookies = await _get_arena_context_cookies(
                     context, page_url=str(getattr(page, "url", "") or "")
                 )
-                if not _browser_matches_managed_account(
+                session_issue = _managed_account_browser_session_issue(
                     config, auth_token, _browser_auth_token(fresh_cookies)
-                ):
-                    _m().debug_print("Browser session does not match the selected Arena account.")
+                )
+                if session_issue:
+                    _m().debug_print(
+                        f"Browser session cannot use selected Arena account: {session_issue}."
+                    )
                     return None
                 _m()._capture_ephemeral_arena_auth_token_from_cookies(fresh_cookies)
                 try:

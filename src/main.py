@@ -191,7 +191,12 @@ from .transport import (
     push_proxy_chunk,
     wait_userscript_proxy_recovery,
 )
-from .upstream_status import detect_recaptcha_failure, is_redirect, redirect_location
+from .upstream_status import (
+    detect_cloudflare_challenge,
+    detect_recaptcha_failure,
+    is_redirect,
+    redirect_location,
+)
 from .vision_solver import (
     VISION_SOLVER_AVAILABLE,
     VisionSolverConfig,
@@ -5423,6 +5428,18 @@ async def _complete_chat(request, api_key: dict, *, stateless: bool = False):
                                             body_text = body_bytes.decode("utf-8", errors="replace")
 
                                         is_recaptcha_failure = detect_recaptcha_failure(body_text)
+                                        if is_recaptcha_failure:
+                                            debug_print(
+                                                "Upstream 403 identified as a reCAPTCHA validation failure."
+                                            )
+                                        elif detect_cloudflare_challenge(body_text):
+                                            debug_print(
+                                                "Upstream 403 identified as a Cloudflare challenge response."
+                                            )
+                                        else:
+                                            debug_print(
+                                                "Upstream returned 403 without a recognized reCAPTCHA or Cloudflare challenge marker."
+                                            )
 
                                         if transport_used == "userscript":
                                             # The proxy is our only truly streaming browser transport. Prefer retrying

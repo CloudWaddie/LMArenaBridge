@@ -17,11 +17,17 @@ class TestToolOutput(unittest.TestCase):
         second = block.replace(":1", ":2")
         _, calls = parse_tool_calls_from_text(block + "\n" + second, allowed_names={"lookup"})
         self.assertEqual([json.loads(c["function"]["arguments"])["id"] for c in calls], [1, 2])
+        repeated = call + "\n" + call
+        self.assertEqual(
+            parse_tool_calls_from_text(repeated, allowed_names={"lookup"}), (repeated, [])
+        )
+        malformed = '```json\n{"tool_calls":[' + call + "}]}\n```"
+        self.assertEqual(
+            parse_tool_calls_from_text(malformed, allowed_names={"lookup"}), (malformed, [])
+        )
         for text in (
             f"Checking.{block}",
             block + "\n" + second.replace("lookup", "other"),
             block.replace('"id":1', '"id":1,"id":2'),
-            call + "\n" + call,
-            '```json\n{"tool_calls":[' + call + "}]}\n```",
         ):
             self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))

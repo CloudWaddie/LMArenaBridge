@@ -426,6 +426,7 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         self._cfg("json")
 
         payload_str = json.dumps(
+            "```json\n"
             '{"tool_calls":[{"name":"probe_tool","arguments":{"x":"ok"}},'
             '{"name":"probe_tool","arguments":{"x":"last"},"title":"Probe"}]}\n'
             "```"

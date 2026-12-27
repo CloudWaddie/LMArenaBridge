@@ -471,6 +471,17 @@ def parse_tool_calls_from_text(
             if call is None:
                 return text, []
             calls.append(call)
+        seen_calls = set()
+        for call in calls:
+            function = call["function"]
+            arguments = json.loads(function["arguments"], object_pairs_hook=_unique_fields)
+            identity = (
+                function["name"],
+                json.dumps(arguments, sort_keys=True, separators=(",", ":"), allow_nan=False),
+            )
+            if identity in seen_calls:
+                return text, []
+            seen_calls.add(identity)
         return "", calls
     except (ValueError, RecursionError):
         return text, []

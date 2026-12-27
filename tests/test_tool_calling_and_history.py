@@ -91,6 +91,35 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         text = f"{call}\n{call}"
         self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
 
+    async def test_equivalent_bare_calls_stay_text_across_spacing_and_key_order(self) -> None:
+        from src.stream_parse import ArenaStreamCollector, StreamEvent
+        from src.tool_calling import parse_tool_calls_from_text
+
+        variants = (
+            '{"name":"lookup","arguments":{"id":1,"filter":{"active":true}}}',
+            '{ "arguments" : { "filter" : { "active" : true }, "id" : 1 }, "name" : "lookup" }',
+        )
+        text = "\n".join(variants)
+        self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
+        collector = ArenaStreamCollector(tools_active=True, tool_mode="json", tool_names={"lookup"})
+        self.assertEqual(collector.feed(f"a0:{json.dumps(text)}"), [])
+        events = collector.feed('ad:{"finishReason":"stop"}')
+        self.assertEqual(
+            [event.kind for event in events], [StreamEvent.CONTENT, StreamEvent.FINISH]
+        )
+        self.assertEqual(events[0].value, text)
+
+    async def test_equivalent_calls_in_fenced_blocks_stay_text(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        calls = (
+            '{"name":"lookup","arguments":{"id":1,"filter":{"active":true}}}',
+            '{"arguments":{"filter":{"active":true},"id":1},"name":"lookup"}',
+        )
+        text = "\n".join(f"```json\n{call}\n```" for call in calls)
+        self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
     async def test_prose_examples_stay_text(self) -> None:
         from src.tool_calling import parse_tool_calls_from_text
 

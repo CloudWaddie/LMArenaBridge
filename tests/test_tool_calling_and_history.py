@@ -120,6 +120,51 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         text = "\n".join(f"```json\n{call}\n```" for call in calls)
         self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
 
+    async def test_equivalent_numeric_arguments_stay_text(self) -> None:
+        from src.stream_parse import ArenaStreamCollector, StreamEvent
+        from src.tool_calling import parse_tool_calls_from_text
+
+        for first, second in (
+            ("1", "1.0"),
+            ("1", "1e0"),
+            ("-0.0", "0"),
+            ("100000000000000000000000", "1e23"),
+        ):
+            with self.subTest(first=first, second=second):
+                # Insert JSON number literals so their original spelling reaches the parser.
+                calls = [
+                    f'{{"name":"lookup","arguments":{{"filter":{{"ids":[{number}]}}}}}}'
+                    for number in (first, second)
+                ]
+                text = "\n".join(calls)
+                self.assertEqual(
+                    parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, [])
+                )
+
+                collector = ArenaStreamCollector(
+                    tools_active=True, tool_mode="json", tool_names={"lookup"}
+                )
+                for chunk in (calls[0] + "\n", calls[1]):
+                    self.assertEqual(collector.feed(f"a0:{json.dumps(chunk)}"), [])
+                self.assertEqual(
+                    [(event.kind, event.value) for event in collector.finish()],
+                    [(StreamEvent.CONTENT, text), (StreamEvent.FINISH, "stop")],
+                )
+
+    async def test_distinct_json_argument_types_and_values_still_emit_calls(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        values = (True, 1.0, "1", 2, [1, 2], [2, 1])
+        text = "\n".join(
+            json.dumps({"name": "lookup", "arguments": {"id": value}}) for value in values
+        )
+        remaining, calls = parse_tool_calls_from_text(text, allowed_names={"lookup"})
+        self.assertEqual(remaining, "")
+        self.assertEqual(
+            [call["function"]["arguments"] for call in calls],
+            [json.dumps({"id": value}) for value in values],
+        )
+
     async def test_prose_examples_stay_text(self) -> None:
         from src.tool_calling import parse_tool_calls_from_text
 

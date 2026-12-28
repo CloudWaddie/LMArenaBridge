@@ -16,6 +16,8 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Hashable
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .api_compat import anthropic_stop_reason, anthropic_usage
@@ -405,6 +407,18 @@ def _normalize_tool_call_item(item: Any, allowed_names: set[str] | None) -> dict
     }
 
 
+def _argument_identity(value: Any) -> Hashable:
+    """Compare JSON objects by key and arrays by position."""
+    if isinstance(value, dict):
+        return frozenset((key, _argument_identity(item)) for key, item in value.items())
+    if isinstance(value, list):
+        return tuple(_argument_identity(item) for item in value)
+    if isinstance(value, bool):
+        # Python considers True equal to 1 and False equal to 0.
+        return (bool, value)
+    return value
+
+
 def parse_tool_calls_from_text(
     text: str,
     *,
@@ -435,23 +449,11 @@ def parse_tool_calls_from_text(
             try:
                 obj = json.loads(content, object_pairs_hook=_unique_fields)
             except json.JSONDecodeError:
-                items = []
-                seen_lines = set()
-                for line in content.splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    if line in seen_lines:
-                        return text, []
-                    item = json.loads(line, object_pairs_hook=_unique_fields)
-                    if not isinstance(item, dict) or not (
-                        call := _normalize_tool_call_item(item, allowed_names)
-                    ):
-                        return text, []
-                    items.append(item)
-                    seen_lines.add(line)
-                if not items:
-                    return text, []
+                items = [
+                    json.loads(line, object_pairs_hook=_unique_fields)
+                    for line in content.splitlines()
+                    if line.strip()
+                ]
             else:
                 if not isinstance(obj, dict):
                     return text, []
@@ -466,24 +468,21 @@ def parse_tool_calls_from_text(
         if not isinstance(items, list) or not items:
             return text, []
         calls = []
+        seen_calls = set()
         for item in items:
             call = _normalize_tool_call_item(item, allowed_names)
             if call is None:
                 return text, []
-            calls.append(call)
-        seen_calls = set()
-        for call in calls:
             function = call["function"]
-            arguments = json.loads(function["arguments"], object_pairs_hook=_unique_fields)
-            identity = (
-                function["name"],
-                json.dumps(arguments, sort_keys=True, separators=(",", ":"), allow_nan=False),
-            )
+            # Compare numeric values without changing the arguments sent to the client.
+            arguments = json.loads(function["arguments"], parse_float=Decimal)
+            identity = (function["name"], _argument_identity(arguments))
             if identity in seen_calls:
                 return text, []
             seen_calls.add(identity)
+            calls.append(call)
         return "", calls
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError, InvalidOperation):
         return text, []
 
 

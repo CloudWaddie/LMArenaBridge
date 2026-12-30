@@ -1,4 +1,9 @@
-from src.upstream_status import detect_recaptcha_failure, is_redirect, redirect_location
+from src.upstream_status import (
+    detect_cloudflare_challenge,
+    detect_recaptcha_failure,
+    is_redirect,
+    redirect_location,
+)
 
 
 class TestIsRedirect:
@@ -44,3 +49,14 @@ class TestDetectRecaptchaFailure:
 
     def test_truncated_json_falls_back_to_text(self) -> None:
         assert detect_recaptcha_failure('{"error": "recaptcha validation failed"')
+
+
+class TestDetectCloudflareChallenge:
+    def test_matches_common_challenge_page_markers(self) -> None:
+        assert detect_cloudflare_challenge("<title>Just a moment...</title>")
+        assert detect_cloudflare_challenge("/cdn-cgi/challenge-platform/cf-chl/")
+        assert detect_cloudflare_challenge("Cloudflare Turnstile")
+
+    def test_does_not_label_unrelated_forbidden_errors_as_challenges(self) -> None:
+        assert not detect_cloudflare_challenge('{"error":"invalid session"}')
+        assert not detect_cloudflare_challenge("")

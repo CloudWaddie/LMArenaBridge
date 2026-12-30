@@ -44,7 +44,7 @@ class TestToolCallingAndHistory(BaseBridgeTest):
 
         call = {
             "type": "function",
-            "function": {"name": "exec", "arguments": '{"command":"pwd"}'},
+            "function": {"name": "exec", "arguments": '{"command":"show status"}'},
         }
         for text in (json.dumps(call), f"```json\n{json.dumps({'tool_calls': [call]})}\n```"):
             remaining, calls = parse_tool_calls_from_text(text, allowed_names={"exec"})
@@ -52,12 +52,196 @@ class TestToolCallingAndHistory(BaseBridgeTest):
             self.assertEqual(calls[0]["function"], call["function"])
             self.assertEqual(parse_tool_calls_from_text(text, allowed_names=set())[1], [])
 
+    async def test_malformed_batch_stays_text(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        text = (
+            '```json\n{"tool_calls":[{"name":"lookup","arguments":{"id":1}},'
+            '{"name":"lookup","arguments":{"id":2}}}]}\n```'
+        )
+        self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
+    async def test_bare_tool_lines_are_validated(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        first = '{"name":"shell","arguments":{"command":"inspect tree","workdir":"/tmp"}}'
+        second = '{"name":"shell","arguments":{"command":"show status","workdir":"/tmp"}}'
+        remaining, calls = parse_tool_calls_from_text(f"{first}\n{second}", allowed_names={"shell"})
+        self.assertEqual(remaining, "")
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in calls],
+            [
+                {"command": "inspect tree", "workdir": "/tmp"},
+                {"command": "show status", "workdir": "/tmp"},
+            ],
+        )
+
+    async def test_bare_tool_lines_reject_mixed_or_undeclared_content(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        call = '{"name":"lookup","arguments":{}}'
+        for suffix in ('{"name":"other","arguments":{}}', "not a call"):
+            text = f"{call}\n{suffix}"
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
+    async def test_repeated_bare_tool_line_stays_text(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        call = '{"name":"lookup","arguments":{"id":1}}'
+        text = f"{call}\n{call}"
+        self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
+    async def test_equivalent_bare_calls_stay_text_across_spacing_and_key_order(self) -> None:
+        from src.stream_parse import ArenaStreamCollector, StreamEvent
+        from src.tool_calling import parse_tool_calls_from_text
+
+        variants = (
+            '{"name":"lookup","arguments":{"id":1,"filter":{"active":true}}}',
+            '{ "arguments" : { "filter" : { "active" : true }, "id" : 1 }, "name" : "lookup" }',
+        )
+        text = "\n".join(variants)
+        self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
+        collector = ArenaStreamCollector(tools_active=True, tool_mode="json", tool_names={"lookup"})
+        self.assertEqual(collector.feed(f"a0:{json.dumps(text)}"), [])
+        events = collector.feed('ad:{"finishReason":"stop"}')
+        self.assertEqual(
+            [event.kind for event in events], [StreamEvent.CONTENT, StreamEvent.FINISH]
+        )
+        self.assertEqual(events[0].value, text)
+
+    async def test_equivalent_calls_in_fenced_blocks_stay_text(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        calls = (
+            '{"name":"lookup","arguments":{"id":1,"filter":{"active":true}}}',
+            '{"arguments":{"filter":{"active":true},"id":1},"name":"lookup"}',
+        )
+        text = "\n".join(f"```json\n{call}\n```" for call in calls)
+        self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
+    async def test_equivalent_numeric_arguments_stay_text(self) -> None:
+        from src.stream_parse import ArenaStreamCollector, StreamEvent
+        from src.tool_calling import parse_tool_calls_from_text
+
+        for first, second in (
+            ("1", "1.0"),
+            ("1", "1e0"),
+            ("-0.0", "0"),
+            ("100000000000000000000000", "1e23"),
+        ):
+            with self.subTest(first=first, second=second):
+                # Insert JSON number literals so their original spelling reaches the parser.
+                calls = [
+                    f'{{"name":"lookup","arguments":{{"filter":{{"ids":[{number}]}}}}}}'
+                    for number in (first, second)
+                ]
+                text = "\n".join(calls)
+                self.assertEqual(
+                    parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, [])
+                )
+
+                collector = ArenaStreamCollector(
+                    tools_active=True, tool_mode="json", tool_names={"lookup"}
+                )
+                for chunk in (calls[0] + "\n", calls[1]):
+                    self.assertEqual(collector.feed(f"a0:{json.dumps(chunk)}"), [])
+                self.assertEqual(
+                    [(event.kind, event.value) for event in collector.finish()],
+                    [(StreamEvent.CONTENT, text), (StreamEvent.FINISH, "stop")],
+                )
+
+    async def test_distinct_json_argument_types_and_values_still_emit_calls(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        values = (True, 1.0, "1", 2, [1, 2], [2, 1])
+        text = "\n".join(
+            json.dumps({"name": "lookup", "arguments": {"id": value}}) for value in values
+        )
+        remaining, calls = parse_tool_calls_from_text(text, allowed_names={"lookup"})
+        self.assertEqual(remaining, "")
+        self.assertEqual(
+            [call["function"]["arguments"] for call in calls],
+            [json.dumps({"id": value}) for value in values],
+        )
+
+    async def test_prose_examples_stay_text(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        call = '{"name":"lookup","arguments":{"id":1}}'
+        for text in (
+            f"Example call: {call}",
+            f"Here is an example.\n```json\n{call}\n```",
+            f"{call}\nThis is an example, not a request.",
+        ):
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
+    async def test_separate_json_blocks_are_parsed_in_order(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        text = (
+            '```json\n{"name":"lookup","arguments":{"id":1}}\n```\n'
+            '```json\n{"name":"lookup","arguments":{"id":2}}\n```'
+        )
+        remaining, calls = parse_tool_calls_from_text(text, allowed_names={"lookup"})
+        self.assertEqual(remaining, "")
+        self.assertEqual(
+            [json.loads(c["function"]["arguments"]) for c in calls], [{"id": 1}, {"id": 2}]
+        )
+
+    async def test_invalid_tool_arguments_and_unlisted_tools_are_not_recovered(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        blocks = (
+            '{"tool_calls":[{"name":"lookup","arguments":{"id":}}}]}',
+            '{"tool_calls":[{"name":"unlisted","arguments":{"id":1}}}]}',
+        )
+        for block in blocks:
+            text = f"```json\n{block}\n```"
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
+    async def test_bare_tool_lines_stream_when_chunks_split_calls(self) -> None:
+        from src.stream_parse import ArenaStreamCollector, StreamEvent
+
+        collector = ArenaStreamCollector(tools_active=True, tool_mode="json", tool_names={"shell"})
+        call = '{"name":"shell","arguments":{"command":"inspect tree","workdir":"/tmp"}}'
+        next_call = '{"name":"shell","arguments":{"command":"show status","workdir":"/tmp"}}'
+        for chunk in (call[:40], call[40:] + "\n", next_call):
+            self.assertEqual(collector.feed(f"a0:{json.dumps(chunk)}"), [])
+
+        events = collector.feed('ad:{"finishReason":"stop"}')
+        self.assertEqual(
+            [event.kind for event in events], [StreamEvent.TOOL_CALLS, StreamEvent.FINISH]
+        )
+        self.assertEqual(events[1].value, "tool_calls")
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in events[0].value],
+            [
+                {"command": "inspect tree", "workdir": "/tmp"},
+                {"command": "show status", "workdir": "/tmp"},
+            ],
+        )
+
+    async def test_bare_tool_lines_must_all_be_valid_and_allowed(self) -> None:
+        from src.tool_calling import parse_tool_calls_from_text
+
+        call = '{"name":"lookup","arguments":{}}'
+        for second_line in (
+            '{"name":"other","arguments":{}}',
+            '{"name":"lookup","arguments":[]}',
+            '{"name":"lookup"}',
+            'These are examples.\n{"name":"lookup","arguments":{}}',
+        ):
+            text = f"{call}\n{second_line}"
+            self.assertEqual(parse_tool_calls_from_text(text, allowed_names={"lookup"}), (text, []))
+
     def _cfg(self, mode: str = "json") -> None:
         self.setup_config(
             {
                 "password": "admin",
                 "cf_clearance": "",
                 "auth_tokens": ["tok1"],
+                "bid_dodge_turns": 0,
                 "tool_calling_mode": mode,
                 "api_keys": [{"name": "k", "key": "test-key", "rpm": 999}],
             }
@@ -316,7 +500,10 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         self._cfg("json")
 
         payload_str = json.dumps(
-            '```json\n{"tool_calls": [{"name": "probe_tool", "arguments": {"x": "ok"}}]}\n```'
+            "```json\n"
+            '{"tool_calls":[{"name":"probe_tool","arguments":{"x":"ok"}},'
+            '{"name":"probe_tool","arguments":{"x":"last"},"title":"Probe"}]}\n'
+            "```"
         )
 
         def fake_stream(self_client, method, url, *args, **kwargs):
@@ -370,7 +557,13 @@ class TestToolCallingAndHistory(BaseBridgeTest):
         self.assertTrue(tool_deltas)
         self.assertEqual(events[0]["choices"][0]["delta"]["role"], "assistant")
         self.assertEqual(len({event["id"] for event in events}), 1)
-        self.assertEqual(tool_deltas[0][0]["function"]["name"], "probe_tool")
+        self.assertEqual(
+            [call["function"]["name"] for call in tool_deltas[0]], ["probe_tool", "probe_tool"]
+        )
+        self.assertEqual(
+            [json.loads(call["function"]["arguments"]) for call in tool_deltas[0]],
+            [{"x": "ok"}, {"x": "last"}],
+        )
         self.assertEqual(events[-2]["choices"][0]["finish_reason"], "tool_calls")
         self.assertEqual(events[-1]["choices"], [])
         self.assertGreater(events[-1]["usage"]["total_tokens"], 0)
